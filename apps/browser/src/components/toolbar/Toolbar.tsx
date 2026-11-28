@@ -255,8 +255,8 @@ export const ToolbarUrlField = memo(function ToolbarUrlField({ tab, palette, win
           {centred ? null : address}
         </Pressable>
       </ContextMenuArea>
+      {arc && !centred && <CopyUrlButton tab={tab} palette={palette} windowId={windowId} />}
       <FieldButtons tab={tab} palette={palette} onFocus={onFocus} popover={popover} toggleSiteControls={toggleSiteControls} quiet={!buttonsShown} onLayout={measureButtons}>
-        {arc && !centred && <CopyUrlButton tab={tab} palette={palette} windowId={windowId} />}
         {buttonsShown && (arc ? bookmarksShown && <BookmarkButton tab={tab} palette={palette} windowId={windowId} /> : <PageButton tab={tab} palette={palette} windowId={windowId} />)}
         {buttonsShown && (
           <>
