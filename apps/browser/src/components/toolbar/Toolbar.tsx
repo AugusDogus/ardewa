@@ -206,17 +206,18 @@ type UrlFieldProps = { tab: ToolbarTab; palette: ToolbarPalette; windowId: strin
 export const ToolbarUrlField = memo(function ToolbarUrlField({ tab, palette, windowId, inSplit, loadFill, onFocus, style, splitHint }: UrlFieldProps & { inSplit: boolean; loadFill: boolean; style: ViewStyle; splitHint: string | undefined }) {
   const theme = useTheme();
   const row = useToolbarRow();
-  const arc = useSettings((s) => s.toolbarLook) === "arc";
+  const [fieldWidth, measureField] = useMeasuredWidth();
+  const unmeasured = fieldWidth === 0;
+  const arc = useSettings((s) => s.toolbarLook) === "arc" && (unmeasured || fieldWidth >= ARC_ADDRESS.minField);
   const bookmarksShown = useBookmarksShown();
   const field = useUrlField(tab, windowId, onFocus, arc);
   const { insecure, hovered, buttonsShown, popover, toggleSiteControls } = field;
   const openSplit = useStableHandler(() => openSplitPane(windowId, { anchorTabId: tab.id }));
   const glass = useGlass();
-  const [fieldWidth, measureField] = useMeasuredWidth();
   const [lockWidth, measureLock] = useMeasuredWidth();
   const [buttonsWidth, measureButtons] = useMeasuredWidth();
   const side = Math.max(insecure ? lockWidth : 0, buttonsWidth);
-  const centred = arc && fieldWidth - 2 * side >= ARC_ADDRESS.minCentre;
+  const centred = arc && (unmeasured || fieldWidth - 2 * side >= ARC_ADDRESS.minCentre);
   const address = field.developerMode ? (
     <Text numberOfLines={1} ellipsizeMode="middle" color={palette.text} ardiaCentersCapitals style={monoFace()}>
       {withoutUserInfo(field.pageBar?.url ?? tab.url)}
@@ -251,7 +252,7 @@ export const ToolbarUrlField = memo(function ToolbarUrlField({ tab, palette, win
         </Pressable>
       )}
       <ContextMenuArea style={{ flex: 1 }} onContextMenu={() => void showUrlBarMenu(tab)}>
-        <Pressable onPress={field.openPanel} focusable={!centred} accessible={!centred} style={{ flex: 1, height: row.field, justifyContent: "center", paddingLeft: insecure ? LOCK.gap : urlTextLeft(false) }}>
+        <Pressable onPress={field.openPanel} focusable={centred ? false : undefined} accessible={centred ? false : undefined} style={{ flex: 1, height: row.field, justifyContent: "center", paddingLeft: insecure ? LOCK.gap : urlTextLeft(false) }}>
           {centred ? null : address}
         </Pressable>
       </ContextMenuArea>

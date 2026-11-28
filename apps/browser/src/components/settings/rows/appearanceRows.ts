@@ -138,7 +138,7 @@ export const appearanceRows = {
         toolbarLook: {
           title: "Toolbar look",
           explained: true,
-          description: "Like Arc centers the address with Copy URL beside it, and keeps the address bar’s buttons showing.",
+          description: "Like Arc centers the address with Copy URL beside it, and keeps the address bar’s buttons showing where the toolbar has room.",
           keywords: ["arc", "dia", "arc toolbar", "arc style", "arc layout", "centered", "centred", "center", "middle", "address centered", "url centered", "copy url", "copy link", "site controls", "split view", "top bar", "toolbar layout", "url bar", "location bar"],
           shown: (s, env) => env.top || s.addressBar === "toolbar",
           needs: "Put the address bar in the toolbar to use this",
@@ -159,8 +159,6 @@ export const appearanceRows = {
           title: "Address bar buttons",
           explained: true,
           description: "Show on hover hides them until you point at the address bar.",
-          shown: (s, env) => s.toolbarLook !== "arc" || (!env.top && s.addressBar === "sidebar"),
-          needs: "Choose Like Dia under Toolbar look to use this",
           keywords: ["hover", "always show", "always visible", "site controls", "split view", "bookmark", "copy url", "buttons", "icons", "extensions", "pinned extensions", "clean", "arc", "url bar", "location bar"],
         },
         minimalismMode: {
