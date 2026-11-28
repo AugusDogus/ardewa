@@ -9,16 +9,14 @@ import { ToolbarRowContext, useToolbarRowContext } from "../ui/toolbarRowContext
 import { activate } from "../../state/tabs/actions";
 import { toggleSidebar } from "../../state/windows/actions";
 import { openBarFromAddress } from "../../state/omnibox/barState";
-import { useIsBookmarked, useSettings, useTab, useTabLive, useTabsPlace, useTabsShown } from "../../state/browser/hooks";
+import { useSettings, useTab, useTabLive, useTabsPlace, useTabsShown } from "../../state/browser/hooks";
 import type { Tab } from "../../state/browser/types";
 import { Button, ContextMenuArea, continuousCorners, Divider, FadeLabel, ink, monoFace, sidebarFont, sidebarPoints, drawnSymbol, space, Text, useHover, WindowDragRegion } from "../ui";
 import { toolbarButtonPlacements, type ToolbarGeometry } from "../window/geometry";
 import { usePage, usePages, type PageState } from "../../state/tabs/pageState";
 import { togglePopover } from "../../state/tabs/popoverDismiss";
 import { useHistoryAvailability } from "../../state/tabs/navigation";
-import { toggleBookmarkOfTab } from "../../state/bookmarks/actions";
 import { useBookmarksShown } from "../../state/bookmarks/hooks";
-import { copyPageUrl } from "../../state/site/selection";
 import { openSplitPane, pressClosePane } from "../../state/splits/actions";
 import { splitViewAvailable } from "../../state/splits/splits";
 import { useEasedColor, type ToolbarPalette } from "../ui/toolbarColors";
@@ -34,7 +32,7 @@ import { GlassFill, useGlass } from "../ui/Glass";
 import { TranslateButton } from "../site/TranslateControls";
 import { ReaderButton, useReaderButtonShown } from "../site/ReaderControls";
 import { ZoomIndicator } from "../site/ZoomControls";
-import { NAV_HINTS, useShortcutHint, useShortcutHints, withShortcut } from "../../state/commands/commandShortcuts";
+import { NAV_HINTS, useShortcutHints, withShortcut } from "../../state/commands/commandShortcuts";
 import { curve } from "../ui/motion";
 import { FieldLoadFill } from "./FieldLoadFill";
 import { fieldButtonsShown, sidebarFieldButtons } from "./fieldButtons";
@@ -50,6 +48,7 @@ import { TabSwipeArea } from "../window/TabSwipe";
 import { useDeveloperMode } from "../../state/site/developerMode";
 import { PageBarFieldButtons, usePageBarOf } from "../plugins/PageBarScope";
 import { PaneSplitButton } from "../split/PaneSplitButton";
+import { BookmarkButton, CopyUrlButton, PageButton } from "./PageButtons";
 
 type ToolbarTab = Pick<Tab, "id" | "url" | "title" | "windowId" | "zoom">;
 const toolbarTab = (t: Tab | undefined): ToolbarTab | undefined =>
@@ -335,25 +334,6 @@ export const SidebarUrlField = memo(function SidebarUrlField({ tab, palette, win
 const HOST_FULL = { flexShrink: 0, maxWidth: "100%" } as const;
 const CENTRED_ADDRESS = { flexDirection: "row", alignItems: "center", justifyContent: "center" } as const;
 const SHRINK = { flexShrink: 1 } as const;
-
-type PageButtonProps = { tab: ToolbarTab; palette: ToolbarPalette; windowId: string };
-
-function PageButton(props: PageButtonProps) {
-  return useBookmarksShown() ? <BookmarkButton {...props} /> : <CopyUrlButton {...props} />;
-}
-
-function CopyUrlButton({ tab, palette }: PageButtonProps) {
-  const copyHint = useShortcutHint("copyUrl");
-  return <Button variant="icon" toolbar palette={palette} icon="link" look="field" onPress={() => void copyPageUrl(tab.id)} tooltip={withShortcut("Copy URL", copyHint)} />;
-}
-
-function BookmarkButton({ tab, palette, windowId }: PageButtonProps) {
-  const bookmarkHint = useShortcutHint("bookmarkPage");
-  const bookmarked = useIsBookmarked(tab.url);
-  return (
-    <Button variant="icon" toolbar palette={palette} icon={bookmarked ? "bookmark.fill" : "bookmark"} look="field" onPress={() => toggleBookmarkOfTab(windowId, tab.id)} tooltip={bookmarked ? "Remove Bookmark" : withShortcut("Bookmark This Page", bookmarkHint)} />
-  );
-}
 
 function FieldButtons({
   tab,

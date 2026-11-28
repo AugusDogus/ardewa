@@ -139,7 +139,7 @@ export const appearanceRows = {
           title: "Toolbar look",
           explained: true,
           description: "Like Arc centers the address, with Copy URL beside it and Site Controls and Split View always showing.",
-          keywords: ["arc", "dia", "arc toolbar", "arc style", "arc layout", "centered", "centred", "center", "centre", "middle", "address centered", "url centered", "copy url", "copy link", "site controls", "split view", "top bar", "toolbar layout", "url bar", "location bar"],
+          keywords: ["arc", "dia", "arc toolbar", "arc style", "arc layout", "centered", "centred", "center", "middle", "address centered", "url centered", "copy url", "copy link", "site controls", "split view", "top bar", "toolbar layout", "url bar", "location bar"],
           shown: (s, env) => env.top || s.addressBar === "toolbar",
           needs: "Put the address bar in the toolbar to use this",
         },
