@@ -68,7 +68,7 @@ const ADDRESS_BAR: { value: Settings["addressBar"]; title: string; caption: stri
 
 const TOOLBAR_LOOKS: { value: Settings["toolbarLook"]; title: string; caption: string }[] = [
   { value: "dia", title: "Like Dia", caption: "The address on the left." },
-  { value: "arc", title: "Like Arc", caption: "The address centered, buttons always showing." },
+  { value: "arc", title: "Like Arc", caption: "The address centered, Copy URL beside it." },
 ];
 
 type CommandBarPlace = "field" | "centred";

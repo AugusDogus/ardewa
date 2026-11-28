@@ -207,8 +207,7 @@ export const ToolbarUrlField = memo(function ToolbarUrlField({ tab, palette, win
   const theme = useTheme();
   const row = useToolbarRow();
   const [fieldWidth, measureField] = useMeasuredWidth();
-  const unmeasured = fieldWidth === 0;
-  const arc = useSettings((s) => s.toolbarLook) === "arc" && (unmeasured || fieldWidth >= ARC_ADDRESS.minField);
+  const arc = useSettings((s) => s.toolbarLook) === "arc" && (fieldWidth === null || fieldWidth >= ARC_ADDRESS.minField);
   const bookmarksShown = useBookmarksShown();
   const field = useUrlField(tab, windowId, onFocus, arc);
   const { insecure, hovered, buttonsShown, popover, toggleSiteControls } = field;
@@ -216,8 +215,8 @@ export const ToolbarUrlField = memo(function ToolbarUrlField({ tab, palette, win
   const glass = useGlass();
   const [lockWidth, measureLock] = useMeasuredWidth();
   const [buttonsWidth, measureButtons] = useMeasuredWidth();
-  const side = Math.max(insecure ? lockWidth : 0, buttonsWidth);
-  const centred = arc && (unmeasured || fieldWidth - 2 * side >= ARC_ADDRESS.minCentre);
+  const side = Math.max(insecure ? (lockWidth ?? 0) : 0, buttonsWidth ?? 0);
+  const centred = arc && (fieldWidth === null || fieldWidth - 2 * side >= ARC_ADDRESS.minCentre);
   const address = field.developerMode ? (
     <Text numberOfLines={1} ellipsizeMode="middle" color={palette.text} ardiaCentersCapitals style={monoFace()}>
       {withoutUserInfo(field.pageBar?.url ?? tab.url)}
