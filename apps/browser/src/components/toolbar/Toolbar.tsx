@@ -39,9 +39,10 @@ import { fieldButtonsShown, sidebarFieldButtons } from "./fieldButtons";
 import { useFieldExtensionsHeld } from "../../state/extensions/store";
 import { noteSiteControls } from "../../state/telemetry/usage";
 import { HistoryButton, ReloadButton } from "./NavButtons";
-import { TOOLBAR_MOTION } from "./tokens";
+import { ARC_ADDRESS, TOOLBAR_MOTION } from "./tokens";
 import { useToolbarRow } from "./useToolbarRow";
 import { useStableHandler } from "./useStableHandler";
+import { useMeasuredWidth } from "./useMeasuredWidth";
 import { PAGE_IDENTITY_TAG } from "../../state/tabs/tabReveal";
 import { DeveloperToolsButtons } from "./DeveloperToolsButtons";
 import { TabSwipeArea } from "../window/TabSwipe";
@@ -181,14 +182,14 @@ export function ToolbarBackdrop({ tabId }: { tabId: string }) {
   );
 }
 
-function useUrlField(tab: ToolbarTab, windowId: string, onFocus: () => void, stillTrail = false) {
+function useUrlField(tab: ToolbarTab, windowId: string, onFocus: () => void, steady = false) {
   const pageBar = usePageBarOf(tab.windowId, tab.id), developerMode = useDeveloperMode(tab.url) || !!pageBar;
   const showFullUrl = useSettings((s) => s.showFullUrl);
   const insecure = usePage(tab.id, insecureLevel);
   const popover = usePages((p) => p.popover[tab.id] ?? null);
   const { hovered: pointerOver, hoverProps } = useHover();
   const hovered = pointerOver || popover === "siteControls";
-  const buttonsShown = fieldButtonsShown(useSettings((s) => s.addressBarButtons), hovered);
+  const buttonsShown = fieldButtonsShown(useSettings((s) => s.addressBarButtons), hovered) || steady;
   const openPanel = useStableHandler(() => {
     onFocus();
     openBarFromAddress(windowId, tab.url);
@@ -197,7 +198,7 @@ function useUrlField(tab: ToolbarTab, windowId: string, onFocus: () => void, sti
     onFocus();
     togglePopover(tab.id, "siteControls");
   });
-  return { insecure, popover, hovered, buttonsShown, developerMode, pageBar, hoverProps, openPanel, toggleSiteControls, host: pageHostLabel(tab.url), trail: urlTrail(tab.url, tab.title, { hovered: hovered && !stillTrail, showFullUrl }) };
+  return { insecure, popover, hovered, buttonsShown, developerMode, pageBar, hoverProps, openPanel, toggleSiteControls, host: pageHostLabel(tab.url), trail: urlTrail(tab.url, tab.title, { hovered: hovered && !steady, showFullUrl }) };
 }
 
 type UrlFieldProps = { tab: ToolbarTab; palette: ToolbarPalette; windowId: string; onFocus: () => void };
@@ -211,11 +212,11 @@ export const ToolbarUrlField = memo(function ToolbarUrlField({ tab, palette, win
   const { insecure, hovered, buttonsShown, popover, toggleSiteControls } = field;
   const openSplit = useStableHandler(() => openSplitPane(windowId, { anchorTabId: tab.id }));
   const glass = useGlass();
-  const [lockWidth, setLockWidth] = useState(0);
-  const [buttonsWidth, setButtonsWidth] = useState(0);
-  const measureLock = useCallback((e: LayoutChangeEvent) => setLockWidth(e.nativeEvent.layout.width), []);
-  const measureButtons = useCallback((e: LayoutChangeEvent) => setButtonsWidth(e.nativeEvent.layout.width), []);
-  const steadyButtons = arc || buttonsShown;
+  const [fieldWidth, measureField] = useMeasuredWidth();
+  const [lockWidth, measureLock] = useMeasuredWidth();
+  const [buttonsWidth, measureButtons] = useMeasuredWidth();
+  const side = Math.max(insecure ? lockWidth : 0, buttonsWidth);
+  const centred = arc && fieldWidth - 2 * side >= ARC_ADDRESS.minCentre;
   const address = field.developerMode ? (
     <Text numberOfLines={1} ellipsizeMode="middle" color={palette.text} ardiaCentersCapitals style={monoFace()}>
       {withoutUserInfo(field.pageBar?.url ?? tab.url)}
@@ -234,13 +235,13 @@ export const ToolbarUrlField = memo(function ToolbarUrlField({ tab, palette, win
   );
 
   return (
-    <View {...field.hoverProps} style={[style, { flexDirection: "row", alignItems: "center", height: row.field, backgroundColor: hovered && !glass ? palette.pill : undefined }, continuousCorners(row.fieldRadius)]}>
+    <View {...field.hoverProps} onLayout={measureField} style={[style, { flexDirection: "row", alignItems: "center", height: row.field, backgroundColor: hovered && !glass ? palette.pill : undefined }, continuousCorners(row.fieldRadius)]}>
       {glass ? (
         <GlassFill state={hovered ? "lit" : "rest"} radius={row.fieldRadius} dark={palette.background ? palette.text.startsWith(ink.white) : undefined} />
       ) : null}
       {loadFill && <FieldLoadFill tabId={tab.id} color={fieldLoadColor(theme)} height={row.field} radius={row.fieldRadius} />}
       {insecure && (
-        <Pressable onPress={toggleSiteControls} onLayout={arc ? measureLock : undefined} style={{ paddingLeft: LOCK.left }} tooltip="Connection is not secure">
+        <Pressable onPress={toggleSiteControls} onLayout={measureLock} style={{ paddingLeft: LOCK.left }} tooltip="Connection is not secure">
           {drawnSymbol({
             name: "lock.open.trianglebadge.exclamationmark.fill",
             size: 12,
@@ -250,13 +251,14 @@ export const ToolbarUrlField = memo(function ToolbarUrlField({ tab, palette, win
         </Pressable>
       )}
       <ContextMenuArea style={{ flex: 1 }} onContextMenu={() => void showUrlBarMenu(tab)}>
-        <Pressable onPress={field.openPanel} style={{ flex: 1, height: row.field, justifyContent: "center", paddingLeft: insecure ? LOCK.gap : urlTextLeft(false) }}>
-          {arc ? null : address}
+        <Pressable onPress={field.openPanel} focusable={!centred} accessible={!centred} style={{ flex: 1, height: row.field, justifyContent: "center", paddingLeft: insecure ? LOCK.gap : urlTextLeft(false) }}>
+          {centred ? null : address}
         </Pressable>
       </ContextMenuArea>
-      <FieldButtons tab={tab} palette={palette} onFocus={onFocus} popover={popover} toggleSiteControls={toggleSiteControls} quiet={!buttonsShown} onLayout={arc ? measureButtons : undefined}>
+      <FieldButtons tab={tab} palette={palette} onFocus={onFocus} popover={popover} toggleSiteControls={toggleSiteControls} quiet={!buttonsShown} onLayout={measureButtons}>
+        {arc && !centred && <CopyUrlButton tab={tab} palette={palette} windowId={windowId} />}
         {buttonsShown && (arc ? bookmarksShown && <BookmarkButton tab={tab} palette={palette} windowId={windowId} /> : <PageButton tab={tab} palette={palette} windowId={windowId} />)}
-        {steadyButtons && (
+        {buttonsShown && (
           <>
             {!inSplit && splitViewAvailable && (
               <Button variant="icon" toolbar
@@ -272,8 +274,8 @@ export const ToolbarUrlField = memo(function ToolbarUrlField({ tab, palette, win
         )}
         {field.pageBar ? <PageBarFieldButtons windowId={windowId} tabId={tab.id} match={field.pageBar} palette={palette} onFocus={onFocus} /> : field.developerMode && <DeveloperToolsButtons tabId={tab.id} palette={palette} look="field" onFocus={onFocus} />}
       </FieldButtons>
-      {arc && (
-        <View pointerEvents="box-none" style={[StyleSheet.absoluteFill, CENTRED_ADDRESS, { paddingHorizontal: Math.max(insecure ? lockWidth : 0, buttonsWidth) }]}>
+      {centred && (
+        <View pointerEvents="box-none" style={[StyleSheet.absoluteFill, CENTRED_ADDRESS, { paddingHorizontal: side }]}>
           <ContextMenuArea style={SHRINK} onContextMenu={() => void showUrlBarMenu(tab)}>
             <Pressable onPress={field.openPanel} style={{ height: row.field, justifyContent: "center", paddingLeft: urlTextLeft(false) }}>
               {address}

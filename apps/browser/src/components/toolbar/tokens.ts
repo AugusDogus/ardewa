@@ -8,6 +8,8 @@ export const SYMBOL_BOX = 16;
 
 export const NAV_GLYPH = { size: GLYPH, weight: NAVIGATION_GLYPH_WEIGHT } as const;
 
+export const ARC_ADDRESS = { minCentre: 72 } as const;
+
 export const TOOLBAR_MOTION = { dim: duration.base, hide: duration.base, show: duration.base, settle: 0 } as const;
 
 export const RELOAD_BUTTON_MOTION = {
