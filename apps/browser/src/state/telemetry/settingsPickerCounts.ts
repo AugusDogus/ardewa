@@ -6,6 +6,7 @@ type Picks = {
   tabSwitcherView: "thumbnails" | "compact_list" | "none";
   addressBar: "sidebar" | "toolbar";
   commandBar: "field" | "centred";
+  toolbarLook: "dia" | "arc";
   scrollToolbar: "keep" | "hide";
   afterClosingTab: "recent" | "above" | "below";
   autoHideTabsKeys: "changed" | "cleared";
@@ -22,6 +23,8 @@ const ZERO = {
   address_bar_picks_toolbar: 0,
   command_bar_picks_field: 0,
   command_bar_picks_centred: 0,
+  toolbar_look_picks_dia: 0,
+  toolbar_look_picks_arc: 0,
   scroll_toolbar_picks_keep: 0,
   scroll_toolbar_picks_hide: 0,
   after_closing_tab_picks_recent: 0,
@@ -42,6 +45,7 @@ const FIELD_PREFIX: { [P in keyof Picks]: string } = {
   tabSwitcherView: "tab_switcher_view_picks",
   addressBar: "address_bar_picks",
   commandBar: "command_bar_picks",
+  toolbarLook: "toolbar_look_picks",
   scrollToolbar: "scroll_toolbar_picks",
   afterClosingTab: "after_closing_tab_picks",
   autoHideTabsKeys: "auto_hide_tabs_keys",

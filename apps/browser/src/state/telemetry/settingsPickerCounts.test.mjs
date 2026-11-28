@@ -6,7 +6,7 @@ await import("../../test-native/index.ts");
 globalThis.fetch = async () => ({ status: 503 });
 const client = await import("./client.ts");
 const { useBrowser } = await import("../browser/store.ts");
-const { chooseAfterClosingTab, chooseTabStripMode, chooseTabSwitcherOrder, chooseTabSwitcherView } = await import("../settings/actions.ts");
+const { chooseAfterClosingTab, chooseTabStripMode, chooseTabSwitcherOrder, chooseTabSwitcherView, chooseToolbarLook } = await import("../settings/actions.ts");
 client.loadChoice();
 client.setSharing(true, "settings");
 after(() => client.setSharing(false, "settings"));
@@ -21,6 +21,8 @@ const ZERO = {
   address_bar_picks_toolbar: 0,
   command_bar_picks_field: 0,
   command_bar_picks_centred: 0,
+  toolbar_look_picks_dia: 0,
+  toolbar_look_picks_arc: 0,
   scroll_toolbar_picks_keep: 0,
   scroll_toolbar_picks_hide: 0,
   after_closing_tab_picks_recent: 0,
@@ -46,6 +48,8 @@ test("each picture picker counts its picks by the option chosen, and taking them
   noteSettingsPick("addressBar", "sidebar");
   noteSettingsPick("commandBar", "centred");
   noteSettingsPick("scrollToolbar", "keep");
+  chooseToolbarLook("arc");
+  assert.equal(useBrowser.getState().settings.toolbarLook, "arc");
   useBrowser.getState().hydrate({});
   chooseAfterClosingTab("tabAbove");
   assert.equal(useBrowser.getState().settings.afterClosingTab, "tabAbove");
@@ -63,6 +67,7 @@ test("each picture picker counts its picks by the option chosen, and taking them
     tab_switcher_view_picks_none: 1,
     address_bar_picks_sidebar: 1,
     command_bar_picks_centred: 1,
+    toolbar_look_picks_arc: 1,
     scroll_toolbar_picks_keep: 1,
     after_closing_tab_picks_above: 1,
     after_closing_tab_picks_below: 1,

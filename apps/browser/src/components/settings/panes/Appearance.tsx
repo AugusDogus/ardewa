@@ -3,9 +3,9 @@ import { Box, GlassFill, PopUp, radius, space, Text, Toggle, type Option } from 
 import { Image, View } from "react-native";
 import { useTheme } from "../../ui/theme";
 import { useSettings } from "../../../state/browser/hooks";
-import { chooseAddressBar, chooseCommandBarPlacement, updateSettings } from "../../../state/settings/actions";
+import { chooseAddressBar, chooseCommandBarPlacement, chooseToolbarLook, updateSettings } from "../../../state/settings/actions";
 import { keyText } from "../../../state/commands/keyText";
-import { AddressBarPreview, CommandBarPreview } from "../ChoicePreviews";
+import { AddressBarPreview, CommandBarPreview, ToolbarLookPreview } from "../ChoicePreviews";
 import { SwitchingTabsSection } from "./SwitchingTabs";
 import type { Settings } from "../../../state/settings/settings";
 import { Anchor, FormField, Group, Row, SectionHeader, SettingToggle, useHiddenSetting } from "../Form";
@@ -64,6 +64,11 @@ const SIDEBAR_TEXT_SIZES: Option<Settings["sidebarTextSize"]>[] = [
 const ADDRESS_BAR: { value: Settings["addressBar"]; title: string; caption: string }[] = [
   { value: "toolbar", title: "In the toolbar", caption: "Above the page, with its buttons." },
   { value: "sidebar", title: "In the sidebar", caption: "Above your tabs; the page gets more room." },
+];
+
+const TOOLBAR_LOOKS: { value: Settings["toolbarLook"]; title: string; caption: string }[] = [
+  { value: "dia", title: "Like Dia", caption: "The address on the left, buttons on hover." },
+  { value: "arc", title: "Like Arc", caption: "The address centered, Copy URL beside it." },
 ];
 
 type CommandBarPlace = "field" | "centred";
@@ -194,6 +199,7 @@ function ToolbarSection() {
   const addressBar = useSettings((s) => s.addressBar);
   const compactToolbar = useSettings((s) => s.compactToolbar);
   const placement = useSettings((s) => s.commandBarPlacement);
+  const toolbarLook = useSettings((s) => s.toolbarLook);
   const buttons = useSettings((s) => s.addressBarButtons);
   const minimal = useSettings((s) => s.minimalismMode);
   const pinnedIcons = useSettings((s) => s.minimalismPinnedIcons);
@@ -218,6 +224,17 @@ function ToolbarSection() {
                 {ADDRESS_BAR_IN_MENU}
               </Text>
             ) : null}
+          </FormField>
+        </Anchor>
+        <Anchor id="appearance.toolbarLook" shape="card">
+          <FormField label={setting("appearance.toolbarLook").title}>
+            <Box row gap="xl" accessibilityRole="radiogroup">
+              {TOOLBAR_LOOKS.map((l) => (
+                <PictureChoice key={l.value} title={l.title} caption={l.caption} selected={toolbarLook === l.value} onPress={() => toolbarLook !== l.value && chooseToolbarLook(l.value)} size="l">
+                  <ToolbarLookPreview look={l.value} />
+                </PictureChoice>
+              ))}
+            </Box>
           </FormField>
         </Anchor>
         <Anchor id="appearance.commandBarPlacement" shape="card">

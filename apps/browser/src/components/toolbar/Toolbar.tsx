@@ -2,7 +2,7 @@ import { fieldLoadColor } from "./fieldLoadColor";
 import { pageHostLabel, urlTrail, withoutUserInfo } from "../../lib/url";
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useShallow } from "zustand/react/shallow";
-import { Animated, Pressable, StyleSheet, View, type ViewStyle } from "react-native";
+import { Animated, Pressable, StyleSheet, View, type LayoutChangeEvent, type ViewStyle } from "react-native";
 import { useTheme } from "../ui/theme";
 import { TOOLBAR_ROWS, toolbarTrailing, urlFieldOf, type ToolbarRow } from "../../lib/toolbarRow";
 import { ToolbarRowContext, useToolbarRowContext } from "../ui/toolbarRowContext";
@@ -182,7 +182,7 @@ export function ToolbarBackdrop({ tabId }: { tabId: string }) {
   );
 }
 
-function useUrlField(tab: ToolbarTab, windowId: string, onFocus: () => void) {
+function useUrlField(tab: ToolbarTab, windowId: string, onFocus: () => void, stillTrail = false) {
   const pageBar = usePageBarOf(tab.windowId, tab.id), developerMode = useDeveloperMode(tab.url) || !!pageBar;
   const showFullUrl = useSettings((s) => s.showFullUrl);
   const insecure = usePage(tab.id, insecureLevel);
@@ -198,7 +198,7 @@ function useUrlField(tab: ToolbarTab, windowId: string, onFocus: () => void) {
     onFocus();
     togglePopover(tab.id, "siteControls");
   });
-  return { insecure, popover, hovered, buttonsShown, developerMode, pageBar, hoverProps, openPanel, toggleSiteControls, host: pageHostLabel(tab.url), trail: urlTrail(tab.url, tab.title, { hovered, showFullUrl }) };
+  return { insecure, popover, hovered, buttonsShown, developerMode, pageBar, hoverProps, openPanel, toggleSiteControls, host: pageHostLabel(tab.url), trail: urlTrail(tab.url, tab.title, { hovered: hovered && !stillTrail, showFullUrl }) };
 }
 
 type UrlFieldProps = { tab: ToolbarTab; palette: ToolbarPalette; windowId: string; onFocus: () => void };
@@ -206,10 +206,33 @@ type UrlFieldProps = { tab: ToolbarTab; palette: ToolbarPalette; windowId: strin
 export const ToolbarUrlField = memo(function ToolbarUrlField({ tab, palette, windowId, inSplit, loadFill, onFocus, style, splitHint }: UrlFieldProps & { inSplit: boolean; loadFill: boolean; style: ViewStyle; splitHint: string | undefined }) {
   const theme = useTheme();
   const row = useToolbarRow();
-  const field = useUrlField(tab, windowId, onFocus);
+  const arc = useSettings((s) => s.toolbarLook) === "arc";
+  const bookmarksShown = useBookmarksShown();
+  const field = useUrlField(tab, windowId, onFocus, arc);
   const { insecure, hovered, buttonsShown, popover, toggleSiteControls } = field;
   const openSplit = useStableHandler(() => openSplitPane(windowId, { anchorTabId: tab.id }));
   const glass = useGlass();
+  const [lockWidth, setLockWidth] = useState(0);
+  const [buttonsWidth, setButtonsWidth] = useState(0);
+  const measureLock = useCallback((e: LayoutChangeEvent) => setLockWidth(e.nativeEvent.layout.width), []);
+  const measureButtons = useCallback((e: LayoutChangeEvent) => setButtonsWidth(e.nativeEvent.layout.width), []);
+  const steadyButtons = arc || buttonsShown;
+  const address = field.developerMode ? (
+    <Text numberOfLines={1} ellipsizeMode="middle" color={palette.text} ardiaCentersCapitals style={monoFace()}>
+      {withoutUserInfo(field.pageBar?.url ?? tab.url)}
+    </Text>
+  ) : (
+    <View style={{ flexDirection: "row", alignItems: "center" }}>
+      <Text numberOfLines={1} ellipsizeMode="head" weight="medium" color={palette.text} ardiaCentersCapitals style={HOST_FULL}>
+        {field.host}
+      </Text>
+      {field.trail ? (
+        <Text numberOfLines={1} color={palette.secondary} ardiaCentersCapitals style={SHRINK}>
+          {field.trail}
+        </Text>
+      ) : null}
+    </View>
+  );
 
   return (
     <View {...field.hoverProps} style={[style, { flexDirection: "row", alignItems: "center", height: row.field, backgroundColor: hovered && !glass ? palette.pill : undefined }, continuousCorners(row.fieldRadius)]}>
@@ -218,7 +241,7 @@ export const ToolbarUrlField = memo(function ToolbarUrlField({ tab, palette, win
       ) : null}
       {loadFill && <FieldLoadFill tabId={tab.id} color={fieldLoadColor(theme)} height={row.field} radius={row.fieldRadius} />}
       {insecure && (
-        <Pressable onPress={toggleSiteControls} style={{ paddingLeft: LOCK.left }} tooltip="Connection is not secure">
+        <Pressable onPress={toggleSiteControls} onLayout={arc ? measureLock : undefined} style={{ paddingLeft: LOCK.left }} tooltip="Connection is not secure">
           {drawnSymbol({
             name: "lock.open.trianglebadge.exclamationmark.fill",
             size: 12,
@@ -229,28 +252,13 @@ export const ToolbarUrlField = memo(function ToolbarUrlField({ tab, palette, win
       )}
       <ContextMenuArea style={{ flex: 1 }} onContextMenu={() => void showUrlBarMenu(tab)}>
         <Pressable onPress={field.openPanel} style={{ flex: 1, height: row.field, justifyContent: "center", paddingLeft: insecure ? LOCK.gap : urlTextLeft(false) }}>
-          {field.developerMode ? (
-            <Text numberOfLines={1} ellipsizeMode="middle" color={palette.text} ardiaCentersCapitals style={monoFace()}>
-              {withoutUserInfo(field.pageBar?.url ?? tab.url)}
-            </Text>
-          ) : (
-            <View style={{ flexDirection: "row", alignItems: "center" }}>
-              <Text numberOfLines={1} ellipsizeMode="head" weight="medium" color={palette.text} ardiaCentersCapitals style={HOST_FULL}>
-                {field.host}
-              </Text>
-              {field.trail ? (
-                <Text numberOfLines={1} color={palette.secondary} ardiaCentersCapitals style={SHRINK}>
-                  {field.trail}
-                </Text>
-              ) : null}
-            </View>
-          )}
+          {arc ? null : address}
         </Pressable>
       </ContextMenuArea>
-      <FieldButtons tab={tab} palette={palette} onFocus={onFocus} popover={popover} toggleSiteControls={toggleSiteControls} quiet={!buttonsShown}>
-        {buttonsShown && (
+      <FieldButtons tab={tab} palette={palette} onFocus={onFocus} popover={popover} toggleSiteControls={toggleSiteControls} quiet={!buttonsShown} onLayout={arc ? measureButtons : undefined}>
+        {buttonsShown && (arc ? bookmarksShown && <BookmarkButton tab={tab} palette={palette} windowId={windowId} /> : <PageButton tab={tab} palette={palette} windowId={windowId} />)}
+        {steadyButtons && (
           <>
-            <PageButton tab={tab} palette={palette} windowId={windowId} />
             {!inSplit && splitViewAvailable && (
               <Button variant="icon" toolbar
                 palette={palette}
@@ -265,6 +273,16 @@ export const ToolbarUrlField = memo(function ToolbarUrlField({ tab, palette, win
         )}
         {field.pageBar ? <PageBarFieldButtons windowId={windowId} tabId={tab.id} match={field.pageBar} palette={palette} onFocus={onFocus} /> : field.developerMode && <DeveloperToolsButtons tabId={tab.id} palette={palette} look="field" onFocus={onFocus} />}
       </FieldButtons>
+      {arc && (
+        <View pointerEvents="box-none" style={[StyleSheet.absoluteFill, CENTRED_ADDRESS, { paddingHorizontal: Math.max(insecure ? lockWidth : 0, buttonsWidth) }]}>
+          <ContextMenuArea style={SHRINK} onContextMenu={() => void showUrlBarMenu(tab)}>
+            <Pressable onPress={field.openPanel} style={{ height: row.field, justifyContent: "center", paddingLeft: urlTextLeft(false) }}>
+              {address}
+            </Pressable>
+          </ContextMenuArea>
+          <CopyUrlButton tab={tab} palette={palette} windowId={windowId} />
+        </View>
+      )}
     </View>
   );
 });
@@ -315,6 +333,7 @@ export const SidebarUrlField = memo(function SidebarUrlField({ tab, palette, win
 });
 
 const HOST_FULL = { flexShrink: 0, maxWidth: "100%" } as const;
+const CENTRED_ADDRESS = { flexDirection: "row", alignItems: "center", justifyContent: "center" } as const;
 const SHRINK = { flexShrink: 1 } as const;
 
 type PageButtonProps = { tab: ToolbarTab; palette: ToolbarPalette; windowId: string };
@@ -344,6 +363,7 @@ function FieldButtons({
   toggleSiteControls,
   accessory,
   quiet = false,
+  onLayout,
   children,
 }: {
   tab: ToolbarTab;
@@ -353,6 +373,7 @@ function FieldButtons({
   toggleSiteControls: () => void;
   accessory?: ReactNode;
   quiet?: boolean;
+  onLayout?: (e: LayoutChangeEvent) => void;
   children: ReactNode;
 }) {
   const row = useToolbarRowContext();
@@ -360,7 +381,7 @@ function FieldButtons({
   const capture = usePage(tab.id, (p) => p.mediaAccess);
   const reader = useReaderButtonShown(tab.id, quiet);
   return (
-    <View style={{ flexDirection: "row", alignItems: "center", paddingRight: row.fieldTrailingInset ?? space.xs }}>
+    <View onLayout={onLayout} style={{ flexDirection: "row", alignItems: "center", paddingRight: row.fieldTrailingInset ?? space.xs }}>
       {children}
       {capture && <CaptureIndicator camera={capture.camera} microphone={capture.microphone} screen={capture.screen} onPress={toggleSiteControls} />}
       {reader && <ReaderButton tabId={tab.id} palette={palette} onFocus={onFocus} quiet={quiet} />}

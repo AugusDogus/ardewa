@@ -91,6 +91,38 @@ export function CommandBarPreview({ placement, addressBar }: { placement: Settin
   );
 }
 
+export function ToolbarLookPreview({ look: toolbarLook }: { look: Settings["toolbarLook"] }) {
+  const look = useLook();
+  const arc = toolbarLook === "arc";
+  const host = <View style={[ADDRESS_HOST, { backgroundColor: look.accent }]} />;
+  const mark = <View style={[ADDRESS_MARK, { backgroundColor: look.accent }]} />;
+  return (
+    <MiniWindow
+      size="l"
+      layout="side"
+      bars={P.shortTabRows}
+      field="toolbar"
+      fieldLit={false}
+      look={{ ...look, field: look.page }}
+      fieldMarks={
+        arc ? (
+          <>
+            <View style={ADDRESS_SIDE}>{mark}</View>
+            {host}
+            {mark}
+            <View style={[ADDRESS_SIDE, ADDRESS_END]}>
+              {mark}
+              {mark}
+            </View>
+          </>
+        ) : (
+          host
+        )
+      }
+    />
+  );
+}
+
 export function ScrollToolbarPreview({ hides }: { hides: boolean }) {
   const look = useLook();
   const theme = useTheme();
@@ -121,6 +153,10 @@ const SWITCHER_ROW = { height: P.switcherRow, justifyContent: "center", paddingH
 const SWITCHER_ROW_LINE = { height: P.line, borderRadius: capsule(P.line) } as const;
 const COMMAND_BAR = { gap: P.gap, padding: P.gap, width: "70%", borderRadius: radius.tile * P.scale } as const;
 const COMMAND_FIELD = { height: P.commandField, borderRadius: capsule(P.commandField), borderWidth: P.litBorder / 1.5 } as const;
+const ADDRESS_HOST = { width: "30%", height: P.line, marginHorizontal: P.line, borderRadius: capsule(P.line) } as const;
+const ADDRESS_MARK = { width: P.line, height: P.line, marginHorizontal: P.line / 2, borderRadius: capsule(P.line) } as const;
+const ADDRESS_SIDE = { flex: 1, flexDirection: "row", paddingHorizontal: P.line / 2 } as const;
+const ADDRESS_END = { justifyContent: "flex-end" } as const;
 const LINE = { height: P.line, borderRadius: capsule(P.line) } as const;
 const PAGE_TEXT = { ...StyleSheet.absoluteFillObject, gap: P.gap, paddingHorizontal: P.pagePad } as const;
 const PAGE_TEXT_TOP = { paddingTop: P.stripTop } as const;

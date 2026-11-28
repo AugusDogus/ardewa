@@ -10,6 +10,8 @@ type MiniWindowSize = keyof typeof miniWindow;
 const FAINT_ALPHA = "59";
 const OVERLAY = { ...StyleSheet.absoluteFillObject, alignItems: "center", justifyContent: "center" } as const;
 
+const FIELD_MARKS = { flex: 1, flexDirection: "row", alignItems: "center" } as const;
+
 const chromeRadius = (g: MiniWindowGeometry, height: number) => Math.min(radius.chrome * g.scale, capsule(height));
 
 export function MiniWindow({
@@ -20,6 +22,7 @@ export function MiniWindow({
   closedBar,
   field,
   fieldLit,
+  fieldMarks,
   look,
   size = "m",
   side = "left",
@@ -34,6 +37,7 @@ export function MiniWindow({
   closedBar?: number;
   field?: "side" | "toolbar";
   fieldLit?: boolean;
+  fieldMarks?: ReactNode;
   look: MiniWindowLook;
   size?: MiniWindowSize;
   children?: ReactNode;
@@ -76,7 +80,7 @@ export function MiniWindow({
           {field === "toolbar" && (
             <View style={{ height: g.toolbar, flexDirection: "row", alignItems: "center", paddingHorizontal: g.barGap, gap: g.barGap, borderBottomWidth: 1, borderBottomColor: look.field ?? look.bar }}>
               <View style={{ ...g.nav, borderRadius: capsule(g.nav.height), backgroundColor: look.bar }} />
-              <View style={[fieldStyle(g.toolbarField), { flex: 1 }]} />
+              <View style={[fieldStyle(g.toolbarField), FIELD_MARKS]}>{fieldMarks}</View>
             </View>
           )}
           {overlay ? (

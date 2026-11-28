@@ -41,6 +41,11 @@ export function chooseTabStripMode(tabStripMode: Settings["tabStripMode"]) {
   noteSettingsPick("tabStripMode", tabStripMode);
 }
 
+export function chooseToolbarLook(toolbarLook: Settings["toolbarLook"]) {
+  useBrowser.getState().updateSettings({ toolbarLook });
+  noteSettingsPick("toolbarLook", toolbarLook);
+}
+
 export function chooseAfterClosingTab(afterClosingTab: Settings["afterClosingTab"]) {
   useBrowser.getState().updateSettings({ afterClosingTab });
   noteSettingsPick("afterClosingTab", ({ tabAbove: "above", tabBelow: "below", previouslyActive: "recent" } as const)[afterClosingTab]);
