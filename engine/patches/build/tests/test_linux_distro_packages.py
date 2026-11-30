@@ -172,6 +172,9 @@ class RpmTests(unittest.TestCase):
                       '/usr/share/applications/ardia-settings.desktop\n', '/usr/share/applications/ardia-import.desktop\n'):
             self.assertIn(owned, files)
         self.assertIn('%defattr(-,root,root,-)', files)
+        for owned in ('%config(noreplace) /etc/yum.repos.d/ardia.repo\n', '%config(noreplace) /etc/zypp/repos.d/ardia.repo\n',
+                      '%dir /etc/yum.repos.d\n', '%dir /etc/zypp\n', '%dir /etc/zypp/repos.d\n'):
+            self.assertIn(owned, files)
         self.assertIn('* Mon Nov 23 2026 Ardia <hello@ardia.dev> - 0.2.47~nightly.3-1', spec)
 
     def test_the_scriptlets_set_up_apparmor_and_take_it_away_only_on_removal(self):
@@ -215,6 +218,7 @@ class RpmTests(unittest.TestCase):
             built = formats.build_rpm(root, pathlib.Path(scratch) / 'ardia.rpm', '0.2.48-nightly.1', 'w1.gzdio')
             requires = run('rpm', '-qpR', built).stdout
             listing = run('rpm', '-qplv', built).stdout
+            configs = run('rpm', '-qpc', built).stdout
             version = run('rpm', '-qp', '--qf', '%{VERSION}', built).stdout
         self.assertEqual(version, '0.2.48~nightly.1')
         self.assertIn('libsecret-1.so.0()(64bit)', requires)
@@ -223,6 +227,108 @@ class RpmTests(unittest.TestCase):
         self.assertNotRegex(listing, r'(?m)^\S+\s+\d+ (?!root\s+root)')
         for name in formats.desktop_entries():
             self.assertRegex(listing, rf'-rw-r--r--\s+1 root\s+root .* /usr/share/applications/{re.escape(name)}\n')
+        for path in formats.RPM_REPO_FILES:
+            self.assertRegex(listing, rf'-rw-r--r--\s+1 root\s+root .* {re.escape(path)}\n')
+        self.assertEqual(sorted(configs.split()), sorted(formats.RPM_REPO_FILES))
+
+
+class RpmRepositoryTests(unittest.TestCase):
+    SITE = REPO / 'apps/site/public/rpm'
+    NGINX = (REPO / 'infra/site/nginx.conf').read_text()
+    RELEASES = 'https://github.com/ardia-browser/ardia/releases'
+
+    def repository(self, name):
+        lines = (LINUX / 'rpm' / name).read_text().splitlines()
+        self.assertEqual(lines[0], '[ardia]')
+        return dict(line.split('=', 1) for line in lines[1:])
+
+    def test_the_repository_files_check_every_signature(self):
+        self.assertEqual(sorted(formats.RPM_REPO_FILES.values()), ['ardia-zypper.repo', 'ardia.repo'])
+        for name in formats.RPM_REPO_FILES.values():
+            repository = self.repository(name)
+            self.assertEqual(repository['baseurl'], 'https://ardia.dev/rpm/stable/', name)
+            self.assertEqual(repository['gpgkey'], 'https://ardia.dev/rpm/ardia.asc', name)
+            for option in ('enabled', 'gpgcheck', 'repo_gpgcheck'):
+                self.assertEqual(repository[option], '1', f'{name} {option}')
+
+    def test_dnf_never_fails_a_system_update_over_ardia_and_dnf5_knows_every_option(self):
+        repository = self.repository('ardia.repo')
+        self.assertEqual(repository['skip_if_unavailable'], '1')
+        self.assertEqual(sorted(repository), ['baseurl', 'enabled', 'gpgcheck', 'gpgkey', 'name', 'repo_gpgcheck', 'skip_if_unavailable'])
+
+    def test_zypper_refreshes_ardia_on_its_own_and_checks_packages(self):
+        repository = self.repository('ardia-zypper.repo')
+        self.assertEqual((repository['autorefresh'], repository['pkg_gpgcheck'], repository['type']), ('1', '1', 'rpm-md'))
+
+    def test_the_site_serves_the_packaged_repository_files_and_the_committed_key(self):
+        for name in ('ardia.repo', 'ardia-zypper.repo', 'ardia.asc'):
+            self.assertEqual((self.SITE / name).read_bytes(), (LINUX / 'rpm' / name).read_bytes(), name)
+
+    @unittest.skipUnless(shutil.which('gpg'), 'gpg')
+    def test_the_committed_key_is_one_rsa_4096_signing_key(self):
+        with tempfile.TemporaryDirectory() as home:
+            listing = run('gpg', '--homedir', home, '--batch', '--with-colons', '--show-keys', LINUX / 'rpm/ardia.asc').stdout
+        keys = [line.split(':') for line in listing.splitlines() if line.startswith('pub:')]
+        self.assertEqual(len(keys), 1)
+        self.assertEqual((keys[0][2], keys[0][3]), ('4096', '1'))
+        self.assertIn('s', keys[0][11])
+        self.assertEqual(keys[0][6], '')
+
+    def location(self, pattern):
+        match = re.search(r'location ~ "\^' + re.escape(pattern) + r'(.+?)\$" \{(.*?)\n  \}', self.NGINX, re.S)
+        self.assertIsNotNone(match, pattern)
+        return match[1], match[2]
+
+    def test_nginx_redirects_the_repository_to_the_latest_stable_release(self):
+        names, body = self.location('/rpm/stable/repodata/')
+        names = re.compile(re.fullmatch(r'\(\?<rpm_repodata>(.+)\)', names)[1])
+        for name in ('repomd.xml', 'repomd.xml.asc', f'{DIGEST}-primary.xml.gz', f'{DIGEST}-filelists.xml.gz', f'{DIGEST}-other.xml.gz'):
+            self.assertTrue(names.fullmatch(name), name)
+        for name in ('', '../x', '.hidden', 'a/b', 'a\r\nSet-Cookie: x', 'a' * 129, 'a%2Fb'):
+            self.assertFalse(names.fullmatch(name), name)
+        self.assertIn(f'return 302 {self.RELEASES}/latest/download/ardia-rpm-repodata-$rpm_repodata;', body)
+        self.assertIn('add_header Cache-Control "no-store" always;', body)
+        exact = re.search(r'location = /rpm/stable/repodata/repomd\.xml \{(.*?)\n  \}', self.NGINX, re.S)
+        self.assertIsNotNone(exact)
+        self.assertIn(f'error_page 404 =302 {self.RELEASES}/latest/download/ardia-rpm-repodata-repomd.xml;', exact[1])
+        self.assertIn('mirror /_rpm_repo_check;', exact[1])
+        server = (LINUX / 'rpm/test-repo-server.py').read_text()
+        self.assertIn(f"NAME = re.compile(r'{names.pattern}')", server)
+
+    def test_nginx_sends_zypper_which_ignores_xml_base_to_the_release_of_the_package(self):
+        versions, body = self.location('/rpm/stable/Ardia-')
+        versions = re.compile(versions.replace('(?<rpm_version>', '(').removesuffix('-linux-x64\\.rpm'))
+        for version in ('0.2.50', '0.2.50-nightly.3'):
+            self.assertTrue(versions.fullmatch(version), version)
+        for version in ('0.2', '0.2.50-beta.1', '../0.2.50', '0.2.50/x'):
+            self.assertFalse(versions.fullmatch(version), version)
+        self.assertIn(f'return 302 {self.RELEASES}/download/v$rpm_version/Ardia-$rpm_version-linux-x64.rpm;', body)
+
+    def test_the_repository_check_counts_only_the_client_kind(self):
+        check = re.search(r'location = /_rpm_repo_check \{(.*?)\n  \}', self.NGINX, re.S)[1]
+        self.assertIn('internal;', check)
+        self.assertIn('proxy_pass_request_headers off;', check)
+        body = json.loads(re.search(r"proxy_set_body '(.*)';", check)[1].replace('${dollar}', '$'))
+        attributes = {item['key']: item['value'] for item in body['resourceLogs'][0]['scopeLogs'][0]['logRecords'][0]['attributes']}
+        self.assertEqual(sorted(attributes), ['$lib', 'client', 'distinct_id', 'event', 'timestamp', 'uuid'])
+        self.assertEqual(attributes['client'], {'stringValue': '$rpm_repo_client'})
+        clients = re.search(r'map \$http_user_agent \$rpm_repo_client \{(.*?)\n\}', self.NGINX, re.S)[1]
+        self.assertEqual(sorted(line.split()[-1].rstrip(';') for line in clients.strip().splitlines()), ['dnf', 'other', 'packagekit', 'zypper'])
+
+    @unittest.skipUnless(shutil.which('gpg'), 'gpg')
+    def test_a_new_key_is_rsa_4096_and_its_private_half_is_private(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            folder = pathlib.Path(scratch)
+            result = run(LINUX / 'rpm/new-signing-key.sh', '--public', folder / 'a.asc', '--public', folder / 'b.asc', '--private', folder / 'key.asc')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((folder / 'key.asc').stat().st_mode & 0o777, 0o600)
+            self.assertIn('BEGIN PGP PRIVATE KEY BLOCK', (folder / 'key.asc').read_text())
+            self.assertEqual((folder / 'a.asc').read_bytes(), (folder / 'b.asc').read_bytes())
+            self.assertRegex(result.stdout, r'(?m)^fingerprint [0-9A-F]{40}$')
+            again = run(LINUX / 'rpm/new-signing-key.sh', '--public', folder / 'c.asc', '--private', folder / 'key.asc')
+            self.assertNotEqual(again.returncode, 0)
+            self.assertIn('already exists', again.stderr)
+            self.assertFalse((folder / 'c.asc').exists())
 
 
 class FlatpakTests(unittest.TestCase):

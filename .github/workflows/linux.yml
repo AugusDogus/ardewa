@@ -53,6 +53,8 @@ on:
       - "scripts/agent/locked"
       - "scripts/release/official-plugins.py"
       - ".claude/skills/release/scripts/publish.sh"
+      - "apps/site/public/rpm/**"
+      - "infra/site/nginx.conf"
       - "docs/linux-port.md"
       - "docs/engine-build.md"
       - "docs/engine-build-windows.md"
@@ -349,7 +351,7 @@ jobs:
         with:
           name: ${{ needs.package.outputs.package_name }}
           path: ${{ runner.temp }}/package
-      - name: RPM package installs
+      - name: RPM package, signed with a key made for this run, installs and updates from its repository
         if: matrix.format == 'rpm'
         run: scripts/linux/rpm-install-test.sh "$RUNNER_TEMP/package/dist/$PACKAGE_NAME.rpm"
       - name: Flatpak

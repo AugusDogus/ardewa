@@ -57,6 +57,17 @@ done <<<"$delta_lines"
 echo "PASS  $deltas Sparkle delta(s) join the release"
 "$root/scripts/release/check-packages.sh" "$dist" "$version" || die "the update zip or the DMG isn't laid out as installs expect (scripts/release/check-packages.sh)"
 linux="$dist/linux"
+rpm_repodata=()
+rpm_repodata_in() {
+  local folder=$1 listed
+  [ -f "$folder/ardia-rpm-repodata-repomd.xml" ] && [ -f "$folder/ardia-rpm-repodata-repomd.xml.asc" ] || return 1
+  rpm_repodata=("$folder/ardia-rpm-repodata-repomd.xml" "$folder/ardia-rpm-repodata-repomd.xml.asc")
+  while read -r listed; do
+    [ -f "$folder/ardia-rpm-repodata-$listed" ] || die "$folder/ardia-rpm-repodata-repomd.xml lists repodata/$listed, but there is no ardia-rpm-repodata-$listed beside it"
+    rpm_repodata+=("$folder/ardia-rpm-repodata-$listed")
+  done < <(sed -n 's|.*<location href="repodata/\([0-9A-Za-z][0-9A-Za-z._-]*\)".*|\1|p' "$folder/ardia-rpm-repodata-repomd.xml")
+  [ ${#rpm_repodata[@]} -gt 2 ] || die "$folder/ardia-rpm-repodata-repomd.xml lists no metadata files"
+}
 if [ -d "$linux" ]; then
   linux_package="$linux/Ardia-$version-linux-x64.tar.xz"
   linux_cli="$linux/ardia-cli-$version-linux-x64.tar.gz"
@@ -67,13 +78,27 @@ if [ -d "$linux" ]; then
   grep -q '^engine key [0-9a-f]\{40\} (exact[,)]' "$provenance" && ! grep -q 'uncommitted changes' "$provenance" \
     || die "$linux is a Linux test build (an inexact engine or uncommitted changes, $provenance), not a release"
   linux_files=("$linux_package" "$linux_appimage" "$linux_arch" "$linux_cli")
+  rpm_shipped=0
   for format in deb rpm flatpak; do
     if grep -q "^$format dropped" "$provenance"; then
       echo "note: $(grep -m1 "^$format dropped" "$provenance"): the release ships without the .$format"
     else
       linux_files+=("$linux/Ardia-$version-linux-x64.$format")
+      [ "$format" != rpm ] || rpm_shipped=1
     fi
   done
+  if [ "$rpm_shipped" = 1 ]; then
+    grep -q '^rpm signed [0-9A-F]\{40\}$' "$provenance" \
+      || die "$linux/Ardia-$version-linux-x64.rpm isn't signed ($provenance has no \"rpm signed\" line): sign it with scripts/linux/rpm/sign-release.sh --dir $linux --key <LINUX_RPM_GPG_PRIVATE_KEY file>, or drop it with an \"rpm dropped: <reason>\" line"
+    echo "PASS  the .rpm is signed ($(sed -n 's/^rpm signed //p' "$provenance"))"
+    if [ "$channel" = stable ]; then
+      rpm_repodata_in "$linux" || die "$linux has no ardia-rpm-repodata-repomd.xml and .asc, the dnf and zypper repository of the signed .rpm (scripts/linux/rpm/sign-release.sh writes them)"
+      gzip -dc "$linux"/ardia-rpm-repodata-*-primary.xml.gz 2>/dev/null | grep -q "xml:base=\"$REPO_URL/releases/download/v$version/\"" \
+        || die "the repository metadata in $linux doesn't locate the .rpm on the v$version release"
+      assets+=("${rpm_repodata[@]}")
+      echo "PASS  the dnf and zypper repository joins the release: ${rpm_repodata[*]##*/}"
+    fi
+  fi
   linux_sums=()
   for file in "${linux_files[@]}"; do
     for asset in "$file" "$file.sha256"; do
@@ -134,6 +159,24 @@ trap 'release_lock; rm -rf "$work"' EXIT
 trap 'exit 130' INT TERM HUP
 take_lock "$version" "$dry" "$break_lock"
 stable_tag="$(latest_stable_tag)"
+if [ "$channel" = stable ] && [ ${#rpm_repodata[@]} -eq 0 ]; then
+  stable_assets="$(gh release view "$stable_tag" -R "$REPO" --json assets -q '.assets[].name')" \
+    || die "couldn't list $stable_tag's assets, so its dnf and zypper repository can't move to $version"
+  if grep -q '^ardia-rpm-repodata-' <<<"$stable_assets"; then
+    carried="$work/rpm-repodata"
+    mkdir -p "$carried"
+    for attempt in 1 2 3; do
+      gh release download "$stable_tag" -R "$REPO" -p 'ardia-rpm-repodata-*' -D "$carried" --clobber && break
+      [ "$attempt" = 3 ] && die "$stable_tag's ardia-rpm-repodata-* files wouldn't download: publishing $version as latest would empty https://ardia.dev/rpm/stable/"
+      sleep 5
+    done
+    rpm_repodata_in "$carried" || die "$stable_tag has ardia-rpm-repodata-* files but no repomd.xml and .asc among them"
+    assets+=("${rpm_repodata[@]}")
+    echo "PASS  $stable_tag's dnf and zypper repository moves to $version unchanged (its .rpm stays on $stable_tag): ${rpm_repodata[*]##*/}"
+  else
+    echo "note: $stable_tag has no dnf and zypper repository to carry, and $version ships no .rpm: https://ardia.dev/rpm/stable/ stays empty"
+  fi
+fi
 
 merged="$feed"
 [ "$dry" = 1 ] && merged="$work/appcast.xml"

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import gzip
 import hashlib
 import importlib.util
 import io
@@ -180,23 +181,40 @@ class PublishLinuxAssetsTests(unittest.TestCase):
         script = (REPO / '.claude/skills/release/scripts/publish.sh').read_text()
         return script[script.index('linux="$dist/linux"'):script.index('windows="$dist/windows"')]
 
-    def publish(self, dist):
+    def publish(self, dist, version=STABLE):
         script = 'die() { echo "error: $*" >&2; exit 1; }\nassets=()\n' + self.linux_section() + 'printf "asset %s\\n" "${assets[@]##*/}"\n'
+        channel = 'nightly' if '-' in version else 'stable'
         return subprocess.run(['bash', '-c', script], capture_output=True, text=True, timeout=30,
-                              env={**os.environ, 'dist': str(dist), 'version': self.STABLE}, cwd=dist)
+                              env={**os.environ, 'dist': str(dist), 'version': version, 'channel': channel,
+                                   'REPO_URL': 'https://github.com/ardia-browser/ardia'}, cwd=dist)
 
     def assets(self, result):
-        return {line.split(' ', 1)[1] for line in result.stdout.splitlines() if line.startswith('asset ')}
+        return {line.split(' ', 1)[1] for line in result.stdout.splitlines() if line.startswith('asset ') and line != 'asset '}
 
-    def dist(self, scratch, provenance_extra=''):
+    FINGERPRINT = 'E9FD93B7F1EA6E95BEBF85B945F9731062B3F177'
+    METADATA = ('ab' * 32 + '-primary.xml.gz', 'cd' * 32 + '-filelists.xml.gz')
+
+    def repodata(self, linux, version):
+        listed = ''.join(f'  <data><location href="repodata/{name}"/></data>\n' for name in self.METADATA)
+        (linux / 'ardia-rpm-repodata-repomd.xml').write_text(f'<repomd>\n{listed}</repomd>\n')
+        (linux / 'ardia-rpm-repodata-repomd.xml.asc').write_text('-----BEGIN PGP SIGNATURE-----\n')
+        primary = f'<location xml:base="https://github.com/ardia-browser/ardia/releases/download/v{version}/" href="Ardia-{version}-linux-x64.rpm"/>'
+        (linux / f'ardia-rpm-repodata-{self.METADATA[0]}').write_bytes(gzip.compress(primary.encode()))
+        (linux / f'ardia-rpm-repodata-{self.METADATA[1]}').write_bytes(gzip.compress(b'<filelists/>'))
+
+    def repodata_names(self):
+        return {'ardia-rpm-repodata-repomd.xml', 'ardia-rpm-repodata-repomd.xml.asc', *(f'ardia-rpm-repodata-{name}' for name in self.METADATA)}
+
+    def dist(self, scratch, provenance_extra='', version=STABLE):
         dist = pathlib.Path(scratch)
         linux = dist / 'linux'
         linux.mkdir()
         for template in self.NAMES:
-            name = template.format(v=self.STABLE)
+            name = template.format(v=version)
             (linux / name).write_bytes(name.encode())
             (linux / f'{name}.sha256').write_text(f'{hashlib.sha256(name.encode()).hexdigest()}  {name}\n')
-        (linux / 'provenance.txt').write_text(f'engine key {"a" * 40} (exact), from /engine\n{provenance_extra}')
+        (linux / 'provenance.txt').write_text(f'engine key {"a" * 40} (exact), from /engine\nrpm signed {self.FINGERPRINT}\n{provenance_extra}')
+        self.repodata(linux, version)
         return dist, linux
 
     def test_every_linux_asset_and_its_digest_join_the_release(self):
@@ -205,7 +223,54 @@ class PublishLinuxAssetsTests(unittest.TestCase):
             result = self.publish(dist)
             self.assertEqual(result.returncode, 0, result.stderr)
             expected = {template.format(v=self.STABLE) + suffix for template in self.NAMES for suffix in ('', '.sha256')}
-            self.assertEqual(self.assets(result), expected)
+            self.assertEqual(self.assets(result), expected | self.repodata_names())
+
+    def test_an_unsigned_rpm_never_ships(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            dist, linux = self.dist(scratch)
+            provenance = linux / 'provenance.txt'
+            provenance.write_text(provenance.read_text().replace(f'rpm signed {self.FINGERPRINT}\n', ''))
+            result = self.publish(dist)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("isn't signed", result.stderr)
+            self.assertIn('scripts/linux/rpm/sign-release.sh', result.stderr)
+
+    def test_a_stable_needs_the_repository_of_its_signed_rpm(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            dist, linux = self.dist(scratch)
+            (linux / f'ardia-rpm-repodata-{self.METADATA[1]}').unlink()
+            result = self.publish(dist)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(f'lists repodata/{self.METADATA[1]}', result.stderr)
+        with tempfile.TemporaryDirectory() as scratch:
+            dist, linux = self.dist(scratch)
+            (linux / 'ardia-rpm-repodata-repomd.xml.asc').unlink()
+            result = self.publish(dist)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('no ardia-rpm-repodata-repomd.xml and .asc', result.stderr)
+        with tempfile.TemporaryDirectory() as scratch:
+            dist, linux = self.dist(scratch)
+            self.repodata(linux, '0.2.47')
+            result = self.publish(dist)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(f"doesn't locate the .rpm on the v{self.STABLE} release", result.stderr)
+
+    def test_a_nightly_ships_its_signed_rpm_without_the_repository(self):
+        nightly = '0.2.49-nightly.2'
+        with tempfile.TemporaryDirectory() as scratch:
+            dist, _ = self.dist(scratch, version=nightly)
+            result = self.publish(dist, nightly)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(f'Ardia-{nightly}-linux-x64.rpm', self.assets(result))
+            self.assertFalse(self.assets(result) & self.repodata_names())
+
+    def test_a_dropped_rpm_ships_no_repository(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            dist, linux = self.dist(scratch, 'rpm dropped: the linux-rpm-sign job ended failure, so it isn\'t signed\n')
+            result = self.publish(dist)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(self.assets(result) & self.repodata_names())
+            self.assertNotIn(f'Ardia-{self.STABLE}-linux-x64.rpm', self.assets(result))
 
     def test_the_arch_source_package_is_required(self):
         with tempfile.TemporaryDirectory() as scratch:
@@ -248,6 +313,45 @@ class PublishLinuxAssetsTests(unittest.TestCase):
                 self.assertNotIn(name, self.assets(result))
                 self.assertIn(f'Ardia-{self.STABLE}-linux-x64.deb', self.assets(result))
                 self.assertIn(f'ships without the .{suffix}', result.stdout)
+
+    def carry(self, dist, listed, files=None):
+        script = (REPO / '.claude/skills/release/scripts/publish.sh').read_text()
+        start = 'stable_tag="$(latest_stable_tag)"\n'
+        carry = script[script.index(start) + len(start):script.index('merged="$feed"')]
+        names = ' '.join(f"'{name}'" for name in listed) or "''"
+        fake_gh = ('gh() {\n  case "$1 $2" in\n'
+                   f'    "release view") printf \'%s\\n\' {names} ;;\n'
+                   '    "release download") shift 2; while [ $# -gt 0 ]; do [ "$1" = -D ] && dir=$2; shift; done; '
+                   f'cp {files or "/nonexistent"}/ardia-rpm-repodata-* "$dir"/ ;;\n'
+                   '  esac\n}\n')
+        harness = ('die() { echo "error: $*" >&2; exit 1; }\nassets=()\n' + fake_gh + self.linux_section() + 'stable_tag=v0.2.47\n' + carry
+                   + 'printf "asset %s\\n" "${assets[@]##*/}"\n')
+        return subprocess.run(['bash', '-c', harness], capture_output=True, text=True, timeout=30,
+                              env={**os.environ, 'dist': str(dist), 'version': self.STABLE, 'channel': 'stable', 'work': str(dist),
+                                   'REPO': 'ardia-browser/ardia', 'REPO_URL': 'https://github.com/ardia-browser/ardia'}, cwd=dist)
+
+    def test_a_stable_without_linux_keeps_the_last_repository(self):
+        with tempfile.TemporaryDirectory() as scratch, tempfile.TemporaryDirectory() as previous:
+            self.repodata(pathlib.Path(previous), '0.2.47')
+            result = self.carry(pathlib.Path(scratch), ['Ardia-0.2.47.dmg', *sorted(self.repodata_names())], previous)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(self.assets(result), self.repodata_names())
+            self.assertIn("v0.2.47's dnf and zypper repository moves to", result.stdout)
+
+    def test_a_stable_without_linux_or_an_earlier_repository_ships_none(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            result = self.carry(pathlib.Path(scratch), ['Ardia-0.2.47.dmg'])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(self.assets(result), set())
+            self.assertIn('stays empty', result.stdout)
+
+    def test_a_carried_repository_must_be_whole(self):
+        with tempfile.TemporaryDirectory() as scratch, tempfile.TemporaryDirectory() as previous:
+            self.repodata(pathlib.Path(previous), '0.2.47')
+            (pathlib.Path(previous) / f'ardia-rpm-repodata-{self.METADATA[0]}').unlink()
+            result = self.carry(pathlib.Path(scratch), sorted(self.repodata_names()), previous)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(f'lists repodata/{self.METADATA[0]}', result.stderr)
 
     def test_a_wrong_digest_fails(self):
         with tempfile.TemporaryDirectory() as scratch:

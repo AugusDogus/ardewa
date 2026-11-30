@@ -8,7 +8,8 @@ builds apps/desktop/dist/linux, the ardia CLI and lib/ardia/ardia-update-verify
 (scripts/linux/update-verify.sh), prepares uBlock Origin, packages
 Ardia-<version>-linux-x64.tar.xz with lib/ardia/VERSION and the CLI, and the
 same build as Ardia-<version>-linux-x64.deb and .AppImage and, from the
-tarball, Ardia-<version>-linux-x64.rpm and the Flatpak bundle
+tarball, Ardia-<version>-linux-x64.rpm (unsigned: scripts/linux/rpm/sign-release.sh
+signs it and writes its dnf and zypper repository) and the Flatpak bundle
 Ardia-<version>-linux-x64.flatpak (dev.ardia.Ardia), writes
 ardia-bin-<version>.src.tar.gz (the Arch PKGBUILD and .SRCINFO pinned to that
 tarball), the .sha256 files and provenance.txt, runs the smoke gate on the
@@ -111,6 +112,7 @@ release_output_entry() {
     ardia-bin-*.src.tar.gz|ardia-bin-*.src.tar.gz.sha256) return 0 ;;
     ardia-cli-*-linux-x64.tar.gz|ardia-cli-*-linux-x64.tar.gz.sha256) return 0 ;;
     Ardia-*-linux-update.txt|Ardia-*-linux-update.txt.sig) return 0 ;;
+    ardia-rpm-repodata-*) return 0 ;;
   esac
   return 1
 }
@@ -291,7 +293,13 @@ else
   printf '  node scripts/linux/sign-update.mjs --key <LINUX_UPDATE_ED_PRIVATE_KEY pem> --dir %q --version %s\n' "$out" "$version"
   printf 'and upload both with\n  gh release upload v%s -R %s %q %q\n' "$version" "$REPO" "$out/$update_name" "$out/$update_name.sig"
 fi
-[ -z "$rpm_dropped" ] || echo "Left out: the .rpm ($rpm_dropped)."
+if [ -z "$rpm_dropped" ]; then
+  echo "The .rpm is UNSIGNED: publish.sh refuses it until it is signed. Sign it and build its dnf and zypper repository with"
+  printf '  scripts/linux/rpm/sign-release.sh --dir %q --key <LINUX_RPM_GPG_PRIVATE_KEY file>\n' "$out"
+  echo "which rewrites its .sha256 and provenance.txt; a stable release also uploads the ardia-rpm-repodata-* files it writes."
+else
+  echo "Left out: the .rpm ($rpm_dropped)."
+fi
 [ "$flatpak_built" = 1 ] || echo "Left out: the Flatpak (building it failed, flatpak-build.log)."
 echo "Install-test the .deb, the .rpm and the Flatpak with scripts/linux/deb-install-test.sh, rpm-install-test.sh and flatpak-install-test.sh, then"
 echo "publish it on the v$version release (made by the macOS release) with:"

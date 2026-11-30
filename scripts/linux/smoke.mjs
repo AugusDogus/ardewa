@@ -31,7 +31,7 @@ ARDIA_BACKGROUND=1, a throwaway profile and HOME, the sandbox on) without
   staged-install    install.sh --destdir stages the launcher, desktop entries, runtime and polkit policy,
                     and lib/ardia/VERSION and lib/ardia/cli when the package has them; for a .deb its
                     control file, maintainer scripts, setuid chrome-sandbox, policy and AppArmor profile;
-                    for an .rpm its header, root-owned files, setuid chrome-sandbox, scriptlets, AppArmor
+                    for an .rpm its header, root-owned files, setuid chrome-sandbox, scriptlets, repository files, AppArmor
                     profile, a policy without the self-update action, since the package manager updates it,
                     and no requirement on a library it bundles or on the Qt its shims load only where installed;
                     for an AppImage its type 2 header, AppRun and no setuid helper
@@ -196,6 +196,7 @@ export function rpmLayoutProblems(listing, fields) {
   expect("/usr/share/ardia/apparmor/ardia", (e) => e.mode === "-rw-r--r--", "is not 0644");
   for (const name of DESKTOP_ENTRIES) expect(`/usr/share/applications/${name}`, (e) => e.mode === "-rw-r--r--", "is not 0644");
   expect("/usr/share/licenses/ardia/copyright", (e) => e.mode === "-rw-r--r--", "is not 0644");
+  for (const path of ["/etc/yum.repos.d/ardia.repo", "/etc/zypp/repos.d/ardia.repo"]) expect(path, (e) => e.mode === "-rw-r--r--", "is not 0644");
   if (fields.name !== "ardia") problems.push(`the package is called ${fields.name}, not ardia`);
   if (fields.arch !== "x86_64") problems.push(`the architecture is ${fields.arch}, not x86_64`);
   if (!/\/etc\/apparmor\.d\/ardia/.test(fields.scripts ?? "")) problems.push("the scriptlets never install the AppArmor profile");

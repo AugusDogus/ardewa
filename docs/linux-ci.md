@@ -19,7 +19,8 @@ Hosted CI never runs `gclient sync`, GN or a Chromium build.
 | [`scripts/linux/release.sh`](../scripts/linux/release.sh) | Builds a versioned Linux release with the CLI, smoke-tests it and prints the upload command; the Release workflow's `linux` job runs it |
 | [`scripts/linux/linux_formats.py`](../scripts/linux/linux_formats.py) | Builds the `.deb` (its `Depends` read from the binaries), the `.rpm` (rpm's own dependency generator) and the AppImage from package.py's staged tree, and the Flatpak bundle and its Flathub manifest from the tarball |
 | [`scripts/linux/deb-install-test.sh`](../scripts/linux/deb-install-test.sh) | Installs and purges a `.deb` in Debian 13 and Ubuntu 24.04 containers |
-| [`scripts/linux/rpm-install-test.sh`](../scripts/linux/rpm-install-test.sh) | Installs, upgrades and removes an `.rpm` in Fedora 43 and AlmaLinux 9 (dnf) and openSUSE Tumbleweed (zypper) containers |
+| [`scripts/linux/rpm-install-test.sh`](../scripts/linux/rpm-install-test.sh) | Signs an `.rpm` with a key made for the run, then installs it, upgrades to it from a file and from its signed repository, refuses tampered metadata and a package signed by another key, and removes it, in Fedora 43 and AlmaLinux 9 (dnf) and openSUSE Tumbleweed (zypper) containers |
+| [`scripts/linux/rpm/`](../scripts/linux/rpm) | The `.rpm`'s scriptlets and repository files (`ardia.repo` for dnf, `ardia-zypper.repo`), the public signing key `ardia.asc`, `new-signing-key.sh` (makes the key), `sign-release.sh` (signs the `.rpm` and builds and signs its dnf and zypper repository) and the install test's helpers |
 | [`scripts/linux/flatpak-install-test.sh`](../scripts/linux/flatpak-install-test.sh) | Installs, runs and uninstalls the Flatpak bundle in Ubuntu 24.04 and Fedora 43 containers |
 | [`scripts/linux/arch/`](../scripts/linux/arch) | The Arch package `ardia-bin`: PKGBUILD and `.SRCINFO`, `update-pkgbuild.sh` to point them at a release, `publish-aur.sh` to push them to the AUR |
 
@@ -140,7 +141,8 @@ package job red after almost every merge.
   9. uploads the tarball, the `.deb`, the `.rpm`, the AppImage, their SHA-256 files and `results.json` for seven
      days.
 - **`distro-packages`.** On a full run, after `package`, two runners download its artifact: one runs
-  `scripts/linux/rpm-install-test.sh` on the `.rpm`, the other installs `flatpak` and `flatpak-builder`, builds the
+  `scripts/linux/rpm-install-test.sh` on the `.rpm`, which signs it and its repository with a key made for the run
+  (pull requests never see `LINUX_RPM_GPG_PRIVATE_KEY`), the other installs `flatpak` and `flatpak-builder`, builds the
   Flatpak from the tarball (`linux_formats.py from-tarball --flatpak`), runs `scripts/linux/flatpak-install-test.sh`
   on it and uploads the bundle for seven days. A failure fails the run.
 
@@ -172,8 +174,8 @@ It refuses any sandbox-disabling switch. Every check must run and pass:
    `lib/ardia/VERSION` and `lib/ardia/cli/` when the package has them. For a `.deb` it checks the control file, the
    maintainer scripts, root ownership, the setuid `chrome-sandbox`, the policy and the AppArmor profile; for an
    `.rpm` its name, architecture and version, root ownership, the setuid `chrome-sandbox`, the launcher link, the
-   licence, the scriptlet that installs the AppArmor profile and a policy without the self-update action; for an
-   AppImage the type 2 header, `AppRun` and that no setuid helper is inside.
+   licence, the two repository files, the scriptlet that installs the AppArmor profile and a policy without the
+   self-update action; for an AppImage the type 2 header, `AppRun` and that no setuid helper is inside.
 9. `app-version`: `systemInfo.appVersion` is `lib/ardia/VERSION`.
 10. `cli-install`: the bundled installer installs the bundled CLI the way the browser does
     (`--version <VERSION> --sha256 <digest>`, `ARDIA_CLI_URL=file://…`). `HOME`, `XDG_DATA_HOME`, `ARDIA_CLI_HOME` and
@@ -249,11 +251,35 @@ The `linux-sign` job, the only one that sees the `LINUX_UPDATE_ED_PRIVATE_KEY` s
 signs `Ardia-<version>-linux-update.txt` with `scripts/linux/sign-update.mjs`, which refuses a key that doesn't match
 `scripts/linux/linux-update.pem`; it uploads the manifest and its `.sig` as the `linux-update` artifact. When signing
 fails, `publish` warns and the release ships without them, so installed Linux apps fall back to the release page for it.
-`publish` puts that artifact in `dist/<version>/linux/`, and `publish.sh` attaches the assets to the GitHub release it
-creates. It refuses a Linux folder whose provenance names an inexact engine or uncommitted changes. A dry run
+The `linux-rpm-sign` job, the only one that sees the `LINUX_RPM_GPG_PRIVATE_KEY` secret (the ASCII-armored private
+half of `scripts/linux/rpm/ardia.asc`, no passphrase), installs `rpm`, `createrepo-c` and `gnupg` from apt and runs
+`scripts/linux/rpm/sign-release.sh` on the `linux` artifact: it signs the `.rpm`, verifies it against
+`scripts/linux/rpm/ardia.asc` in a scratch rpmdb, rewrites its `.sha256` and the `rpm` line of `provenance.txt`, adds
+`rpm signed <fingerprint>`, and builds and signs the repository metadata (`ardia-rpm-repodata-*`, linux-port.md ›
+Packaging and installing › RPM package). It uploads those as the `linux-rpm` artifact, which `publish` lays over the
+`linux` one. A missing secret, a key that isn't the committed one, or a signature that doesn't verify fails the job
+with an error, and then `publish` deletes the unsigned `.rpm`, adds `rpm dropped: the linux-rpm-sign job ended
+<result>, so it isn't signed` and warns: a release never ships an unsigned `.rpm`, and `publish.sh` refuses one
+without the `rpm signed` line. An `.rpm` that `linux` already dropped leaves the job nothing to sign.
+`publish` puts those artifacts in `dist/<version>/linux/`, and `publish.sh` attaches the assets to the GitHub release
+it creates; a stable also gets the `ardia-rpm-repodata-*` files (`https://ardia.dev/rpm/stable/` redirects to the latest
+stable release's), checked to be whole and to locate the `.rpm` on this release, and a stable without a signed `.rpm`
+gets the previous stable's copied over, so the repository keeps offering that release. A nightly's `.rpm` is signed
+but its metadata isn't attached, since `releases/latest` never points at a prerelease. It refuses a Linux folder whose provenance names an inexact engine or uncommitted changes. A dry run
 publishes nothing. When the `linux` job fails, usually because the release's engine key has no published Linux
 engine, the Mac release still ships: `publish` warns and the release has no Linux assets until someone builds them
 with `release.sh` and uploads them by hand.
+
+### The rpm signing key
+
+The `.rpm` and its repository are signed with one RSA 4096 OpenPGP key. To make it (or replace it):
+
+1. run `scripts/linux/rpm/new-signing-key.sh`: it makes the key in a throwaway GNUPGHOME, writes the public key to
+   `scripts/linux/rpm/ardia.asc` and `apps/site/public/rpm/ardia.asc`, and the private key to a new 0600 file whose
+   path it prints. It never uploads anything;
+2. `gh secret set LINUX_RPM_GPG_PRIVATE_KEY -R ardia-browser/ardia < <that file>`, then delete the file;
+3. commit both public key files and deploy the site (`infra/site/deploy.sh`), so `https://ardia.dev/rpm/ardia.asc`
+   serves the key dnf and zypper import.
 
 ### The AUR
 
