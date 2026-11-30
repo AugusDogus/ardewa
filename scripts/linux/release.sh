@@ -283,7 +283,9 @@ echo
 [ -z "$dirty" ] || echo "NOT a release: built with uncommitted changes."
 du -sh "${built_names[@]/#/$out/}" "$out/$cli_name"
 upload=()
-for built in "${built_names[@]}" "$cli_name"; do upload+=("$out/$built" "$out/$built.sha256"); done
+for built in "${built_names[@]}" "$cli_name"; do
+  [ "$built" = "$rpm_name" ] || upload+=("$out/$built" "$out/$built.sha256")
+done
 echo
 if [ -n "$update_key" ]; then
   upload+=("$out/$update_name" "$out/$update_name.sig")
@@ -293,19 +295,24 @@ else
   printf '  node scripts/linux/sign-update.mjs --key <LINUX_UPDATE_ED_PRIVATE_KEY pem> --dir %q --version %s\n' "$out" "$version"
   printf 'and upload both with\n  gh release upload v%s -R %s %q %q\n' "$version" "$REPO" "$out/$update_name" "$out/$update_name.sig"
 fi
-if [ -z "$rpm_dropped" ]; then
-  echo "The .rpm is UNSIGNED: publish.sh refuses it until it is signed. Sign it and build its dnf and zypper repository with"
-  printf '  scripts/linux/rpm/sign-release.sh --dir %q --key <LINUX_RPM_GPG_PRIVATE_KEY file>\n' "$out"
-  echo "which rewrites its .sha256 and provenance.txt; a stable release also uploads the ardia-rpm-repodata-* files it writes."
-else
-  echo "Left out: the .rpm ($rpm_dropped)."
-fi
+[ -z "$rpm_dropped" ] || echo "Left out: the .rpm ($rpm_dropped)."
 [ "$flatpak_built" = 1 ] || echo "Left out: the Flatpak (building it failed, flatpak-build.log)."
 echo "Install-test the .deb, the .rpm and the Flatpak with scripts/linux/deb-install-test.sh, rpm-install-test.sh and flatpak-install-test.sh, then"
 echo "publish it on the v$version release (made by the macOS release) with:"
 printf '  gh release upload v%s -R %s' "$version" "$REPO"
 printf ' %q' "${upload[@]}"
 printf '\n'
+if [ -z "$rpm_dropped" ]; then
+  echo "The .rpm is UNSIGNED, so that command leaves it out. Sign it and build its dnf and zypper repository with"
+  printf '  scripts/linux/rpm/sign-release.sh --dir %q --key <LINUX_RPM_GPG_PRIVATE_KEY file>\n' "$out"
+  if [ "$channel" = stable ]; then
+    echo "then upload the signed .rpm, its .sha256 and the repository, replacing the one publish.sh carried from the stable before:"
+    printf '  gh release upload v%s -R %s --clobber %q %q %q/ardia-rpm-repodata-*\n' "$version" "$REPO" "$out/$rpm_name" "$out/$rpm_name.sha256" "$out"
+  else
+    echo "then upload the signed .rpm and its .sha256 (a nightly carries no repository):"
+    printf '  gh release upload v%s -R %s %q %q\n' "$version" "$REPO" "$out/$rpm_name" "$out/$rpm_name.sha256"
+  fi
+fi
 if [ "$channel" = stable ]; then
   echo "then, unless the Release workflow's aur job did it, move the AUR package to it (docs/linux-ci.md › The AUR):"
   printf '  scripts/linux/arch/publish-aur.sh %s --package %q\n' "$version" "$out/$package_name"

@@ -14,14 +14,16 @@ LINUX_RPM_GPG_PRIVATE_KEY secret (the Release workflow'"'"'s linux-rpm-sign job)
 3. verifies it against --public-key in a scratch rpmdb (rpm --import, rpm -K):
    a signature by any other key, or none, fails;
 4. rewrites its .sha256, and in DIR/provenance.txt, if there is one, the rpm
-   digest line, and adds "rpm signed <fingerprint>", which publish.sh needs
-   before it ships an .rpm;
+   digest line, and adds "rpm signed <fingerprint> <sha256 of the signed .rpm>",
+   which publish.sh checks the .rpm it ships against;
 5. builds the repository metadata with createrepo_c over that .rpm, its
    location based at https://github.com/ardia-browser/ardia/releases/download/v<version>/
    so dnf and zypper download it straight from the GitHub release, signs
    repomd.xml with a detached armored signature (repomd.xml.asc), verifies it
    against --public-key, and writes every file as DIR/ardia-rpm-repodata-<name>
-   (a release asset can'"'"'t hold a /), replacing any from an earlier run.
+   (a release asset can'"'"'t hold a /), replacing any from an earlier run, once
+   scripts/linux/rpm/repodata.py finds every file at the checksum repomd.xml
+   gives and the package at the signed .rpm'"'"'s sha256.
    https://ardia.dev/rpm/stable/repodata/<name> redirects to the latest
    stable release'"'"'s ardia-rpm-repodata-<name> (infra/site/nginx.conf).
 
@@ -31,8 +33,9 @@ LINUX_RPM_GPG_PRIVATE_KEY secret (the Release workflow'"'"'s linux-rpm-sign job)
   --public-key FILE  the public key the .rpm and the metadata must verify with
   -h, --help         show this help
 
+The version is <major>.<minor>.<patch>[-<channel>.<n>], as package.py takes it.
 It needs gpg, rpm, rpmsign and createrepo_c (apt install gnupg rpm createrepo-c,
-dnf install gnupg2 rpm-sign createrepo_c) and sha256sum.'
+dnf install gnupg2 rpm-sign createrepo_c), python3 and sha256sum.'
 
 die() { echo "sign-release.sh: $*" >&2; exit 1; }
 
@@ -55,7 +58,7 @@ done
 [ -d "$dir" ] || die "no folder $dir"
 [ -s "$key" ] || die "no private key at $key"
 [ -s "$public" ] || die "no public key at $public"
-for tool in gpg gpgconf rpm rpmsign createrepo_c sha256sum; do
+for tool in gpg gpgconf rpm rpmsign createrepo_c python3 sha256sum; do
   command -v "$tool" >/dev/null || die "$tool is required (apt install gnupg rpm createrepo-c, dnf install gnupg2 rpm-sign createrepo_c)"
 done
 dir=$(cd "$dir" && pwd -P)
@@ -65,7 +68,7 @@ rpm_file=${rpms[0]}
 name=${rpm_file##*/}
 version=${name#Ardia-}
 version=${version%-linux-x64.rpm}
-[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-nightly\.[0-9]+)?$ ]] || die "$name names version $version, neither <major>.<minor>.<patch> nor <major>.<minor>.<patch>-nightly.<n>"
+[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-z]+\.[0-9]+)?$ ]] || die "$name names version $version, neither <major>.<minor>.<patch> nor <major>.<minor>.<patch>-<channel>.<n>"
 packaged=$(rpm -qp --qf '%{NAME} %{VERSION} %{ARCH}' "$rpm_file" 2>/dev/null) || die "$name doesn't read as an rpm"
 [ "$packaged" = "ardia ${version/-/\~} x86_64" ] || die "$name holds $packaged, not ardia ${version/-/\~} x86_64"
 provenance=$dir/provenance.txt
@@ -121,7 +124,7 @@ if [ "$repo_only" = 0 ]; then
       { print }
       END { if (!found) exit 3 }
     ' "$provenance" > "$work/provenance" || die "$provenance has no rpm digest line for $name"
-    echo "rpm signed $fingerprint" >> "$work/provenance"
+    echo "rpm signed $fingerprint $digest" >> "$work/provenance"
     cat "$work/provenance" > "$provenance"
   fi
   echo "signed $name with $fingerprint"
@@ -138,16 +141,15 @@ gpg --batch --yes --quiet --local-user "$fingerprint" --digest-algo SHA256 --arm
 gpg --homedir "$work/verify" --batch --quiet --import "$public" 2>/dev/null || die "gpg could not import $public"
 gpg --homedir "$work/verify" --batch --quiet --verify "$repodata/repomd.xml.asc" "$repodata/repomd.xml" 2>"$work/verify.log" \
   || { cat "$work/verify.log" >&2; die "repomd.xml.asc doesn't verify with $public"; }
-grep -q "xml:base=\"https://github.com/ardia-browser/ardia/releases/download/v$version/\"" <(gzip -dc "$repodata"/*-primary.xml.gz) \
-  || die "the primary metadata doesn't locate $name on the v$version release"
-while read -r listed; do
-  [ -f "$repodata/$listed" ] || die "repomd.xml lists repodata/$listed, which createrepo_c didn't write"
-done < <(sed -n 's|.*<location href="repodata/\([^"]*\)".*|\1|p' "$repodata/repomd.xml")
-find "$dir" -maxdepth 1 -name 'ardia-rpm-repodata-*' -delete
+mkdir "$work/flat"
 for file in "$repodata"/*; do
   base=${file##*/}
   [[ "$base" =~ ^[0-9A-Za-z][0-9A-Za-z._-]{0,127}$ ]] || die "createrepo_c wrote $base, outside the names https://ardia.dev/rpm/stable/repodata/ redirects"
-  cp "$file" "$dir/ardia-rpm-repodata-$base"
+  cp "$file" "$work/flat/ardia-rpm-repodata-$base"
 done
+python3 -I "$here/repodata.py" check --dir "$work/flat" --version "$version" --sha256 "$(sha256sum "$rpm_file" | cut -d' ' -f1)" >/dev/null \
+  || die "the repository metadata doesn't offer $name as signed (above)"
+find "$dir" -maxdepth 1 -name 'ardia-rpm-repodata-*' -delete
+cp "$work/flat"/ardia-rpm-repodata-* "$dir/"
 echo "repository metadata for $name, signed with $fingerprint:"
 find "$dir" -maxdepth 1 -name 'ardia-rpm-repodata-*' -printf '  %f\n' | sort

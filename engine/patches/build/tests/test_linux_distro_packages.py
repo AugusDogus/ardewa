@@ -232,6 +232,11 @@ class RpmTests(unittest.TestCase):
         self.assertEqual(sorted(configs.split()), sorted(formats.RPM_REPO_FILES))
 
 
+def packaging_version_pattern():
+    match = re.search(r"^VERSION_PATTERN = re\.compile\(r'(.+)'\)$", (LINUX / 'package.py').read_text(), re.M)
+    return re.compile(match[1])
+
+
 class RpmRepositoryTests(unittest.TestCase):
     SITE = REPO / 'apps/site/public/rpm'
     NGINX = (REPO / 'infra/site/nginx.conf').read_text()
@@ -297,12 +302,21 @@ class RpmRepositoryTests(unittest.TestCase):
 
     def test_nginx_sends_zypper_which_ignores_xml_base_to_the_release_of_the_package(self):
         versions, body = self.location('/rpm/stable/Ardia-')
-        versions = re.compile(versions.replace('(?<rpm_version>', '(').removesuffix('-linux-x64\\.rpm'))
-        for version in ('0.2.50', '0.2.50-nightly.3'):
+        grammar = re.fullmatch(r'\(\?<rpm_version>(.+)\)-linux-x64\\\.rpm', versions)[1]
+        packaged = packaging_version_pattern()
+        self.assertEqual(f'^{grammar}$', packaged.pattern, 'nginx takes the versions package.py builds')
+        versions = re.compile(grammar)
+        for version in ('0.2.50', '0.2.50-nightly.3', '10.20.300-beta.12', '0.2.12345'):
             self.assertTrue(versions.fullmatch(version), version)
-        for version in ('0.2', '0.2.50-beta.1', '../0.2.50', '0.2.50/x'):
+        for version in ('0.2', '0.2.50-Beta.1', '0.2.50-nightly', '../0.2.50', '0.2.50/x', '0.2.50\r\n'):
             self.assertFalse(versions.fullmatch(version), version)
         self.assertIn(f'return 302 {self.RELEASES}/download/v$rpm_version/Ardia-$rpm_version-linux-x64.rpm;', body)
+
+    def test_every_rpm_repository_tool_takes_the_version_grammar_package_py_builds(self):
+        grammar = packaging_version_pattern().pattern.removeprefix('^').removesuffix('$')
+        for script in ('rpm/test-repo-server.py', 'rpm/repodata.py'):
+            self.assertIn(f"VERSION = re.compile(r'{grammar}')", (LINUX / script).read_text(), script)
+        self.assertIn(f'[[ "$version" =~ ^{grammar}$ ]]', (LINUX / 'rpm/sign-release.sh').read_text())
 
     def test_the_repository_check_counts_only_the_client_kind(self):
         check = re.search(r'location = /_rpm_repo_check \{(.*?)\n  \}', self.NGINX, re.S)[1]
@@ -329,6 +343,10 @@ class RpmRepositoryTests(unittest.TestCase):
             self.assertNotEqual(again.returncode, 0)
             self.assertIn('already exists', again.stderr)
             self.assertFalse((folder / 'c.asc').exists())
+            same = run(LINUX / 'rpm/new-signing-key.sh', '--public', folder / 'same.asc', '--private', f'{folder}/./same.asc')
+            self.assertNotEqual(same.returncode, 0)
+            self.assertIn('is both the public and the private', same.stderr)
+            self.assertEqual(sorted(path.name for path in folder.iterdir()), ['a.asc', 'b.asc', 'key.asc'])
 
 
 class FlatpakTests(unittest.TestCase):

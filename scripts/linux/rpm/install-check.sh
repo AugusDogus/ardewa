@@ -3,6 +3,7 @@ set -euo pipefail
 fail() { echo "FAIL $*"; exit 1; }
 refused_because_of_signing() { grep -Eiq 'signature|gpg|pgp|public key' "$1"; }
 installed() { rpm -q --qf '%{VERSION}' ardia 2>/dev/null || true; }
+absent() { ! rpm -q ardia >/dev/null 2>&1; }
 new=$(rpm -qp --qf '%{VERSION}' /pkg/new.rpm 2>/dev/null)
 older=$(rpm -qp --qf '%{VERSION}' /pkg/older.rpm 2>/dev/null)
 repo_files=(/etc/yum.repos.d/ardia.repo /etc/zypp/repos.d/ardia.repo)
@@ -20,6 +21,7 @@ if command -v zypper >/dev/null; then
   update-ca-certificates >/dev/null 2>&1 || fail "update-ca-certificates"
   install() { local try; for try in 1 2 3; do zypper -q -n install "$@" && return 0; [ "$try" = 3 ] || sleep 10; done; return 1; }
   install_file() { zypper -q -n install "$@"; }
+  install_from_repository() { zypper -n refresh -f ardia || true; zypper -n install ardia; }
   remove() { zypper -q -n remove "$@"; }
   upgrade() { zypper -n refresh -f ardia || true; zypper -n update ardia; }
   refreshed() {
@@ -44,6 +46,7 @@ else
   echo "retries=5" >> /etc/dnf/dnf.conf
   install() { dnf install -y -q "$@"; }
   install_file() { dnf install -y -q "$@"; }
+  install_from_repository() { dnf -y --refresh install ardia; }
   remove() { dnf remove -y -q "$@"; }
   upgrade() { dnf -y --refresh upgrade ardia; }
   if command -v dnf5 >/dev/null; then
@@ -89,7 +92,33 @@ if [ "$family" = zypper ]; then
 fi
 install "${needs[@]}" >/tmp/deps.log 2>&1 || { cat /tmp/deps.log; fail "the dependencies do not resolve on $family"; }
 echo "ok   dependencies resolve ($family)"
+
+install_from_added_repository() {
+  add_repo_file "$served_repo_file" >/tmp/addrepo.log 2>&1 || { cat /tmp/addrepo.log; fail "adding $served_repo_file to $family"; }
+  scenario tampered
+  install_from_repository >/tmp/fresh-tampered.log 2>&1 || true
+  absent || { cat /tmp/fresh-tampered.log; fail "$family installed ardia from a repository whose repomd.xml doesn't match its signature"; }
+  refused_because_of_signing /tmp/fresh-tampered.log || { cat /tmp/fresh-tampered.log; fail "$family didn't install from the tampered repository, but not over its signature"; }
+  scenario foreign
+  install_from_repository >/tmp/fresh-foreign.log 2>&1 || true
+  absent || { cat /tmp/fresh-foreign.log; fail "$family installed a package signed by another key"; }
+  refused_because_of_signing /tmp/fresh-foreign.log || { cat /tmp/fresh-foreign.log; fail "$family didn't install the package signed by another key, but not over its signature"; }
+  scenario good
+  install_from_repository >/tmp/from-repo.log 2>&1 || { cat /tmp/from-repo.log; fail "installing ardia from the repository added from $served_repo_file"; }
+  [ "$(installed)" = "$new" ] || fail "the repository installed ardia $(installed), not $new"
+  if [ "$family" = dnf ]; then
+    test ! -e /etc/yum.repos.d/ardia.repo.rpmnew || fail "the served ardia.repo differs from the packaged one, so rpm wrote ardia.repo.rpmnew"
+  fi
+  remove ardia >/tmp/remove.log 2>&1 || { cat /tmp/remove.log; fail "removing ardia installed from the repository"; }
+  drop_repo_file
+  echo "ok   adding $served_repo_file to $family installs $new from the repository, after refusing a tampered repomd.xml and a package signed by another key$1"
+}
+if [ "$family" = dnf ]; then
+  install_from_added_repository ", importing the key from gpgkey on a fresh system"
+fi
 snapshot >/tmp/before
+yum_folder_before=0
+[ ! -d /etc/yum.repos.d ] || yum_folder_before=1
 
 if [ "$family" = zypper ]; then
   if install_file /pkg/older.rpm >/tmp/untrusted.log 2>&1; then
@@ -167,20 +196,18 @@ else
   test ! -e /etc/apparmor.d/ardia || fail "an AppArmor profile without the 4.0 ABI"
   echo "ok   no AppArmor profile without the 4.0 ABI"
 fi
+sed -i 's/^name=Ardia$/name=Ardia, edited/' /etc/yum.repos.d/ardia.repo
 remove ardia >/tmp/remove.log 2>&1 || { cat /tmp/remove.log; fail "removing ardia"; }
+grep -qx 'name=Ardia, edited' /etc/yum.repos.d/ardia.repo.rpmsave 2>/dev/null || fail "removing ardia didn't keep the edited ardia.repo as ardia.repo.rpmsave"
+rm /etc/yum.repos.d/ardia.repo.rpmsave
+[ "$yum_folder_before" = 1 ] || rmdir /etc/yum.repos.d
 for path in "${repo_files[@]}"; do
   test ! -e "$path" || fail "removing ardia left $path"
 done
 snapshot >/tmp/after
 diff -u /tmp/before /tmp/after || fail "removing ardia changed the files above"
-echo "ok   removal leaves nothing behind"
+echo "ok   removal leaves nothing behind but an edited repository file, kept as .rpmsave"
 
-add_repo_file "$served_repo_file" >/tmp/addrepo.log 2>&1 || { cat /tmp/addrepo.log; fail "adding $served_repo_file to $family"; }
-install ardia >/tmp/from-repo.log 2>&1 || { cat /tmp/from-repo.log; fail "installing ardia from the repository added from $served_repo_file"; }
-[ "$(installed)" = "$new" ] || fail "the repository installed ardia $(installed), not $new"
-if [ "$family" = dnf ]; then
-  test ! -e /etc/yum.repos.d/ardia.repo.rpmnew || fail "the served ardia.repo differs from the packaged one, so rpm wrote ardia.repo.rpmnew"
+if [ "$family" = zypper ]; then
+  install_from_added_repository ""
 fi
-remove ardia >/tmp/remove.log 2>&1 || { cat /tmp/remove.log; fail "removing ardia installed from the repository"; }
-drop_repo_file
-echo "ok   adding $served_repo_file to $family installs $new"

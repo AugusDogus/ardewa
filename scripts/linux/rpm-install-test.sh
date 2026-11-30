@@ -6,7 +6,13 @@ Signs the .rpm and an older build with a throwaway key the way the release
 does (scripts/linux/rpm/sign-release.sh, in ubuntu:24.04), then installs them
 in fresh containers (docker or podman) with the distribution'"'"'s own package
 manager, dnf on Fedora and AlmaLinux and zypper on openSUSE, and checks that:
-rpm -K verifies both with that key and not with another; zypper refuses the
+rpm -K verifies both with that key and not with another; on a fresh system
+with https://ardia.dev/rpm/ardia.repo (dnf config-manager) or
+https://ardia.dev/rpm/ardia-zypper.repo (zypper addrepo) added, dnf install
+and zypper install refuse a repomd.xml changed after signing and a package
+signed by another key, then install this one with gpgcheck and repo_gpgcheck
+on (dnf importing the key from gpgkey; zypper runs this last, with the key
+already imported); zypper refuses the
 .rpm until its key is imported (rpm --import https://ardia.dev/rpm/ardia.asc)
 and then installs it without --allow-unsigned-rpm; installing it subscribes the
 system to https://ardia.dev/rpm/stable/ (/etc/yum.repos.d/ardia.repo and
@@ -22,9 +28,8 @@ package manager (kind: managed), rpm --verify passes, the AppArmor profile is
 written only where AppArmor reads the 4.0 ABI, an older build upgrades to this
 one from its file (its own files go, one ardia stays), removing it leaves the
 file system as it was before the install (the desktop and icon caches the
-distribution regenerates aside), and adding https://ardia.dev/rpm/ardia.repo
-(dnf config-manager) or https://ardia.dev/rpm/ardia-zypper.repo (zypper
-addrepo) by hand installs it.
+distribution regenerates aside) but for an edited ardia.repo, which rpm keeps
+as ardia.repo.rpmsave.
 
 The repository is served over HTTPS by a sidecar container
 (scripts/linux/rpm/test-repo-server.py, in python:3.13-alpine) that answers for
@@ -131,7 +136,7 @@ echo "== signing both builds and building the test repositories in $signer"
 "$engine" run --rm -v "$rpm_file:/pkg/new.rpm:ro" -v "$older:/pkg/older.rpm:ro" -v "$here:/scripts:ro" -v "$work:/work" "$signer" bash -c '
   set -euo pipefail
   for try in 1 2 3; do
-    { apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends rpm createrepo-c gnupg; } >/tmp/apt.log 2>&1 && break
+    { apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends rpm createrepo-c gnupg python3; } >/tmp/apt.log 2>&1 && break
     [ "$try" = 3 ] && { tail -30 /tmp/apt.log; exit 1; }
     sleep 10
   done

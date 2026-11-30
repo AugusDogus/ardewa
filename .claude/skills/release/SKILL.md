@@ -494,8 +494,8 @@ command, renamed for this version) and their `.sha256` files to the release, nig
 Flatpak that fails its install test (or, for the `.rpm`, its build or smoke gate, and for the Flatpak, its build) is dropped (`deb dropped`, `rpm dropped`,
 `flatpak dropped` in `provenance.txt`) and the rest still ships. The `linux-rpm-sign` job signs the `.rpm` with the
 `LINUX_RPM_GPG_PRIVATE_KEY` secret and builds its dnf and zypper repository (`scripts/linux/rpm/sign-release.sh`); when
-it fails, `publish` drops the `.rpm` rather than ship it unsigned, and `publish.sh` refuses an `.rpm` without its
-`rpm signed` provenance line. A stable also carries the repository metadata (`ardia-rpm-repodata-*`, what
+it fails, `publish` drops the `.rpm` rather than ship it unsigned, and `publish.sh` refuses an `.rpm` whose sha256
+isn't the one on its `rpm signed` provenance line. A stable also carries the repository metadata (`ardia-rpm-repodata-*`, what
 `https://ardia.dev/rpm/stable/` redirects to), or the previous stable's when it has no signed `.rpm`. That needs the Linux engine for the release commit's engine
 key (`engine/engine-key.sh --platform linux`) published in ardia-browser/ardia. Without it the `linux` job fails, the Mac release
 still ships, and `publish` warns that Linux was skipped. After a stable release the `aur` job moves the AUR package

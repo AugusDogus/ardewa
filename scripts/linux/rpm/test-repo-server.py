@@ -8,7 +8,7 @@ import threading
 
 REPO = 'ardia-browser/ardia'
 NAME = re.compile(r'[0-9A-Za-z][0-9A-Za-z._-]{0,127}')
-VERSION = re.compile(r'[0-9]+\.[0-9]+\.[0-9]+(-nightly\.[0-9]+)?')
+VERSION = re.compile(r'[0-9]+\.[0-9]+\.[0-9]+(-[a-z]+\.[0-9]+)?')
 SCENARIO = re.compile(r'[a-z][a-z0-9-]{0,31}')
 ASSETS_HOST = 'release-assets.githubusercontent.com'
 

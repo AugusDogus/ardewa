@@ -567,7 +567,7 @@ jobs:
             exit 1
           fi
           sudo apt-get update -qq
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends rpm createrepo-c gnupg
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends rpm createrepo-c gnupg python3
           key="$RUNNER_TEMP/linux-rpm-key.asc"
           install -m 600 /dev/null "$key"
           printf '%s\n' "$LINUX_RPM_GPG_PRIVATE_KEY" > "$key"
@@ -645,7 +645,7 @@ jobs:
         run: |
           echo "::warning::the linux-sign job ended $SIGN_RESULT, so v$VERSION ships without Ardia-$VERSION-linux-update.txt and installed Linux apps can't update themselves to it: sign it with scripts/linux/sign-update.mjs and upload the manifest and its .sig by hand"
           echo "- Linux: no self-update manifest (the linux-sign job ended $SIGN_RESULT)" >> "$GITHUB_STEP_SUMMARY"
-      - if: needs.linux.result == 'success' && needs.linux-rpm-sign.outputs.signed == 'true'
+      - if: needs.linux.result == 'success' && needs.linux-rpm-sign.result == 'success' && needs.linux-rpm-sign.outputs.signed == 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: linux-rpm
@@ -653,7 +653,7 @@ jobs:
       - name: The signed .rpm and its repository
         if: needs.linux.result == 'success'
         env:
-          SIGNED: ${{ needs.linux-rpm-sign.outputs.signed }}
+          SIGNED: ${{ needs.linux-rpm-sign.result == 'success' && needs.linux-rpm-sign.outputs.signed == 'true' }}
           SIGN_RESULT: ${{ needs.linux-rpm-sign.result }}
         run: |
           set -euo pipefail
