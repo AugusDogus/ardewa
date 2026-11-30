@@ -7,8 +7,9 @@ zypper repository that offers it, the step of a release that holds the
 LINUX_RPM_GPG_PRIVATE_KEY secret (the Release workflow'"'"'s linux-rpm-sign job):
 
 1. refuses a --key (the ASCII-armored private key, no passphrase) that isn'"'"'t
-   an RSA key or whose fingerprint isn'"'"'t --public-key'"'"'s (default
-   scripts/linux/rpm/ardia.asc, the committed key installs trust);
+   an RSA key or whose fingerprint isn'"'"'t one of --public-key'"'"'s keys (default
+   scripts/linux/rpm/ardia.asc, the committed key installs trust; during a
+   key rotation it holds the old and the new key);
 2. checks the .rpm against its .sha256, if it has one, and signs it with
    rpmsign --addsign (an rpm v4 RSA/SHA-256 signature);
 3. verifies it against --public-key in a scratch rpmdb (rpm --import, rpm -K):
@@ -23,7 +24,9 @@ LINUX_RPM_GPG_PRIVATE_KEY secret (the Release workflow'"'"'s linux-rpm-sign job)
    against --public-key, and writes every file as DIR/ardia-rpm-repodata-<name>
    (a release asset can'"'"'t hold a /), replacing any from an earlier run, once
    scripts/linux/rpm/repodata.py finds every file at the checksum repomd.xml
-   gives and the package at the signed .rpm'"'"'s sha256.
+   gives and the package at the signed .rpm'"'"'s sha256; provenance.txt then gets
+   "rpm repo <sha256 of repomd.xml> <sha256 of repomd.xml.asc>", the verified
+   pair publish.sh checks the uploaded one against.
    https://ardia.dev/rpm/stable/repodata/<name> redirects to the latest
    stable release'"'"'s ardia-rpm-repodata-<name> (infra/site/nginx.conf).
 
@@ -95,9 +98,9 @@ mapfile -t secrets < <(gpg --batch --with-colons --list-secret-keys | awk -F: '$
 [ "${secrets[0]%%:*}" = 1 ] || die "the signing key's algorithm is ${secrets[0]%%:*}, not RSA (1): RHEL 9's rpm and zypper verify RSA"
 [ "${secrets[0]#*:}" -ge 4096 ] || die "the signing key is RSA ${secrets[0]#*:}, under 4096 bits"
 fingerprint=$(gpg --batch --with-colons --list-secret-keys | awk -F: '$1 == "fpr" { print $10; exit }')
-expected=$(gpg --batch --with-colons --show-keys "$public" 2>/dev/null | awk -F: '$1 == "fpr" { print $10; exit }')
-[[ "$expected" =~ ^[0-9A-F]{40}$ ]] || die "$public is not an OpenPGP public key"
-[ "$fingerprint" = "$expected" ] || die "the signing key is $fingerprint, not $expected, the key installs trust ($public)"
+mapfile -t trusted < <(gpg --batch --with-colons --show-keys "$public" 2>/dev/null | awk -F: '$1 == "pub" { primary = 1; next } $1 == "fpr" && primary { print $10; primary = 0 }')
+[ ${#trusted[@]} -gt 0 ] && [[ "${trusted[0]}" =~ ^[0-9A-F]{40}$ ]] || die "$public holds no OpenPGP public key"
+printf '%s\n' "${trusted[@]}" | grep -qx "$fingerprint" || die "the signing key is $fingerprint, none of the keys installs trust ($public: ${trusted[*]})"
 key_id=$(tr 'A-F' 'a-f' <<<"${fingerprint: -8}")
 
 if [ "$repo_only" = 0 ]; then
@@ -151,5 +154,12 @@ python3 -I "$here/repodata.py" check --dir "$work/flat" --version "$version" --s
   || die "the repository metadata doesn't offer $name as signed (above)"
 find "$dir" -maxdepth 1 -name 'ardia-rpm-repodata-*' -delete
 cp "$work/flat"/ardia-rpm-repodata-* "$dir/"
+if [ "$repo_only" = 0 ] && [ -f "$provenance" ]; then
+  repomd_digest=$(sha256sum "$dir/ardia-rpm-repodata-repomd.xml" | cut -d' ' -f1)
+  signature_digest=$(sha256sum "$dir/ardia-rpm-repodata-repomd.xml.asc" | cut -d' ' -f1)
+  grep -v '^rpm repo ' "$provenance" > "$work/provenance" || true
+  echo "rpm repo $repomd_digest $signature_digest" >> "$work/provenance"
+  cat "$work/provenance" > "$provenance"
+fi
 echo "repository metadata for $name, signed with $fingerprint:"
 find "$dir" -maxdepth 1 -name 'ardia-rpm-repodata-*' -printf '  %f\n' | sort

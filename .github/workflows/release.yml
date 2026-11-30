@@ -646,6 +646,8 @@ jobs:
           echo "::warning::the linux-sign job ended $SIGN_RESULT, so v$VERSION ships without Ardia-$VERSION-linux-update.txt and installed Linux apps can't update themselves to it: sign it with scripts/linux/sign-update.mjs and upload the manifest and its .sig by hand"
           echo "- Linux: no self-update manifest (the linux-sign job ended $SIGN_RESULT)" >> "$GITHUB_STEP_SUMMARY"
       - if: needs.linux.result == 'success' && needs.linux-rpm-sign.result == 'success' && needs.linux-rpm-sign.outputs.signed == 'true'
+        id: linux-rpm
+        continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: linux-rpm
@@ -655,18 +657,30 @@ jobs:
         env:
           SIGNED: ${{ needs.linux-rpm-sign.result == 'success' && needs.linux-rpm-sign.outputs.signed == 'true' }}
           SIGN_RESULT: ${{ needs.linux-rpm-sign.result }}
+          DOWNLOAD_RESULT: ${{ steps.linux-rpm.outcome }}
         run: |
           set -euo pipefail
           linux="dist/$VERSION/linux"
           rpm="$linux/Ardia-$VERSION-linux-x64.rpm"
+          signed="$RUNNER_TEMP/linux-rpm"
+          reason="the linux-rpm-sign job ended $SIGN_RESULT"
           if [ "$SIGNED" = true ]; then
-            cp -f "$RUNNER_TEMP/linux-rpm/"* "$linux/"
-          elif [ -f "$rpm" ]; then
-            rm -f "$rpm" "$rpm.sha256"
-            echo "rpm dropped: the linux-rpm-sign job ended $SIGN_RESULT, so it isn't signed" >> "$linux/provenance.txt"
-            echo "::warning::the linux-rpm-sign job ended $SIGN_RESULT, so v$VERSION ships without the .rpm rather than unsigned: sign it with scripts/linux/rpm/sign-release.sh and upload it, its .sha256 and, for a stable, its ardia-rpm-repodata-* files by hand"
-            echo "- Linux: the .rpm is left out (the linux-rpm-sign job ended $SIGN_RESULT)" >> "$GITHUB_STEP_SUMMARY"
+            reason="the linux-rpm artifact didn't download whole (its download step: $DOWNLOAD_RESULT)"
+            if [ "$DOWNLOAD_RESULT" = success ] && [ -f "$signed/$(basename "$rpm")" ] && [ -f "$signed/$(basename "$rpm").sha256" ] \
+              && [ -f "$signed/provenance.txt" ] && grep -q '^rpm signed ' "$signed/provenance.txt"; then
+              cp -f "$signed/"* "$linux/"
+              exit 0
+            fi
           fi
+          if [ -f "$rpm" ]; then
+            rm -f "$rpm" "$rpm.sha256"
+            echo "rpm dropped: $reason, so it isn't signed" >> "$linux/provenance.txt"
+            echo "::warning::$reason, so v$VERSION ships without the .rpm rather than unsigned: sign it with scripts/linux/rpm/sign-release.sh and upload it, its .sha256 and, for a stable, its ardia-rpm-repodata-* files by hand"
+            echo "- Linux: the .rpm is left out ($reason)" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: gpg, to check a carried rpm repository's signature
+        continue-on-error: true
+        run: command -v gpg >/dev/null || brew install gnupg
       - if: needs.windows.result == 'success'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:

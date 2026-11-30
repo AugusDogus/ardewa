@@ -257,18 +257,26 @@ half of `scripts/linux/rpm/ardia.asc`, no passphrase), installs `rpm`, `createre
 `scripts/linux/rpm/ardia.asc` in a scratch rpmdb, rewrites its `.sha256` and the `rpm` line of `provenance.txt`, adds
 `rpm signed <fingerprint> <sha256 of the signed .rpm>`, and builds and signs the repository metadata (`ardia-rpm-repodata-*`, linux-port.md ›
 Packaging and installing › RPM package). It uploads those as the `linux-rpm` artifact, which `publish` lays over the
-`linux` one only when the job succeeded and says it signed. A missing secret, a key that isn't the committed one, a
+`linux` one only when the job succeeded, says it signed, and the artifact downloaded whole (its download step may
+fail without failing `publish`). A missing secret, a key that isn't the committed one, a
 signature that doesn't verify or an upload that fails ends the job in failure, and then `publish` deletes the unsigned `.rpm`, adds `rpm dropped: the linux-rpm-sign job ended
 <result>, so it isn't signed` and warns: a release never ships an unsigned `.rpm`, and `publish.sh` refuses an `.rpm`
 whose sha256 isn't the one on the `rpm signed` line. An `.rpm` that `linux` already dropped leaves the job nothing to sign.
 `publish` puts those artifacts in `dist/<version>/linux/`, and `publish.sh` attaches the assets to the GitHub release
 it creates; a stable also gets the `ardia-rpm-repodata-*` files (`https://ardia.dev/rpm/stable/` redirects to the latest
 stable release's), checked by `scripts/linux/rpm/repodata.py` against the checksums `repomd.xml` lists and against the
-signed `.rpm`'s sha256 and version, and a stable without a signed `.rpm` gets the previous stable's copied over once
-they check and their `.rpm` still answers on its release, so the repository keeps offering that release. A stable
+signed `.rpm`'s sha256 and version, with `repomd.xml` and `.asc` the pair `sign-release.sh` verified (the `rpm repo
+<sha256> <sha256>` line of `provenance.txt`) and, where gpg is installed, verified again against
+`scripts/linux/rpm/ardia.asc`. A stable without a signed `.rpm` gets the previous stable's copied over once every
+downloaded file matches the `digest` GitHub lists for that asset, `repodata.py` finds them whole, the `.asc` verifies
+with `ardia.asc` (gpg: GitHub's macos-15 image ships it, and `publish` installs it with Homebrew where it's missing;
+without it the pair is checked against the asset digests only, and `publish.sh` says so), and the `.rpm` they offer
+is still on its release at the sha256 they give, by that asset's `digest`. Any of those failing leaves the repository
+behind with a warning, never stopping the release: `https://ardia.dev/rpm/stable/` is then empty until a stable ships
+a signed `.rpm`, which dnf skips and zypper warns about. A carried repository keeps offering that older release. A stable
 with its own repository also keeps the previous stable's hashed metadata files (not its `repomd.xml` or `.asc`)
-beside its own: a client that fetched the old `repomd.xml` just before `releases/latest` moved still finds the
-`<hash>-primary.xml.gz` it names. The `repomd.xml` and `.asc` pair can still straddle the move for the seconds it
+beside its own, under the same checks (a failure only warns): a client that fetched the old `repomd.xml` just before
+`releases/latest` moved still finds the `<hash>-primary.xml.gz` it names. The `repomd.xml` and `.asc` pair can still straddle the move for the seconds it
 takes, and then the signature doesn't match; dnf and zypper skip the repository and get it right on their next
 refresh. A nightly's `.rpm` is signed
 but its metadata isn't attached, since `releases/latest` never points at a prerelease. It refuses a Linux folder whose provenance names an inexact engine or uncommitted changes. A dry run
@@ -289,24 +297,23 @@ The `.rpm` and its repository are signed with one RSA 4096 OpenPGP key. To make 
 3. commit both public key files and deploy the site (`infra/site/deploy.sh`), so `https://ardia.dev/rpm/ardia.asc`
    serves the key dnf and zypper import.
 
-Replacing it must not break a fresh install while the latest stable release is still signed with the old key, nor
-an installed system once the next one is signed with the new key. dnf (dnf4 and dnf5) and zypper take several
-`gpgkey` URLs, space- or line-separated, import whichever one signed what they fetch, and refuse a package or
-`repomd.xml` signed by a key none of them serves; checked in Fedora 43, AlmaLinux 9 and Tumbleweed containers on
-2026-11-30, both orders, with the new key signing package and metadata. A `gpgkey` URL that answers 404 makes dnf fail
-the whole repository (`Failed to retrieve GPG key`), so the repository files list one key until a rotation needs two:
+Replacing it never adds or removes a URL: `https://ardia.dev/rpm/ardia.asc` serves every key that has ever signed
+for Ardia, in one armored file, and every `gpgkey` any client was given keeps resolving. dnf5, dnf4 and zypper import
+whichever key in that file signed what they fetch, and `rpm --import` of it imports all of them; checked in Fedora 43,
+AlmaLinux 9 and Tumbleweed containers on 2026-11-30, for a fresh install with package and `repomd.xml` signed by the
+old or by the new key, and for a system that installed from the old key alone and then upgraded once the file held
+both and the release was signed by the new one. (A second `gpgkey` URL works too, but a URL that ever stops
+answering makes dnf fail the whole repository, so there is only ever the one.) To rotate:
 
-1. make the new key with `new-signing-key.sh --public scripts/linux/rpm/ardia-next.asc --public
-   apps/site/public/rpm/ardia-next.asc --private <file>`, and deploy the site so `https://ardia.dev/rpm/ardia-next.asc`
-   answers before anything names it;
-2. list both in `scripts/linux/rpm/ardia.repo` and `ardia-zypper.repo` and their site copies
-   (`gpgkey=https://ardia.dev/rpm/ardia.asc https://ardia.dev/rpm/ardia-next.asc`), deploy the site and ship a stable
-   release still signed with the old key, so installs get the file listing both. `%config(noreplace)` keeps an edited
-   file, so those systems need the new line by hand;
-3. set `LINUX_RPM_GPG_PRIVATE_KEY` to the new key and pass `--public-key scripts/linux/rpm/ardia-next.asc` to
-   `sign-release.sh` in the `linux-rpm-sign` job: the next stable is signed with the new key;
-4. once that stable is `releases/latest`, the old key signs nothing anyone fetches: move the new key into
-   `ardia.asc`, drop `ardia-next.asc` and the second `gpgkey` URL, and point `sign-release.sh` back at its default.
+1. make the new key into scratch files, `new-signing-key.sh --public <scratch>/new.asc --private <file>`, and append
+   it: `cat <scratch>/new.asc >> scripts/linux/rpm/ardia.asc`, the same to `apps/site/public/rpm/ardia.asc`;
+2. commit both and deploy the site, so the one URL serves the old and the new key. Releases are still signed with the
+   old key, which installs already trust;
+3. set `LINUX_RPM_GPG_PRIVATE_KEY` to the new key. `sign-release.sh` signs with any key `ardia.asc` holds, so the
+   next release is signed with the new key, and dnf and zypper fetch `gpgkey` and import it the first time they meet
+   it (dnf asks once, or takes it with `-y`; zypper asks to trust it);
+4. keep the old key in `ardia.asc` for good: older releases, and a repository `publish.sh` carries forward, stay
+   signed with it. Remove a key only when it is compromised, which is when installs should stop trusting it.
 
 ### The AUR
 

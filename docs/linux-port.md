@@ -839,7 +839,8 @@ command ([linux-ci.md](linux-ci.md) › Linux releases).
   <dir> --key <private key>` signs it (`rpmsign --addsign`, an rpm v4 RSA/SHA-256 header signature), refuses a key
   that isn't RSA or isn't `scripts/linux/rpm/ardia.asc`, checks the result with `rpm -K` against that key in a scratch
   rpmdb, rewrites the `.sha256` and the `rpm` digest line of `provenance.txt` and adds `rpm signed <fingerprint>
-  <sha256>` there, the digest of the `.rpm` as signed. It then builds the repository with `createrepo_c` (gzip
+  <sha256>` there, the digest of the `.rpm` as signed. It signs with any key `ardia.asc` holds: the file keeps every
+  key that ever signed for Ardia, so a key rotation (docs/linux-ci.md › The rpm signing key) never changes a URL. It then builds the repository with `createrepo_c` (gzip
   metadata, no sqlite, revision = the version, every package located at
   `https://github.com/ardia-browser/ardia/releases/download/v<version>/` through `xml:base`), signs `repomd.xml` with a
   detached armored `repomd.xml.asc`, verifies it, and writes each file flat as `ardia-rpm-repodata-<name>`, since a
@@ -861,9 +862,13 @@ command ([linux-ci.md](linux-ci.md) › Linux releases).
   updates. Only a stable release carries the metadata, because `releases/latest` skips prereleases; a stable that
   ships no `.rpm` (no Linux build, or the `.rpm` dropped) gets the previous stable's `ardia-rpm-repodata-*` copied onto
   it by `publish.sh`, whose package locations still point at that older release, so the repository never empties;
-  `publish.sh` first checks it with `repodata.py` and that its `.rpm` still answers on that release. `publish.sh`
-  checks a shipped `.rpm`'s sha256 against the `rpm signed` line, and on a stable runs `repodata.py check` with the
-  version and that sha256, so an `.rpm` rebuilt after signing, or metadata from another build, never ships.
+  `publish.sh` first checks every file against the `digest` GitHub lists for it, runs `repodata.py`, verifies
+  `repomd.xml.asc` with `scripts/linux/rpm/ardia.asc` where gpg is installed, and checks the `.rpm` it offers is on its
+  release at the sha256 it gives; a failure leaves it behind with a warning. `publish.sh` checks a shipped `.rpm`'s
+  sha256 against the `rpm signed` line, and on a stable runs `repodata.py check` with the version and that sha256 and
+  checks `repomd.xml` and `.asc` against the `rpm repo <sha256> <sha256>` line `sign-release.sh` writes after
+  verifying the signature, so an `.rpm` rebuilt after signing, metadata from another build, or a signature that
+  doesn't match never ships.
 
   `scripts/linux/rpm-install-test.sh <rpm>` signs it and an older build made from it (`--older`, by default the
   version before it with a file only it carries) with a key made for the run, as `sign-release.sh` does in an

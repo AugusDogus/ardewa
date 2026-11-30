@@ -59,19 +59,35 @@ echo "PASS  $deltas Sparkle delta(s) join the release"
 linux="$dist/linux"
 rpm_repodata=()
 rpm_package_url=""
+rpm_package_digest=""
 rpm_repodata_in() {
-  local folder=$1 listing kind value
+  local folder=$1 listing kind value digest
   shift
   listing=$(python3 -I "$root/scripts/linux/rpm/repodata.py" check --dir "$folder" "$@") || return 1
   rpm_repodata=()
   rpm_package_url=""
-  while read -r kind value _; do
+  rpm_package_digest=""
+  while read -r kind value digest; do
     case "$kind" in
       file) rpm_repodata+=("$folder/$value") ;;
-      package) rpm_package_url=$value ;;
+      package) rpm_package_url=$value; rpm_package_digest=$digest ;;
     esac
   done <<<"$listing"
-  [ ${#rpm_repodata[@]} -gt 2 ] && [ -n "$rpm_package_url" ]
+  [ ${#rpm_repodata[@]} -gt 2 ] && [ -n "$rpm_package_url" ] && [ -n "$rpm_package_digest" ]
+}
+rpm_signature_checked() {
+  local folder=$1 home status=0
+  type -P gpg >/dev/null || return 2
+  home=$(mktemp -d "${TMPDIR:-/tmp}/ardia-rpm-verify.XXXXXX")
+  chmod 0700 "$home"
+  if gpg --homedir "$home" --batch --quiet --import "$root/scripts/linux/rpm/ardia.asc" 2>/dev/null; then
+    gpg --homedir "$home" --batch --quiet --trust-model always --verify "$folder/ardia-rpm-repodata-repomd.xml.asc" "$folder/ardia-rpm-repodata-repomd.xml" 2>/dev/null || status=1
+  else
+    status=1
+  fi
+  gpgconf --homedir "$home" --kill all >/dev/null 2>&1 || true
+  rm -rf "$home"
+  return "$status"
 }
 if [ -d "$linux" ]; then
   linux_package="$linux/Ardia-$version-linux-x64.tar.xz"
@@ -104,6 +120,13 @@ if [ -d "$linux" ]; then
     if [ "$channel" = stable ]; then
       rpm_repodata_in "$linux" --version "$version" --sha256 "$signed_digest" \
         || die "$linux has no whole dnf and zypper repository for the signed .rpm (above; scripts/linux/rpm/sign-release.sh writes it)"
+      signed_pair="$(sed -n 's/^rpm repo \([0-9a-f]\{64\}\) \([0-9a-f]\{64\}\)$/\1 \2/p' "$provenance" | tail -1)"
+      [ -n "$signed_pair" ] || die "$provenance has no \"rpm repo <sha256> <sha256>\" line, the repomd.xml and .asc sign-release.sh verified: sign it again with scripts/linux/rpm/sign-release.sh"
+      [ "$signed_pair" = "$(shasum -a 256 "$linux/ardia-rpm-repodata-repomd.xml" | cut -d' ' -f1) $(shasum -a 256 "$linux/ardia-rpm-repodata-repomd.xml.asc" | cut -d' ' -f1)" ] \
+        || die "$linux's ardia-rpm-repodata-repomd.xml and .asc aren't the pair sign-release.sh verified ($provenance): sign it again with scripts/linux/rpm/sign-release.sh"
+      signature=0
+      rpm_signature_checked "$linux" || signature=$?
+      [ "$signature" != 1 ] || die "$linux's repomd.xml.asc doesn't verify with scripts/linux/rpm/ardia.asc"
       assets+=("${rpm_repodata[@]}")
       echo "PASS  the dnf and zypper repository of the signed .rpm joins the release: ${rpm_repodata[*]##*/}"
     fi
@@ -168,46 +191,57 @@ trap 'release_lock; rm -rf "$work"' EXIT
 trap 'exit 130' INT TERM HUP
 take_lock "$version" "$dry" "$break_lock"
 stable_tag="$(latest_stable_tag)"
+release_digests() {
+  gh api "repos/$REPO/releases/tags/$1" --jq '.assets[] | "\(.name) \(.digest // "")"' > "$2" 2>/dev/null
+}
+previous_repodata=()
+previous_check=""
+previous_repository() {
+  local carried="$work/rpm-repodata" digests="$work/rpm-repodata-digests" file name listed attempt tag asset package_digests signature=0
+  previous_repodata=()
+  release_digests "$stable_tag" "$digests" || { echo "warning: couldn't list $stable_tag's assets and their digests, so $version keeps none of its dnf and zypper repository"; return 1; }
+  grep -q '^ardia-rpm-repodata-' "$digests" || { echo "note: $stable_tag has no dnf and zypper repository"; return 1; }
+  mkdir -p "$carried"
+  for attempt in 1 2 3; do
+    gh release download "$stable_tag" -R "$REPO" -p 'ardia-rpm-repodata-*' -D "$carried" --clobber && break
+    [ "$attempt" = 3 ] && { echo "warning: $stable_tag's ardia-rpm-repodata-* files wouldn't download, so $version keeps none of them"; return 1; }
+    sleep 5
+  done
+  for file in "$carried"/ardia-rpm-repodata-*; do
+    name="${file##*/}"
+    listed="$(awk -v name="$name" '$1 == name { print $2 }' "$digests")"
+    [ "$listed" = "sha256:$(shasum -a 256 "$file" | cut -d' ' -f1)" ] \
+      || { echo "warning: $name doesn't match the digest $stable_tag lists for it (${listed:-none}), so $version keeps none of $stable_tag's repository"; return 1; }
+  done
+  rpm_repodata_in "$carried" || { echo "warning: $stable_tag's ardia-rpm-repodata-* files aren't a whole repository (above), so $version keeps none of them"; return 1; }
+  rpm_signature_checked "$carried" || signature=$?
+  case "$signature" in
+    0) previous_check="its repomd.xml.asc verified with scripts/linux/rpm/ardia.asc" ;;
+    1) echo "warning: $stable_tag's repomd.xml.asc doesn't verify with scripts/linux/rpm/ardia.asc, so $version keeps none of its repository"; return 1 ;;
+    *) previous_check="no gpg here, so its repomd.xml and .asc are checked only against $stable_tag's asset digests" ;;
+  esac
+  tag="${rpm_package_url%/*}"
+  tag="${tag##*/}"
+  asset="${rpm_package_url##*/}"
+  package_digests="$work/rpm-package-digests"
+  release_digests "$tag" "$package_digests" || { echo "warning: couldn't list $tag's assets, so $stable_tag's repository can't be checked against the .rpm it offers"; return 1; }
+  [ "$(awk -v name="$asset" '$1 == name { print $2 }' "$package_digests")" = "sha256:$rpm_package_digest" ] \
+    || { echo "warning: $tag's $asset isn't the sha256 $rpm_package_digest $stable_tag's repository offers (or isn't there), so $version keeps none of that repository"; return 1; }
+  previous_repodata=("${rpm_repodata[@]}")
+}
 if [ "$channel" = stable ]; then
-  stable_assets="$(gh release view "$stable_tag" -R "$REPO" --json assets -q '.assets[].name')" \
-    || die "couldn't list $stable_tag's assets, so its dnf and zypper repository can't be kept for $version"
   new_repodata=()
   [ ${#rpm_repodata[@]} -eq 0 ] || new_repodata=("${rpm_repodata[@]}")
-  previous_repodata=()
-  previous_package_url=""
-  if grep -q '^ardia-rpm-repodata-' <<<"$stable_assets"; then
-    carried="$work/rpm-repodata"
-    mkdir -p "$carried"
-    for attempt in 1 2 3; do
-      gh release download "$stable_tag" -R "$REPO" -p 'ardia-rpm-repodata-*' -D "$carried" --clobber && break
-      [ "$attempt" = 3 ] && die "$stable_tag's ardia-rpm-repodata-* files wouldn't download, so publishing $version as latest could strand clients on $stable_tag's metadata"
-      sleep 5
-    done
-    if rpm_repodata_in "$carried"; then
-      previous_repodata=("${rpm_repodata[@]}")
-      previous_package_url=$rpm_package_url
-    elif [ ${#new_repodata[@]} -eq 0 ]; then
-      die "$stable_tag's ardia-rpm-repodata-* files aren't a whole repository (above), so there is none to keep for $version"
-    else
-      echo "warning: $stable_tag's ardia-rpm-repodata-* files aren't a whole repository (above): $version keeps none of its metadata files for clients mid-refresh"
-    fi
-  fi
-  if [ ${#new_repodata[@]} -eq 0 ] && [ ${#previous_repodata[@]} -gt 0 ]; then
-    found=0
-    for attempt in 1 2 3; do
-      curl -fsSIL --max-time 30 -o /dev/null "$previous_package_url" && { found=1; break; }
-      [ "$attempt" = 3 ] || sleep 5
-    done
-    [ "$found" = 1 ] || die "$stable_tag's repository offers $previous_package_url, which doesn't answer: carrying it to $version would offer a package that isn't there"
+  previous_kept=0
+  previous_repository && previous_kept=1
+  if [ ${#new_repodata[@]} -eq 0 ] && [ "$previous_kept" = 1 ]; then
     assets+=("${previous_repodata[@]}")
-    echo "PASS  $stable_tag's dnf and zypper repository moves to $version unchanged, its .rpm still on its release: ${previous_repodata[*]##*/}"
+    echo "PASS  $stable_tag's dnf and zypper repository moves to $version unchanged ($previous_check; its .rpm is still on its release at the sha256 it offers): ${previous_repodata[*]##*/}"
   elif [ ${#new_repodata[@]} -eq 0 ]; then
-    echo "note: $stable_tag has no dnf and zypper repository to carry, and $version ships no .rpm: https://ardia.dev/rpm/stable/ stays empty"
-  else
+    echo "note: $version ships no .rpm and carries no repository: https://ardia.dev/rpm/stable/ is empty until a stable ships a signed .rpm (dnf skips it, zypper warns)"
+  elif [ "$previous_kept" = 1 ]; then
     kept=()
-    [ ${#previous_repodata[@]} -gt 0 ] || previous_repodata=("")
     for file in "${previous_repodata[@]}"; do
-      [ -n "$file" ] || continue
       base="${file##*/}"
       case "$base" in ardia-rpm-repodata-repomd.xml|ardia-rpm-repodata-repomd.xml.asc) continue ;; esac
       [[ " ${new_repodata[*]##*/} " == *" $base "* ]] && continue
@@ -215,6 +249,8 @@ if [ "$channel" = stable ]; then
     done
     [ ${#kept[@]} -eq 0 ] || assets+=("${kept[@]}")
     echo "PASS  $stable_tag's ${#kept[@]} metadata file(s) stay beside $version's, for clients that fetched its repomd.xml before latest moved"
+  else
+    echo "note: $version's repository goes out without $stable_tag's metadata files beside it (above): a client mid-refresh retries"
   fi
 fi
 

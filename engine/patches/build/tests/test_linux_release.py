@@ -171,7 +171,7 @@ class ArchPackageTests(unittest.TestCase):
         self.assertEqual(self.source('0.2.45'), f'ardia-bin-0.2.45.tar.xz::{release}/v0.2.45/Ardia-0.2.45-linux-x64.tar.xz')
 
 
-@unittest.skipUnless(shutil.which('shasum'), 'shasum')
+@unittest.skipUnless(shutil.which('shasum') and shutil.which('gpg'), 'shasum and gpg')
 class PublishLinuxAssetsTests(unittest.TestCase):
     STABLE = '0.2.48'
     NAMES = ('Ardia-{v}-linux-x64.tar.xz', 'Ardia-{v}-linux-x64.deb', 'Ardia-{v}-linux-x64.rpm', 'Ardia-{v}-linux-x64.AppImage',
@@ -183,11 +183,46 @@ class PublishLinuxAssetsTests(unittest.TestCase):
 
     FINGERPRINT = 'E9FD93B7F1EA6E95BEBF85B945F9731062B3F177'
 
+    @classmethod
+    def setUpClass(cls):
+        cls.scratch_root = tempfile.TemporaryDirectory()
+        root = pathlib.Path(cls.scratch_root.name)
+        (root / 'scripts/linux/rpm').mkdir(parents=True)
+        shutil.copyfile(LINUX / 'rpm/repodata.py', root / 'scripts/linux/rpm/repodata.py')
+        cls.gnupg = root / 'gnupg'
+        cls.gnupg.mkdir(mode=0o700)
+        (cls.gnupg / 'gpg.conf').write_text('trust-model always\nno-auto-check-trustdb\n')
+        made = subprocess.run([str(LINUX / 'rpm/new-signing-key.sh'), '--public', str(root / 'scripts/linux/rpm/ardia.asc'), '--private', str(root / 'key.asc')],
+                              capture_output=True, text=True, timeout=120)
+        assert made.returncode == 0, made.stderr
+        subprocess.run(['gpg', '--homedir', str(cls.gnupg), '--batch', '--quiet', '--import', str(root / 'key.asc')], check=True, capture_output=True, timeout=60)
+        cls.root = root
+        cls.no_gpg = root / 'no-gpg'
+        cls.no_gpg.mkdir()
+        for folder in ('/usr/local/bin', '/usr/bin', '/bin'):
+            for tool in pathlib.Path(folder).iterdir() if pathlib.Path(folder).is_dir() else ():
+                link = cls.no_gpg / tool.name
+                if not tool.name.startswith('gpg') and not link.exists() and not link.is_symlink():
+                    link.symlink_to(tool)
+
+    @classmethod
+    def tearDownClass(cls):
+        subprocess.run(['gpgconf', '--homedir', str(cls.gnupg), '--kill', 'all'], capture_output=True, timeout=30)
+        cls.scratch_root.cleanup()
+
+    def signature(self, data):
+        with tempfile.TemporaryDirectory() as scratch:
+            source = pathlib.Path(scratch) / 'data'
+            source.write_bytes(data)
+            subprocess.run(['gpg', '--homedir', str(self.gnupg), '--batch', '--yes', '--quiet', '--armor', '--detach-sign', '--output', f'{source}.asc', str(source)],
+                           check=True, capture_output=True, timeout=60)
+            return pathlib.Path(f'{source}.asc').read_bytes()
+
     def publish(self, dist, version=STABLE):
         script = 'die() { echo "error: $*" >&2; exit 1; }\nassets=()\n' + self.linux_section() + 'printf "asset %s\\n" "${assets[@]##*/}"\n'
         channel = 'nightly' if '-' in version else 'stable'
-        return subprocess.run(['bash', '-c', script], capture_output=True, text=True, timeout=30,
-                              env={**os.environ, 'dist': str(dist), 'version': version, 'channel': channel, 'root': str(REPO),
+        return subprocess.run(['bash', '-c', script], capture_output=True, text=True, timeout=60,
+                              env={**os.environ, 'dist': str(dist), 'version': version, 'channel': channel, 'root': str(self.root),
                                    'REPO_URL': 'https://github.com/ardia-browser/ardia'}, cwd=dist)
 
     def assets(self, result):
@@ -213,10 +248,14 @@ class PublishLinuxAssetsTests(unittest.TestCase):
             (folder / f'ardia-rpm-repodata-{name}').write_bytes(packed)
             data.append(f'<data type="{kind}"><checksum type="sha256">{self.sha256(packed)}</checksum><open-checksum type="sha256">{self.sha256(raw)}'
                         f'</open-checksum><location href="repodata/{name}"/><size>{len(packed)}</size></data>')
-        (folder / 'ardia-rpm-repodata-repomd.xml').write_text(
-            f'<?xml version="1.0" encoding="UTF-8"?>\n<repomd xmlns="http://linux.duke.edu/metadata/repo"><revision>{version}</revision>{"".join(data)}</repomd>\n')
-        (folder / 'ardia-rpm-repodata-repomd.xml.asc').write_text('-----BEGIN PGP SIGNATURE-----\n')
+        repomd = f'<?xml version="1.0" encoding="UTF-8"?>\n<repomd xmlns="http://linux.duke.edu/metadata/repo"><revision>{version}</revision>{"".join(data)}</repomd>\n'.encode()
+        (folder / 'ardia-rpm-repodata-repomd.xml').write_bytes(repomd)
+        (folder / 'ardia-rpm-repodata-repomd.xml.asc').write_bytes(self.signature(repomd))
         return self.repodata_names(folder)
+
+    def repo_line(self, linux):
+        pair = [self.sha256((linux / f'ardia-rpm-repodata-repomd.xml{suffix}').read_bytes()) for suffix in ('', '.asc')]
+        return f'rpm repo {pair[0]} {pair[1]}\n'
 
     def repodata_names(self, folder):
         return {path.name for path in folder.glob('ardia-rpm-repodata-*')}
@@ -230,8 +269,9 @@ class PublishLinuxAssetsTests(unittest.TestCase):
             (linux / name).write_bytes(name.encode())
             (linux / f'{name}.sha256').write_text(f'{self.sha256(name.encode())}  {name}\n')
         rpm_digest = self.sha256(f'Ardia-{version}-linux-x64.rpm'.encode())
-        (linux / 'provenance.txt').write_text(f'engine key {"a" * 40} (exact), from /engine\nrpm signed {self.FINGERPRINT} {rpm_digest}\n{provenance_extra}')
         self.repodata(linux, version, rpm_digest)
+        (linux / 'provenance.txt').write_text(f'engine key {"a" * 40} (exact), from /engine\nrpm signed {self.FINGERPRINT} {rpm_digest}\n'
+                                              f'{self.repo_line(linux)}{provenance_extra}')
         return dist, linux
 
     def test_every_linux_asset_and_its_digest_join_the_release(self):
@@ -292,6 +332,32 @@ class PublishLinuxAssetsTests(unittest.TestCase):
         refused(lambda linux: next(linux.glob('ardia-rpm-repodata-*-filelists.xml.gz')).unlink(), 'there is no ardia-rpm-repodata-')
         refused(lambda linux: (linux / 'ardia-rpm-repodata-repomd.xml.asc').unlink(), 'there is no ardia-rpm-repodata-repomd.xml.asc')
 
+    def test_a_stable_ships_only_the_repomd_pair_sign_release_verified(self):
+        def refused(change, message):
+            with tempfile.TemporaryDirectory() as scratch:
+                dist, linux = self.dist(scratch)
+                change(linux)
+                result = self.publish(dist)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+
+        def swapped_signature(linux):
+            (linux / 'ardia-rpm-repodata-repomd.xml.asc').write_bytes(self.signature(b'another repomd.xml'))
+
+        def no_repo_line(linux):
+            provenance = linux / 'provenance.txt'
+            provenance.write_text(''.join(line for line in provenance.read_text().splitlines(True) if not line.startswith('rpm repo ')))
+
+        def recorded_bad_signature(linux):
+            swapped_signature(linux)
+            provenance = linux / 'provenance.txt'
+            kept = ''.join(line for line in provenance.read_text().splitlines(True) if not line.startswith('rpm repo '))
+            provenance.write_text(kept + self.repo_line(linux))
+
+        refused(swapped_signature, "aren't the pair sign-release.sh verified")
+        refused(no_repo_line, 'has no "rpm repo <sha256> <sha256>" line')
+        refused(recorded_bad_signature, "repomd.xml.asc doesn't verify with scripts/linux/rpm/ardia.asc")
+
     def test_a_nightly_ships_its_signed_rpm_without_the_repository(self):
         nightly = '0.2.49-nightly.2'
         with tempfile.TemporaryDirectory() as scratch:
@@ -351,67 +417,132 @@ class PublishLinuxAssetsTests(unittest.TestCase):
                 self.assertIn(f'Ardia-{self.STABLE}-linux-x64.deb', self.assets(result))
                 self.assertIn(f'ships without the .{suffix}', result.stdout)
 
-    def carry(self, dist, listed, files=None, curl='ok'):
+    PREVIOUS = '0.2.47'
+    PREVIOUS_RPM = b'the 0.2.47 rpm'
+
+    def releases(self, scratch):
+        releases = pathlib.Path(scratch) / 'releases'
+        previous = releases / f'v{self.PREVIOUS}'
+        previous.mkdir(parents=True)
+        (previous / f'Ardia-{self.PREVIOUS}.dmg').write_bytes(b'dmg')
+        (previous / f'Ardia-{self.PREVIOUS}-linux-x64.rpm').write_bytes(self.PREVIOUS_RPM)
+        names = self.repodata(previous, self.PREVIOUS, self.sha256(self.PREVIOUS_RPM))
+        return releases, previous, names
+
+    def carry(self, dist, releases, gpg=True, download_from=None, download_fails=False):
         script = (REPO / '.claude/skills/release/scripts/publish.sh').read_text()
         start = 'stable_tag="$(latest_stable_tag)"\n'
         carry = script[script.index(start) + len(start):script.index('merged="$feed"')]
-        names = ' '.join(f"'{name}'" for name in listed) or "''"
-        fakes = ('gh() {\n  case "$1 $2" in\n'
-                 f'    "release view") printf \'%s\\n\' {names} ;;\n'
-                 '    "release download") shift 2; while [ $# -gt 0 ]; do [ "$1" = -D ] && dir=$2; shift; done; '
-                 f'cp {files or "/nonexistent"}/ardia-rpm-repodata-* "$dir"/ ;;\n'
-                 '  esac\n}\n'
-                 'curl() { echo "curl $*" >> "$work/curl.log"; [ "$FAKE_CURL" = ok ]; }\nsleep() { :; }\n')
-        harness = ('die() { echo "error: $*" >&2; exit 1; }\nassets=()\n' + fakes + self.linux_section() + 'stable_tag=v0.2.47\n' + carry
+        fakes = ('gh() {\n'
+                 '  if [ "$1" = api ]; then\n'
+                 '    local tag="${2##*/}" file\n'
+                 '    [ -d "$FAKE_RELEASES/$tag" ] || return 1\n'
+                 '    for file in "$FAKE_RELEASES/$tag"/*; do printf \'%s sha256:%s\\n\' "${file##*/}" "$(shasum -a 256 "$file" | cut -d" " -f1)"; done\n'
+                 '  elif [ "$1 $2" = "release download" ]; then\n'
+                 '    local tag=$3 dir=""\n'
+                 '    shift 3\n'
+                 '    while [ $# -gt 0 ]; do [ "$1" = -D ] && dir=$2; shift; done\n'
+                 '    [ -z "$FAKE_DOWNLOAD_FAILS" ] || return 1\n'
+                 '    cp "${FAKE_DOWNLOAD_FROM:-$FAKE_RELEASES/$tag}"/ardia-rpm-repodata-* "$dir"/\n'
+                 '  fi\n'
+                 '}\nsleep() { :; }\n')
+        harness = ('die() { echo "error: $*" >&2; exit 1; }\nassets=()\n' + fakes + self.linux_section() + f'stable_tag=v{self.PREVIOUS}\n' + carry
                    + 'printf "asset %s\\n" "${assets[@]##*/}"\n')
-        return subprocess.run(['bash', '-c', harness], capture_output=True, text=True, timeout=30,
-                              env={**os.environ, 'dist': str(dist), 'version': self.STABLE, 'channel': 'stable', 'work': str(dist), 'root': str(REPO),
-                                   'FAKE_CURL': curl, 'REPO': 'ardia-browser/ardia', 'REPO_URL': 'https://github.com/ardia-browser/ardia'}, cwd=dist)
+        env = {**os.environ, 'dist': str(dist), 'version': self.STABLE, 'channel': 'stable', 'work': str(dist), 'root': str(self.root),
+               'FAKE_RELEASES': str(releases), 'FAKE_DOWNLOAD_FROM': str(download_from or ''), 'FAKE_DOWNLOAD_FAILS': '1' if download_fails else '',
+               'REPO': 'ardia-browser/ardia', 'REPO_URL': 'https://github.com/ardia-browser/ardia'}
+        if not gpg:
+            env['PATH'] = str(self.no_gpg)
+        return subprocess.run(['bash', '-c', harness], capture_output=True, text=True, timeout=60, env=env, cwd=dist)
 
-    def test_a_stable_without_linux_keeps_the_last_repository_while_its_package_is_there(self):
-        with tempfile.TemporaryDirectory() as scratch, tempfile.TemporaryDirectory() as previous:
-            names = self.repodata(pathlib.Path(previous), '0.2.47', 'ab' * 32)
-            result = self.carry(pathlib.Path(scratch), ['Ardia-0.2.47.dmg', *sorted(names)], previous)
+    def assert_not_carried(self, result, warning):
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.assets(result), set())
+        self.assertIn(warning, result.stdout)
+        self.assertIn('https://ardia.dev/rpm/stable/ is empty until', result.stdout)
+
+    def test_a_stable_without_linux_keeps_the_last_repository_once_its_signature_and_package_check(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            releases, _, names = self.releases(scratch)
+            result = self.carry(pathlib.Path(scratch), releases)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(self.assets(result), names)
-            self.assertIn("v0.2.47's dnf and zypper repository moves to", result.stdout)
-            self.assertIn('https://github.com/ardia-browser/ardia/releases/download/v0.2.47/Ardia-0.2.47-linux-x64.rpm',
-                          (pathlib.Path(scratch) / 'curl.log').read_text())
+            self.assertIn('repomd.xml.asc verified with scripts/linux/rpm/ardia.asc', result.stdout)
 
-    def test_a_carried_repository_whose_package_is_gone_is_refused(self):
-        with tempfile.TemporaryDirectory() as scratch, tempfile.TemporaryDirectory() as previous:
-            names = self.repodata(pathlib.Path(previous), '0.2.47', 'ab' * 32)
-            result = self.carry(pathlib.Path(scratch), sorted(names), previous, curl='fail')
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("which doesn't answer", result.stderr)
+    def test_without_gpg_a_carried_repository_is_checked_against_the_release_digests(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            releases, _, names = self.releases(scratch)
+            result = self.carry(pathlib.Path(scratch), releases, gpg=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(self.assets(result), names)
+            self.assertIn('no gpg here', result.stdout)
+
+    def test_a_carried_repository_whose_signature_fails_is_left_behind_without_blocking(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            releases, previous, _ = self.releases(scratch)
+            (previous / 'ardia-rpm-repodata-repomd.xml.asc').write_bytes(self.signature(b'another repomd.xml'))
+            self.assert_not_carried(self.carry(pathlib.Path(scratch), releases), "repomd.xml.asc doesn't verify")
+
+    def test_a_carried_repository_whose_rpm_changed_on_its_release_is_left_behind(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            releases, previous, _ = self.releases(scratch)
+            (previous / f'Ardia-{self.PREVIOUS}-linux-x64.rpm').write_bytes(b'replaced')
+            self.assert_not_carried(self.carry(pathlib.Path(scratch), releases), f"isn't the sha256 {self.sha256(self.PREVIOUS_RPM)}")
+
+    def test_a_carried_repository_whose_rpm_is_gone_is_left_behind(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            releases, previous, _ = self.releases(scratch)
+            (previous / f'Ardia-{self.PREVIOUS}-linux-x64.rpm').unlink()
+            self.assert_not_carried(self.carry(pathlib.Path(scratch), releases), "or isn't there")
+
+    def test_a_carried_file_that_isnt_the_release_asset_is_left_behind(self):
+        with tempfile.TemporaryDirectory() as scratch, tempfile.TemporaryDirectory() as other:
+            releases, previous, _ = self.releases(scratch)
+            shutil.copytree(previous, other, dirs_exist_ok=True)
+            changed = next(pathlib.Path(other).glob('ardia-rpm-repodata-*-other.xml.gz'))
+            changed.write_bytes(b'changed in transit')
+            self.assert_not_carried(self.carry(pathlib.Path(scratch), releases, download_from=other), "doesn't match the digest v0.2.47 lists")
+
+    def test_an_incomplete_carried_repository_is_left_behind(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            releases, previous, _ = self.releases(scratch)
+            next(previous.glob('ardia-rpm-repodata-*-primary.xml.gz')).unlink()
+            self.assert_not_carried(self.carry(pathlib.Path(scratch), releases), "aren't a whole repository")
+
+    def test_a_previous_release_that_wont_list_is_left_behind(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            self.assert_not_carried(self.carry(pathlib.Path(scratch), pathlib.Path(scratch) / 'nothing'), "couldn't list v0.2.47's assets")
 
     def test_a_stable_without_linux_or_an_earlier_repository_ships_none(self):
         with tempfile.TemporaryDirectory() as scratch:
-            result = self.carry(pathlib.Path(scratch), ['Ardia-0.2.47.dmg'])
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(self.assets(result), set())
-            self.assertIn('stays empty', result.stdout)
-
-    def test_a_carried_repository_must_be_whole(self):
-        with tempfile.TemporaryDirectory() as scratch, tempfile.TemporaryDirectory() as previous:
-            names = self.repodata(pathlib.Path(previous), '0.2.47', 'ab' * 32)
-            next(pathlib.Path(previous).glob('ardia-rpm-repodata-*-primary.xml.gz')).unlink()
-            result = self.carry(pathlib.Path(scratch), sorted(names), previous)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("aren't a whole repository", result.stderr)
+            releases = pathlib.Path(scratch) / 'releases'
+            (releases / f'v{self.PREVIOUS}').mkdir(parents=True)
+            (releases / f'v{self.PREVIOUS}' / f'Ardia-{self.PREVIOUS}.dmg').write_bytes(b'dmg')
+            self.assert_not_carried(self.carry(pathlib.Path(scratch), releases), 'has no dnf and zypper repository')
 
     def test_a_new_stable_keeps_the_last_ones_metadata_files_for_clients_mid_refresh(self):
-        with tempfile.TemporaryDirectory() as scratch, tempfile.TemporaryDirectory() as previous:
+        with tempfile.TemporaryDirectory() as scratch, tempfile.TemporaryDirectory() as elsewhere:
             dist, linux = self.dist(scratch)
             new = self.repodata_names(linux)
-            old = self.repodata(pathlib.Path(previous), '0.2.47', 'ab' * 32)
-            result = self.carry(dist, sorted(old), previous)
+            releases, _, old = self.releases(elsewhere)
+            result = self.carry(dist, releases)
             self.assertEqual(result.returncode, 0, result.stderr)
             kept = old - {'ardia-rpm-repodata-repomd.xml', 'ardia-rpm-repodata-repomd.xml.asc'}
             self.assertEqual(len(kept), 3)
             self.assertTrue(new <= self.assets(result))
             self.assertTrue(kept <= self.assets(result))
             self.assertIn("v0.2.47's 3 metadata file(s) stay beside", result.stdout)
+
+    def test_a_new_stable_ships_its_repository_when_the_last_ones_wont_download(self):
+        with tempfile.TemporaryDirectory() as scratch, tempfile.TemporaryDirectory() as elsewhere:
+            dist, linux = self.dist(scratch)
+            releases, _, old = self.releases(elsewhere)
+            result = self.carry(dist, releases, download_fails=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(self.repodata_names(linux) <= self.assets(result))
+            self.assertFalse((old - self.repodata_names(linux)) & self.assets(result))
+            self.assertIn("wouldn't download", result.stdout)
+            self.assertIn('goes out without', result.stdout)
 
     def test_a_wrong_digest_fails(self):
         with tempfile.TemporaryDirectory() as scratch:

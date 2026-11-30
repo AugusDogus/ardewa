@@ -19,6 +19,12 @@ then delete the file:
 
   gh secret set LINUX_RPM_GPG_PRIVATE_KEY -R ardia-browser/ardia < <private file>
 
+It writes every public key first, keeping a copy of each file it replaces, and
+the private key last: when anything fails, every public key file is put back as
+it was and no private key is written. To rotate the key, write the new public
+key to a scratch file and append it to both copies of ardia.asc, which keep
+every key that ever signed (docs/linux-ci.md, The rpm signing key).
+
   --public FILE   write the public key here (repeatable; replaces the defaults)
   --private FILE  write the private key here; it must not exist yet
   -h, --help      show this help
@@ -61,13 +67,25 @@ done
 
 home=$(mktemp -d "${TMPDIR:-/tmp}/ardia-rpm-gnupg.XXXXXX")
 staged=()
-private_written=0
-finished=0
+placed=()
+backups=()
 cleanup() {
+  [ ${#placed[@]} -eq 0 ] || put_back_public_keys
   gpgconf --homedir "$home" --kill all >/dev/null 2>&1 || true
   rm -rf "$home"
   [ ${#staged[@]} -eq 0 ] || rm -f "${staged[@]}"
-  if [ "$finished" = 0 ] && [ "$private_written" = 1 ]; then rm -f "$private"; fi
+}
+put_back_public_keys() {
+  local position index
+  for ((position = ${#placed[@]} - 1; position >= 0; position--)); do
+    index=${placed[$position]}
+    if [ -n "${backups[$index]}" ]; then
+      mv -f "${backups[$index]}" "${publics[$index]}" || echo "new-signing-key.sh: could not put ${publics[$index]} back; its earlier copy is ${backups[$index]}" >&2
+    else
+      rm -f "${publics[$index]}"
+    fi
+  done
+  placed=()
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
@@ -98,12 +116,18 @@ for public in "${publics[@]}"; do
   gpg --homedir "$home" --batch --armor --export-options export-minimal --export "$fingerprint" > "$file" || die "gpg could not export the public key"
   chmod 0644 "$file"
 done
-ln "$private_staged" "$private" 2>/dev/null || die "$private appeared while the key was made: the private key never overwrites a file"
-private_written=1
 for index in "${!publics[@]}"; do
-  mv -f "${public_staged[$index]}" "${publics[$index]}" || die "could not write ${publics[$index]}"
+  backups[$index]=""
+  if [ -e "${publics[$index]}" ]; then
+    backups[$index]=$(mktemp "$(dirname "${publics[$index]}")/.ardia-rpm-public-earlier.XXXXXX") || { put_back_public_keys; die "could not keep a copy of ${publics[$index]}"; }
+    staged+=("${backups[$index]}")
+    cp -p "${publics[$index]}" "${backups[$index]}" || { put_back_public_keys; die "could not keep a copy of ${publics[$index]}"; }
+  fi
+  mv -f "${public_staged[$index]}" "${publics[$index]}" || { put_back_public_keys; die "could not write ${publics[$index]}, so every public key file is as it was and no private key was written"; }
+  placed+=("$index")
 done
-finished=1
+ln "$private_staged" "$private" 2>/dev/null || { put_back_public_keys; die "$private appeared while the key was made: the private key never overwrites a file, and every public key file is as it was"; }
+placed=()
 echo "fingerprint $fingerprint"
 printf 'public key  %s\n' "${publics[@]}"
 echo "private key $private"

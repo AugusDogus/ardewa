@@ -2,6 +2,7 @@
 import datetime
 import importlib.util
 import json
+import os
 import pathlib
 import re
 import shutil
@@ -270,14 +271,15 @@ class RpmRepositoryTests(unittest.TestCase):
             self.assertEqual((self.SITE / name).read_bytes(), (LINUX / 'rpm' / name).read_bytes(), name)
 
     @unittest.skipUnless(shutil.which('gpg'), 'gpg')
-    def test_the_committed_key_is_one_rsa_4096_signing_key(self):
+    def test_every_committed_key_is_an_rsa_4096_signing_key_that_never_expires(self):
         with tempfile.TemporaryDirectory() as home:
             listing = run('gpg', '--homedir', home, '--batch', '--with-colons', '--show-keys', LINUX / 'rpm/ardia.asc').stdout
         keys = [line.split(':') for line in listing.splitlines() if line.startswith('pub:')]
-        self.assertEqual(len(keys), 1)
-        self.assertEqual((keys[0][2], keys[0][3]), ('4096', '1'))
-        self.assertIn('s', keys[0][11])
-        self.assertEqual(keys[0][6], '')
+        self.assertGreaterEqual(len(keys), 1)
+        for key in keys:
+            self.assertEqual((key[2], key[3]), ('4096', '1'))
+            self.assertIn('s', key[11])
+            self.assertEqual(key[6], '')
 
     def location(self, pattern):
         match = re.search(r'location ~ "\^' + re.escape(pattern) + r'(.+?)\$" \{(.*?)\n  \}', self.NGINX, re.S)
@@ -347,6 +349,27 @@ class RpmRepositoryTests(unittest.TestCase):
             self.assertNotEqual(same.returncode, 0)
             self.assertIn('is both the public and the private', same.stderr)
             self.assertEqual(sorted(path.name for path in folder.iterdir()), ['a.asc', 'b.asc', 'key.asc'])
+
+    @unittest.skipUnless(shutil.which('gpg') and shutil.which('mv'), 'gpg')
+    def test_a_failed_public_key_write_puts_every_public_key_back_and_writes_no_private_key(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            folder = pathlib.Path(scratch)
+            shims = folder / 'shims'
+            shims.mkdir()
+            (shims / 'mv').write_text(f'#!/bin/sh\nn=$(cat "{folder}/count" 2>/dev/null || echo 0)\nn=$((n + 1))\necho "$n" > "{folder}/count"\n'
+                                      f'[ "$n" = 2 ] && exit 1\nexec {shutil.which("mv")} "$@"\n')
+            (shims / 'mv').chmod(0o755)
+            keys = folder / 'keys'
+            keys.mkdir()
+            (keys / 'first.asc').write_text('the committed key\n')
+            result = subprocess.run([str(LINUX / 'rpm/new-signing-key.sh'), '--public', str(keys / 'first.asc'), '--public', str(keys / 'second.asc'),
+                                     '--private', str(keys / 'private.asc')], capture_output=True, text=True, timeout=120,
+                                    env={**os.environ, 'PATH': f'{shims}:{os.environ["PATH"]}'})
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('every public key file is as it was and no private key was written', result.stderr)
+            self.assertEqual((folder / 'count').read_text().strip(), '3')
+            self.assertEqual((keys / 'first.asc').read_text(), 'the committed key\n')
+            self.assertEqual(sorted(path.name for path in keys.iterdir()), ['first.asc'])
 
 
 class FlatpakTests(unittest.TestCase):
