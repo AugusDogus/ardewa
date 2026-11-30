@@ -142,7 +142,9 @@ package job red after almost every merge.
 - **`distro-packages`.** On a full run, after `package`, two runners download its artifact: one runs
   `scripts/linux/rpm-install-test.sh` on the `.rpm`, the other installs `flatpak` and `flatpak-builder`, builds the
   Flatpak from the tarball (`linux_formats.py from-tarball --flatpak`), runs `scripts/linux/flatpak-install-test.sh`
-  on it and uploads the bundle for seven days. A failure fails the run.
+  on it, writes the Flathub files for the same tarball (`linux_formats.py flathub`, screenshots pinned to the run's
+  commit), lints the manifest with Flathub's `flatpak-builder-lint` (its image pinned by digest) and validates the
+  metainfo offline with that image's `appstreamcli`, then uploads the bundle for seven days. A failure fails the run.
 
   Its apt list covers the libraries `chrome` links (`readelf -d`) plus GTK and libsecret, which it loads at runtime.
 

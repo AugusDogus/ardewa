@@ -54,6 +54,7 @@ on:
       - "scripts/release/official-plugins.py"
       - ".claude/skills/release/scripts/publish.sh"
       - "docs/linux-port.md"
+      - "docs/release-notes/**"
       - "docs/engine-build.md"
       - "docs/engine-build-windows.md"
       - "scripts/windows/engine/series-win"
@@ -362,6 +363,21 @@ jobs:
             --flatpak "$RUNNER_TEMP/$PACKAGE_NAME.flatpak"
           (cd "$RUNNER_TEMP" && sha256sum "$PACKAGE_NAME.flatpak" > "$PACKAGE_NAME.flatpak.sha256")
           scripts/linux/flatpak-install-test.sh "$RUNNER_TEMP/$PACKAGE_NAME.flatpak"
+      - name: Flathub manifest lints
+        if: matrix.format == 'flatpak'
+        env:
+          FLATHUB_LINT: ghcr.io/flathub/flatpak-builder-lint@sha256:3b30c3271880f14c9ba2a057795861c9dcfcc3322ab6e45d4d491311b232d9e7
+        run: |
+          set -euo pipefail
+          sha=$(sha256sum "$RUNNER_TEMP/package/dist/$PACKAGE_NAME.tar.xz" | cut -d' ' -f1)
+          python3 -I scripts/linux/linux_formats.py flathub --version "$VERSION" --sha256 "$sha" --out "$RUNNER_TEMP/flathub" --screenshots-ref "$GITHUB_SHA"
+          for attempt in 1 2 3; do
+            timeout 600 docker pull -q "$FLATHUB_LINT" >/dev/null && break
+            [ "$attempt" = 3 ] && { echo "::error::could not pull $FLATHUB_LINT"; exit 1; }
+            sleep $((attempt * 10))
+          done
+          docker run --rm -v "$RUNNER_TEMP/flathub:/flathub:ro" "$FLATHUB_LINT" manifest /flathub/dev.ardia.Ardia.json
+          docker run --rm -v "$RUNNER_TEMP/flathub:/flathub:ro" --entrypoint appstreamcli "$FLATHUB_LINT" validate --no-net --explain /flathub/dev.ardia.Ardia.metainfo.xml
       - if: matrix.format == 'flatpak'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
