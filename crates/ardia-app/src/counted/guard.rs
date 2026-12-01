@@ -251,6 +251,8 @@ const QUEUE_REASONS: &[&str] = &[
 ];
 
 const REVIEWED_QUEUES: &[(&str, &str)] = &[
+    ("app_link_tabs.rs notes", "no-telemetry"),
+    ("app_link_tabs.rs openings", "no-telemetry"),
     ("control_doorbell.rs queued", "token-captured"),
     ("control_events.rs queues", "data"),
     ("control_ops/devtools.rs CLOSED_UNSEEN", "data"),

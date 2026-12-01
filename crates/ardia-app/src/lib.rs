@@ -8,6 +8,7 @@ pub mod adopt;
 pub mod app_commands;
 pub mod app_icon_choice;
 pub mod app_icons;
+pub mod app_link_tabs;
 pub mod approval_notices;
 pub mod arc_themes;
 pub mod auto_clean_up;

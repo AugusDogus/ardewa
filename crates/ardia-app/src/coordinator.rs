@@ -210,6 +210,7 @@ pub struct Bridge {
         HashMap<EngineTabId, crate::counted::Counted<crate::events_pump::PendingLink>>,
     pub(crate) stray_rewrites: HashMap<EngineTabId, crate::new_tab_links::StrayRewrite>,
     pub(crate) link_notes: HashMap<EngineTabId, crate::link_clicks::LinkNotes>,
+    pub(crate) app_link_tabs: crate::app_link_tabs::AppLinkTabs,
     pub(crate) link_clicks: HashMap<EngineTabId, bool>,
     pub(crate) link_waits: HashSet<EngineTabId>,
     pub(crate) link_peeks: HashMap<TabId, std::time::Instant>,

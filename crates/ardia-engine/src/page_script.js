@@ -1727,6 +1727,27 @@
         return false;
       }
     };
+    const appLink = (url) => !!url && apply(test, /^[a-z][a-z0-9+.-]*:/i, [url]) && !apply(test, /^(https?|javascript|about|data|blob|file|filesystem):/i, [url]);
+    const effectiveTarget = (link) => {
+      const own = apply(getAttribute, link, ["target"]);
+      if (own) return own;
+      const base = apply(querySelector, document, ["base[target]"]);
+      return base ? apply(getAttribute, base, ["target"]) || "" : "";
+    };
+    const keepsOpener = (link) => apply(test, /(^|[\t\n\f\r ])opener([\t\n\f\r ]|$)/i, [apply(getAttribute, link, ["rel"]) || ""]);
+    const opensBlankWithoutOpener = (link) => namespace(link) === XHTML && apply(test, /^_blank$/i, [effectiveTarget(link)]) && !keepsOpener(link);
+    const noteAppLinkTab = (e, hit) => {
+      if (!hit || inEditable(hit.path)) return;
+      const link = hit.link;
+      apply(scheduleTimeout, window, [
+        guard(() => {
+          const url = linkUrl(link);
+          if (defaultPrevented(e) || !appLink(url) || apply(hasAttribute, link, ["download"]) || !opensBlankWithoutOpener(link)) return;
+          send("appLinkTab", { url });
+        }),
+        0,
+      ]);
+    };
     const noteNewTabLink = (e, link, click) => {
       if (replacesPage(link)) return;
       const cancelled = defaultPrevented(e);
@@ -1741,6 +1762,7 @@
         siteClick = null;
         if (!e.isTrusted || button(e) !== 0 || altKey(e) || shiftKey(e) || metaKey(e) || ctrlKey(e)) return;
         const hit = linkAt(e);
+        noteAppLinkTab(e, hit);
         if (!peekable(hit)) return;
         const path = apply(composedPath, e, []);
         const forSite = !!site && timeStamp(e) === site.stamp && apply(includes, path, [site.link]);

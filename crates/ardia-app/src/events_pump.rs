@@ -927,6 +927,8 @@ impl AppCoordinator {
                 if self.peek_page_message(tab, &message) {
                 } else if message.kind == "newTabLink" {
                     self.note_link_click_message(tab, &message);
+                } else if message.kind == "appLinkTab" {
+                    self.note_app_link_message(tab, &message);
                 } else if matches!(message.kind.as_str(), "notification" | "notificationClose") {
                     self.chromium_page_notification(tab, &message);
                 } else if message.kind == "scroll" && message.main_frame {
@@ -1448,6 +1450,7 @@ impl AppCoordinator {
                 && !self.link_click_decided(tab)
                 && self.state_tab(*opener).is_some()
         }) {
+            self.note_link_tab_opening(tab, opener_engine);
             if is_blank_link(&info.url) {
                 self.note_blank_link_tab(opener_engine, tab);
             } else {
@@ -1921,6 +1924,7 @@ impl AppCoordinator {
 
     fn on_tab_will_close(&self, tab: EngineTabId) {
         self.note_shown_tab_closing(tab);
+        self.forget_app_link_tab(tab);
         self.forget_page_notes_of(tab);
         self.drop_tab_held_prompts(tab);
         if self.is_popup_tab(tab) {

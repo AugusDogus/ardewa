@@ -743,13 +743,42 @@ impl AppCoordinator {
         Some((Some(engine_tab), info.committed_document_count, info.url))
     }
 
+    fn external_request_url(&self, tab: &TabId, id: &str) -> Option<String> {
+        self.bridge
+            .lock()
+            .prompts
+            .entries(tab)
+            .iter()
+            .find_map(|entry| match entry {
+                PromptEntry::ExternalApp {
+                    request_id,
+                    request,
+                    ..
+                } if request_id == id => Some(
+                    request
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                ),
+                _ => None,
+            })
+    }
+
     pub(crate) fn site_answer_for(&self, tab: TabId, answer: SiteAnswer) {
         match answer {
             SiteAnswer::ExternalApp { id, open, remember } => {
                 let still_asked = self.bridge.lock().prompts.request(&id)
-                    == Some((tab, crate::prompts::RequestKind::ExternalApp));
+                    == Some((tab.clone(), crate::prompts::RequestKind::ExternalApp));
                 if still_asked {
+                    let closes = !open
+                        && self
+                            .external_request_url(&tab, &id)
+                            .is_some_and(|url| self.app_link_tab_closes_on_cancel(&tab, &url));
                     self.resolve_external(&id, open, remember);
+                    if closes {
+                        self.close_app_link_tab(tab);
+                    }
                 }
             }
             SiteAnswer::Verification { .. } => {}
