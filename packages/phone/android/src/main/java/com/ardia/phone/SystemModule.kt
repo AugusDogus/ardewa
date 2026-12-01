@@ -30,8 +30,6 @@ class SystemModule : Module() {
             UsageConsent.set(context, sharing)
         }
 
-        Function("syncOffered") { SyncOffer.isOffered }
-
         Function("hardwareKeyboardShown") {
             val configuration = appContext.reactContext?.resources?.configuration ?: return@Function false
             configuration.keyboard == android.content.res.Configuration.KEYBOARD_QWERTY && configuration.hardKeyboardHidden == android.content.res.Configuration.HARDKEYBOARDHIDDEN_NO

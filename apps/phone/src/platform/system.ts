@@ -67,8 +67,6 @@ export const prefetchImage = (uri: string): Promise<boolean> => Image.prefetch(u
 
 export const displayCornerRadius = (): number | null => nativeSystem.displayCornerRadius();
 
-let syncOffer: boolean | null = null;
-
-export const syncOffered = (): boolean => (syncOffer ??= nativeSystem.syncOffered() !== false);
+export const syncOffered = (): boolean => true;
 
 export const setWidgetColorChoice = (choice: string | null) => nativeSystem.setWidgetColorChoice(choice);

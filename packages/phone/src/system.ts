@@ -41,7 +41,6 @@ type SystemNative = {
   passkeyEntitled?(): boolean | null;
   peekPendingCounts?(): Record<string, number>;
   takeExits?(): unknown[];
-  syncOffered?(): boolean;
   setSystemBarIcons?(lightStatus: boolean, lightNavigation: boolean): Promise<void>;
   usageConsent?(): { sharing: boolean; generation: number } | null;
   setUsageConsent?(sharing: boolean): void;
@@ -88,7 +87,6 @@ export const system = {
       return [];
     }
   },
-  syncOffered: (): boolean | null => native?.syncOffered?.() ?? null,
   setsSystemBarIcons: (): boolean => typeof native?.setSystemBarIcons === "function",
   setSystemBarIcons: (lightStatus: boolean, lightNavigation: boolean): void => void native?.setSystemBarIcons?.(lightStatus, lightNavigation)?.catch(() => undefined),
   usageConsent: (): { sharing: boolean; generation: number } | null => native?.usageConsent?.() ?? null,

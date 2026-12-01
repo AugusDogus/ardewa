@@ -6,13 +6,14 @@
 # - the versionName and versionCode android-version.ts gives for --version;
 # - no debuggable flag, and exactly --abis as the native code;
 # - the stamps: the commit, a clean tree, the JS from the commit's export;
-# - no sync offered, no profiling by the shell (the lab's), and the release version stamped;
+# - sync offered: the Your Mac's Tabs widget and its launcher shortcut enabled, not switched off by a resource;
+# - no profiling by the shell (the lab's), and the release version stamped;
 # - the main window locked to --orientation (portrait until landscape ships; "free to turn" for none);
 # - check-names.py on it.
 # Uses ANDROID_HOME's newest build-tools.
 set -euo pipefail
 if [ $# -lt 1 ] || [ "$1" = "--help" ] || [ "$1" = "-h" ]; then
-  sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'
   [ $# -ge 1 ] && [ "$1" != "--help" ] && [ "$1" != "-h" ] && exit 64
   exit 0
 fi
@@ -62,9 +63,18 @@ check "the commit stamp" "$(stamp string/ardia_build_commit)" "$commit"
 check "the tree" "$(stamp string/ardia_build_dirty)" "no"
 check "the JS source" "$(stamp string/ardia_build_source)" "export of the commit"
 check "the release version stamp" "$(stamp string/ardia_release_version)" "$release"
-offered="$(printf '%s\n' "$resources" | grep -A1 "bool/ardia_sync_offered" | tail -1)"
-check "sync offered" "$(grep -o -E 'true|false|0x[0-9a-f]+' <<<"$offered" | awk 'NR == 1' | sed 's/^0x0*$/false/; s/^0xffffffff$/true/')" "false"
 manifest="$("$tools/aapt2" dump xmltree --file AndroidManifest.xml "$apk")"
+offer() {
+  awk -v key="$1" '
+    function decide() { if (hit) { found = 1; print (enabled == "" || enabled == "true" || enabled == "0xffffffff") ? "offered" : "switched by " enabled; exit } }
+    /^ *E: / { decide(); hit = 0; enabled = ""; next }
+    $0 ~ key { hit = 1 }
+    /android:enabled\(0x0101000e\)=/ { enabled = $0; sub(/.*android:enabled\(0x0101000e\)=/, "", enabled); sub(/ .*/, "", enabled) }
+    END { if (!found) decide(); if (!found) print "missing" }'
+}
+shortcuts="$(printf '%s\n' "$resources" | grep -A1 "xml/phone_shortcuts" | sed -n 's/.*(file) \([^ ]*\).*/\1/p' | awk 'NR == 1')"
+check "the Your Mac's Tabs widget" "$(offer 'MacTabsWidgetReceiver"' <<<"$manifest")" "offered"
+check "the Your Mac's Tabs shortcut" "$( { [ -n "$shortcuts" ] && "$tools/aapt2" dump xmltree --file "$shortcuts" "$apk"; } | offer 'shortcutId[(]0x01010528[)]="mac-tabs"')" "offered"
 main_orientation="$(awk '/E: activity /{inside=0} /android:name\(0x01010003\)="com.ardia.browser.android.MainActivity"/{inside=1} inside && /android:screenOrientation/{sub(/.*=/, ""); print; exit}' <<<"$manifest")"
 orientation_named() {
   case "$1" in

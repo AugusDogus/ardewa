@@ -50,7 +50,6 @@
     </shortcut>
     <shortcut
         android:shortcutId="mac-tabs"
-        android:enabled="@bool/ardia_sync_offered"
         android:icon="@drawable/shortcut_mac_tabs"
         android:shortcutShortLabel="@string/shortcut_mac_tabs_short"
         android:shortcutLongLabel="@string/shortcut_mac_tabs">

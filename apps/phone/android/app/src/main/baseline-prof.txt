@@ -692,7 +692,6 @@ Lcom/ardia/phone/SyncModule$definition$lambda$39$$inlined$OnCreate$1;
 Lcom/ardia/phone/SyncModule$definition$lambda$39$$inlined$OnDestroy$1;
 Lcom/ardia/phone/SyncModule$folderPicks$2$1;
 Lcom/ardia/phone/SyncModule;
-Lcom/ardia/phone/SyncOffer;
 Lcom/ardia/phone/SystemBars$Icons;
 Lcom/ardia/phone/SystemBars;
 Lcom/ardia/phone/SystemLookObserver$observer$1;
@@ -3958,11 +3957,6 @@ SLcom/ardia/phone/SyncModule;->definition()Lexpo/modules/kotlin/modules/ModuleDe
 SLcom/ardia/phone/SyncModule;->folderPicks_delegate$lambda$0(Lcom/ardia/phone/SyncModule;)Lcom/ardia/phone/FolderPicks;
 SLcom/ardia/phone/SyncModule;->getContext()Landroid/content/Context;
 SLcom/ardia/phone/SyncModule;->getFolderPicks()Lcom/ardia/phone/FolderPicks;
-SLcom/ardia/phone/SyncOffer;-><clinit>()V
-SLcom/ardia/phone/SyncOffer;-><init>()V
-SLcom/ardia/phone/SyncOffer;->isOffered()Z
-SLcom/ardia/phone/SyncOffer;->retireBackground(Landroid/content/Context;)V
-SLcom/ardia/phone/SyncOffer;->retireBackground(Lkotlin/jvm/functions/Function1;)V
 SLcom/ardia/phone/SystemBars$Icons;-><clinit>()V
 SLcom/ardia/phone/SystemBars$Icons;-><init>(ZZ)V
 SLcom/ardia/phone/SystemBars$Icons;->getLightNavigation()Z

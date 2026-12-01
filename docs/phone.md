@@ -286,11 +286,11 @@ The Expo app has the Compose app's entry points, beside the iPhone's:
 | iPhone | Android |
 | --- | --- |
 | Default browser and http/https links | the browser role and `VIEW` intent filters for http, https and `ardia://` |
-| Home Screen widgets (search, the Mac's tabs) | Glance widgets: Search, and Your Mac's Tabs where sync is offered |
+| Home Screen widgets (search, the Mac's tabs) | Glance widgets: Search, and Your Mac's Tabs |
 | Lock Screen widgets | none |
 | Control Center controls: Search, Voice Search, New Incognito Tab | Quick Settings tiles: Search, Voice Search, Incognito Tab, each opening what its launcher shortcut opens, after an unlock on a locked phone |
-| Home Screen quick actions | app shortcuts: Search, Voice Search, New Incognito Tab, and Open Synced Tabs where sync is offered |
-| Share extension | a share target (`ShareActivity`): Open in Ardia, Search in Ardia, and Send to Your Mac where sync is offered |
+| Home Screen quick actions | app shortcuts: Search, Voice Search, New Incognito Tab, and Open Synced Tabs |
+| Share extension | a share target (`ShareActivity`): Open in Ardia, Search in Ardia, and Send to Your Mac |
 | Open in Ardia action | the same share target, and Search in Ardia in the text selection menu (`PROCESS_TEXT`) |
 | App Intents and Siri phrases | `WEB_SEARCH` intents; no assistant phrases |
 | Spotlight for open and archived tabs | none |
@@ -329,20 +329,14 @@ Where it can be shared, it is the app's own code:
 - The R8 name check finds Room's `WorkDatabase_Impl` constructor as one `<init>` method record with a `()V`
   descriptor (998f62979).
 
-- **Sync is not offered in Android release builds** (the first Android release ships without it; lab builds keep
-  it). One value, `SyncOffer.isOffered` in `packages/phone` (true in a lab build, false in a release build), decides
-  every native entry point; JavaScript reads the same through `system.syncOffered()`. In a release build:
-  - the share sheet offers Open in Ardia and Search in Ardia only, no Send to Your Mac and no hint to turn sync on;
-  - the Your Mac's Tabs widget is not in the widget picker: its receiver is disabled by the build's
-    `@bool/ardia_sync_offered`. A Your Mac's Tabs widget placed by a Compose tester build loses its provider, and
-    the launcher shows that it can't be loaded until it is removed; no released build ever placed one;
-  - the Your Mac's Tabs launcher shortcut is disabled the same way, and an `ardia://mac-tabs` link does nothing;
-  - no sync controller is made, so nothing syncs, in front or in the background. Sync work a Compose tester left
-    queued (`ardia-sync`, `ardia-sync-flush`) is cancelled at start, and a worker that runs anyway holds;
-  - the sync code scanner reports the camera as unsupported and never opens it;
-  - a Compose tester who had sync connected keeps the sync identity on disk untouched and unused; nothing is reset,
-    so a later build that offers sync finds it as it was.
-  `apps/phone/test/r8/check-names.py` lists the components the value switches and its value in the build.
+- **Sync is offered in Android release builds, as in lab builds** (#5710). Android's releases through 1.0.3 shipped
+  without it behind one switch (01a149d87); that switch is gone, so every build has the Sync card, Send to Your Mac in
+  the share sheet, the Your Mac's Tabs widget and launcher shortcut, `ardia://mac-tabs`, the sync code scanner and
+  background sync. JavaScript's `system.syncOffered()` is true on both phones. A Compose tester's sync identity, left
+  unused on disk by those releases, is picked up as it was. `check-release-apk` fails a release APK whose Your Mac's Tabs widget
+  or shortcut is switched off. The Mac's default folder is in iCloud Drive, which has no Android app, so the phone needs
+  the Ardia Sync folder somewhere both devices reach; the iCloud-on-Android question is still open ("Waiting on the
+  owner").
 
 #### Entry points tester script (lab build)
 
@@ -3894,7 +3888,7 @@ gh run watch --exit-status                                     the run's summary
 ```
 
 - **What a run does.** It builds the shrunk arm64 APK on `blacksmith-8vcpu-ubuntu-2404` with `build-apk --store` from the commit's
-  export, so the lab is off and `ardia_sync_offered` is false. Then it runs `sign-release-apk.test.sh`, signs the APK
+  export, so the lab is off. Then it runs `sign-release-apk.test.sh`, signs the APK
   with the release key through `apps/phone/scripts/sign-release-apk`, and runs `check-release-apk`.
   - **dry-run** keeps `Ardia-<version>.apk`, its `.txt` stamp and `.sha256` as a workflow artifact for 14 days.
   - **draft** attaches the same three files to a new draft prerelease `android-v<version>`.
@@ -3930,7 +3924,8 @@ gh run watch --exit-status                                     the run's summary
 - the versionName and versionCode are what `android-version.ts` gives;
 - there's no debuggable flag, and the native code is exactly `arm64-v8a`;
 - the stamps: the commit, a clean tree, and the JS from the export;
-- sync isn't offered, the shell's profiling is off, and the release version is stamped;
+- sync is offered (the Your Mac's Tabs widget and shortcut aren't switched off), the shell's profiling is off, and the
+  release version is stamped;
 - the main window is locked to portrait. Store builds set `screenOrientation` portrait through the manifest placeholder
   `ardiaScreenOrientation`, and lab builds leave it free so landscape work goes on. A full-screen video still turns.
   When landscape ships, the placeholder and `--orientation "free to turn"` change together;
@@ -3977,7 +3972,7 @@ commit, as `release-ios` takes it.
   `.zip`.
 
 **A candidate before the workflow is on main.** The Android agent builds a release-style APK on corex:
-`corex-build <name> <commit> --store --version <release version>`, with the lab off and sync not offered. The lead
+`corex-build <name> <commit> --store --version <release version>`, with the lab off. The lead
 signs a copy on the owner's Mac with the release key and runs `check-release-apk` on it, then puts it beside the build
 as `<name>-release.apk` with its stamp. The key never leaves that Mac. The phone pass runs on that file.
 - The first was `rc1-release`: 53e013c78, 0.2.47-nightly.2, 204702, every check passing.
