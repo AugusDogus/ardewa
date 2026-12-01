@@ -1613,17 +1613,19 @@
     const plainPress = (e) => !altKey(e) && !shiftKey(e) && !metaKey(e) && !ctrlKey(e);
     const siteKey = (e) => (peekOtherSites && isTop && pageIsWeb && plainPress(e) ? "site" : null);
     const withoutWww = (host) => (apply(test, /^www\./i, [host]) ? apply(sliceText, host, [4]) : host);
+    const plainAttribute = (el, name) => apply(getAttributeNS, el, [null, name]);
     const baseTarget = () => {
-      const bases = apply(querySelectorAll, document, ["base[target]"]);
+      const bases = apply(querySelectorAll, document, ["base"]);
       const count = nodeListLength(bases);
       for (let i = 0; i < count; i++) {
         const base = apply(nodeListItem, bases, [i]);
-        if (namespace(base) === XHTML) return apply(getAttribute, base, ["target"]) || "";
+        const target = namespace(base) === XHTML ? plainAttribute(base, "target") : null;
+        if (target !== null) return target;
       }
       return "";
     };
     const targetOf = (link) => {
-      const own = apply(getAttribute, link, ["target"]);
+      const own = plainAttribute(link, "target");
       return own !== null ? own : baseTarget();
     };
     const replacesPage = (link) => apply(test, /^(_self|_top|_parent)?$/i, [targetOf(link)]);
@@ -1737,8 +1739,8 @@
       }
     };
     const appLink = (url) => !!url && apply(test, /^[a-z][a-z0-9+.-]*:/i, [url]) && !apply(test, /^(https?|javascript|about|data|blob|file|filesystem):/i, [url]);
-    const effectiveTarget = (link) => apply(getAttribute, link, ["target"]) || baseTarget();
-    const keepsOpener = (link) => apply(test, /(^|[\t\n\f\r ])opener([\t\n\f\r ]|$)/i, [apply(getAttribute, link, ["rel"]) || ""]);
+    const effectiveTarget = (link) => plainAttribute(link, "target") || baseTarget();
+    const keepsOpener = (link) => apply(test, /(^|[\t\n\f\r ])opener([\t\n\f\r ]|$)/i, [plainAttribute(link, "rel") || ""]);
     const opensBlankWithoutOpener = (link) => namespace(link) === XHTML && apply(test, /^_blank$/i, [effectiveTarget(link)]) && !keepsOpener(link);
     const noteAppLinkTab = (e, hit) => {
       if (!hit || inEditable(hit.path)) return;
