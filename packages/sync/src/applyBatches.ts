@@ -37,8 +37,20 @@ export function isApplyBatch(v: unknown): v is ApplyBatch {
 
 export const validBatches = (v: unknown): ApplyBatch[] => (Array.isArray(v) ? v.filter(isApplyBatch) : []);
 
-function noteBatch(state: ScopeState, prefix: string, keys: Iterable<string>, now: number, options: ScopeOptions): ApplyBatch | null {
+type Step = ApplyBatch["k"][string];
+
+function heldSteps(state: ScopeState, prefix: string, options: ScopeOptions) {
+  const launch = launchOf(options);
+  const held = new Map<string, { batch: ApplyBatch; step: Step }>();
+  const failed = (state.applying ?? []).filter((b) => b.f && b.l === launch && b.p === prefix).sort((a, z) => a.id - z.id);
+  for (const batch of failed) for (const [key, step] of Object.entries(batch.k)) held.set(key, { batch, step });
+  return held;
+}
+
+function noteBatch(state: ScopeState, prefix: string, keys: Iterable<string>, now: number, options: ScopeOptions): { batch: ApplyBatch | null; held: ApplyBatch[] } {
   const view = visible(state, prefix);
+  const held = heldSteps(state, prefix, options);
+  const covering = new Set<ApplyBatch>();
   const k: ApplyBatch["k"] = {};
   let noted = false;
   for (const key of keys) {
@@ -46,15 +58,21 @@ function noteBatch(state: ScopeState, prefix: string, keys: Iterable<string>, no
     const from = state.base[key];
     const to = view.has(key) ? canonical(view.get(key)) : ABSENT;
     if ((from ?? ABSENT) === to && !awaitsRecovery(state, key)) continue;
-    k[key] = [from ?? null, to === ABSENT ? null : to];
+    const step: Step = [from ?? null, to === ABSENT ? null : to];
+    const prior = held.get(key);
+    if (prior && prior.step[0] === step[0] && prior.step[1] === step[1]) {
+      covering.add(prior.batch);
+      continue;
+    }
+    k[key] = step;
     noted = true;
   }
-  if (!noted) return null;
+  if (!noted) return { batch: null, held: [...covering] };
   const batches = (state.applying ??= []);
   const id = Math.max(now, ...batches.map((b) => b.id + 1));
   const batch: ApplyBatch = { id, p: prefix, l: launchOf(options), at: now, k };
   batches.push(batch);
-  return batch;
+  return { batch, held: [...covering] };
 }
 
 function dropBatch(state: ScopeState, batch: ApplyBatch) {
@@ -62,19 +80,20 @@ function dropBatch(state: ScopeState, batch: ApplyBatch) {
   if (!state.applying?.length) delete state.applying;
 }
 
-export type WriteAhead = { batch: ApplyBatch | null; failed: boolean };
+export type WriteAhead = { batch: ApplyBatch | null; held: ApplyBatch[]; failed: boolean };
 
 export async function writeAhead(state: ScopeState, prefix: string, keys: Iterable<string>, now: number, options: ScopeOptions = {}): Promise<WriteAhead> {
   const persist = options.persistApplying;
-  const batch = persist ? noteBatch(state, prefix, keys, now, options) : null;
-  if (!persist || !batch) return { batch: null, failed: false };
+  if (!persist) return { batch: null, held: [], failed: false };
+  const { batch, held } = noteBatch(state, prefix, keys, now, options);
+  if (!batch) return { batch: null, held, failed: false };
   try {
     await persist(batch);
-    return { batch, failed: false };
+    return { batch, held, failed: false };
   } catch (error) {
     console.warn(`[sync] couldn't journal what ${prefix} is about to apply`, error);
     dropBatch(state, batch);
-    return { batch: null, failed: true };
+    return { batch: null, held, failed: true };
   }
 }
 
@@ -106,14 +125,32 @@ export async function settleOwedRetirements(state: ScopeState, options: ScopeOpt
 export function finishBatch(batch: ApplyBatch | null, applied: boolean, options: ScopeOptions = {}) {
   if (!batch) return;
   batch.done = monotonicOf(options);
-  if (applied) batch.ok = 1;
-  else batch.f = 1;
+  if (applied) {
+    batch.ok = 1;
+    delete batch.f;
+  } else batch.f = 1;
+}
+
+function dropRepeatedSteps(state: ScopeState, launch: string) {
+  const earlier = (state.applying ?? []).filter((b) => b.l !== launch).sort((a, z) => a.id - z.id);
+  const latest = new Map<string, { batch: ApplyBatch; step: Step }>();
+  for (const batch of earlier) {
+    for (const [key, step] of Object.entries(batch.k)) {
+      const id = `${batch.p}\n${key}`;
+      const prior = latest.get(id);
+      const alike = prior && !!prior.batch.ok === !!batch.ok && !!prior.batch.r === !!batch.r;
+      if (alike && prior.step[0] === step[0] && prior.step[1] === step[1]) delete batch.k[key];
+      else latest.set(id, { batch, step });
+    }
+  }
+  state.applying = state.applying?.filter((b) => b.l === launch || Object.keys(b.k).length);
 }
 
 export function startApplying(state: ScopeState, now: number, options: ScopeOptions = {}) {
   takeReapplied(state);
   if (!state.applying) return;
   const launch = launchOf(options);
+  dropRepeatedSteps(state, launch);
   const steady = monotonicOf(options);
   const saveMs = options.nativeSaveMs ?? NATIVE_SAVE_MS;
   const retrying = new Set(state.unapplied);

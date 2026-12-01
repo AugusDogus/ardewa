@@ -36,7 +36,7 @@ class Folder {
 }
 
 type Saved = { kind: "state"; json: string; clock: string | null } | { kind: "batch"; json: string } | { kind: "journal"; json: string };
-type Mode = { replaces?: boolean; throttled?: boolean; failsAfter?: string; ignores?: (key: string) => boolean; slowApplyMs?: number; quitting?: boolean; onePerCycle?: boolean; republishes?: string; journalFails?: boolean; killedBeforeCycleRecord?: boolean; landsBeforeFailing?: boolean; whole?: boolean; writesThenFails?: boolean; retireFails?: boolean };
+type Mode = { replaces?: boolean; throttled?: boolean; failsAfter?: string; ignores?: (key: string) => boolean; slowApplyMs?: number; quitting?: boolean; onePerCycle?: boolean; republishes?: string; journalFails?: boolean; killedBeforeCycleRecord?: boolean; landsBeforeFailing?: boolean; whole?: boolean; writesThenFails?: boolean; retireFails?: boolean; declines?: boolean };
 
 class Mac {
   memory = new Map<string, unknown>();
@@ -77,6 +77,7 @@ class Mac {
       },
       apply: (visible, changed, _base, records) => {
         this.applies++;
+        if (this.mode.declines) return false;
         if (this.mode.slowApplyMs) this.tick(this.mode.slowApplyMs);
         if (this.mode.replaces) {
           this.memory = new Map([...visible].filter(([key]) => key.startsWith("b:")));
@@ -593,4 +594,118 @@ test("a batch cut short before its cycle record was saved still counts as possib
   await settle([b, a], 2);
   assert.equal(b.memory.get("b:z"), "Z1");
   assert.equal(a.memory.get("b:z"), "Z1");
+});
+
+const HERMES_STRING_LIMIT = 8_000_000;
+
+function stringifyUnderHermesLimit(value: unknown) {
+  const json = JSON.stringify(value);
+  if (json.length > HERMES_STRING_LIMIT) throw new RangeError("String length exceeds limit");
+  return json;
+}
+
+const batchWrites = (mac: Mac) => mac.saved.filter((s) => s.kind === "batch").length;
+
+async function declinedPair(keys: number, size: number) {
+  const folder = new Folder();
+  const a = new Mac("macA", folder);
+  const b = new Mac("macB", folder);
+  for (let i = 0; i < keys; i++) b.memory.set(`b:k${i}`, `${i}`.repeat(size));
+  await b.sync();
+  a.mode.declines = true;
+  return { folder, a, b };
+}
+
+test("an apply that declines every cycle keeps one write-ahead batch and a state that stays under the string limit", async () => {
+  const { a } = await declinedPair(20, 50_000);
+  const sizes: number[] = [];
+  for (let cycle = 0; cycle < 60; cycle++) {
+    a.tick(15_000);
+    await a.sync();
+    sizes.push(stringifyUnderHermesLimit(a.state).length);
+  }
+  assert.ok(a.applies >= 60, "the apply was retried every cycle");
+  assert.equal(a.state.applying?.length, 1);
+  assert.equal(Object.keys(a.state.applying![0]!.k).length, 20);
+  assert.equal(batchWrites(a), 1);
+  assert.ok(sizes[59]! - sizes[1]! < 1_000, `the state grew from ${sizes[1]} to ${sizes[59]} characters`);
+});
+
+test("a declined apply that lands on a later cycle finishes the batch it already journaled, and Chrome's save releases it", async () => {
+  const { a } = await declinedPair(3, 10);
+  for (let cycle = 0; cycle < 5; cycle++) {
+    a.tick(15_000);
+    await a.sync();
+  }
+  assert.equal(a.state.applying?.length, 1);
+  a.mode.declines = false;
+  a.tick(15_000);
+  await a.sync();
+  assert.equal(a.memory.size, 3);
+  assert.equal(a.state.applying?.length, 1);
+  assert.equal(a.state.applying![0]!.ok, 1);
+  assert.equal(a.state.applying![0]!.f, undefined);
+  assert.equal(batchWrites(a), 1);
+  a.chromeSaves();
+  a.tick(SAVE_MS + 1);
+  await a.sync();
+  assert.equal(a.state.applying, undefined);
+});
+
+test("a declined apply journals only the keys whose target changed, and a recovered Mac still knows every value it was about to apply", async () => {
+  const { a, b } = await declinedPair(4, 10);
+  for (let cycle = 0; cycle < 3; cycle++) {
+    a.tick(15_000);
+    await a.sync();
+  }
+  for (const edit of ["one", "two", "three"]) {
+    b.memory.set("b:k0", edit);
+    b.tick(1_000);
+    await b.sync();
+    a.tick(15_000);
+    await a.sync();
+  }
+  const steps = (a.state.applying ?? []).flatMap((batch) => Object.entries(batch.k).map(([key, [, to]]) => [key, to]));
+  assert.equal(steps.filter(([key]) => key === "b:k0").length, 4);
+  assert.equal(steps.filter(([key]) => key !== "b:k0").length, 3);
+  a.mode = {};
+  a.tick(15_000);
+  await a.sync();
+  assert.equal(a.memory.get("b:k0"), "three");
+  assert.equal(a.memory.size, 4);
+});
+
+test("launches that never get to judge a declined apply don't pile up batches", async () => {
+  const { a } = await declinedPair(20, 50_000);
+  const sizes: number[] = [];
+  for (let launch = 0; launch < 30; launch++) {
+    a.mode = { declines: true, throttled: true };
+    for (let cycle = 0; cycle < 4; cycle++) {
+      a.tick(15_000);
+      await a.sync();
+    }
+    sizes.push(stringifyUnderHermesLimit(a.state).length);
+    a.killed();
+  }
+  assert.ok((a.state.applying ?? []).length <= 2, `${a.state.applying?.length} batches survived 30 launches`);
+  assert.ok(sizes[29]! - sizes[1]! < 1_000, `the state grew from ${sizes[1]} to ${sizes[29]} characters`);
+  a.tick(15_000);
+  await a.sync();
+  assert.equal(a.memory.size, 20, "the values the Mac was about to apply still land once it can judge them");
+});
+
+test("a pile of identical batches left by an older build collapses to one on the next cycle and is still judged against what Chrome holds", async () => {
+  const { a } = await declinedPair(5, 1_000);
+  const step = (n: number): [null, string] => [null, JSON.stringify(`${n}`.repeat(1_000))];
+  const batch = (id: number) => ({ id, p: "b:", l: "macA-old", at: id, f: 1 as const, k: Object.fromEntries([0, 1, 2, 3, 4].map((n) => [`b:k${n}`, step(n)])) });
+  a.state.applying = Array.from({ length: 200 }, (_, i) => batch(i + 1));
+  a.mode = { throttled: true };
+  a.tick(15_000);
+  await a.sync();
+  assert.equal(a.state.applying?.filter((b) => b.l === "macA-old").length, 1);
+  a.mode = {};
+  a.tick(15_000);
+  await a.sync();
+  assert.equal(a.memory.size, 5);
+  assert.equal(a.state.applying?.filter((b) => b.l === "macA-old").every((b) => b.r), true);
 });
