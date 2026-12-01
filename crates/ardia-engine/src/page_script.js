@@ -1552,7 +1552,9 @@
     const pageHost = location.hostname;
     const pageIsWeb = apply(test, /^https?:$/, [location.protocol]);
     const hostnameOf = getter(URL.prototype, "hostname");
-    const querySelector = Document.prototype.querySelector;
+    const querySelectorAll = Document.prototype.querySelectorAll;
+    const nodeListLength = getter(NodeList.prototype, "length");
+    const nodeListItem = NodeList.prototype.item;
     const selectionOf = Document.prototype.getSelection;
     const collapsed = getter(Selection.prototype, "isCollapsed");
     const now = () => apply(dateNow, Date, []);
@@ -1611,11 +1613,18 @@
     const plainPress = (e) => !altKey(e) && !shiftKey(e) && !metaKey(e) && !ctrlKey(e);
     const siteKey = (e) => (peekOtherSites && isTop && pageIsWeb && plainPress(e) ? "site" : null);
     const withoutWww = (host) => (apply(test, /^www\./i, [host]) ? apply(sliceText, host, [4]) : host);
+    const baseTarget = () => {
+      const bases = apply(querySelectorAll, document, ["base[target]"]);
+      const count = nodeListLength(bases);
+      for (let i = 0; i < count; i++) {
+        const base = apply(nodeListItem, bases, [i]);
+        if (namespace(base) === XHTML) return apply(getAttribute, base, ["target"]) || "";
+      }
+      return "";
+    };
     const targetOf = (link) => {
       const own = apply(getAttribute, link, ["target"]);
-      if (own !== null) return own;
-      const base = apply(querySelector, document, ["base[target]"]);
-      return base ? apply(getAttribute, base, ["target"]) || "" : "";
+      return own !== null ? own : baseTarget();
     };
     const replacesPage = (link) => apply(test, /^(_self|_top|_parent)?$/i, [targetOf(link)]);
     const otherSite = (url) => withoutWww(hostnameOf(new URLCtor(url))) !== withoutWww(pageHost);
@@ -1728,12 +1737,7 @@
       }
     };
     const appLink = (url) => !!url && apply(test, /^[a-z][a-z0-9+.-]*:/i, [url]) && !apply(test, /^(https?|javascript|about|data|blob|file|filesystem):/i, [url]);
-    const effectiveTarget = (link) => {
-      const own = apply(getAttribute, link, ["target"]);
-      if (own) return own;
-      const base = apply(querySelector, document, ["base[target]"]);
-      return base ? apply(getAttribute, base, ["target"]) || "" : "";
-    };
+    const effectiveTarget = (link) => apply(getAttribute, link, ["target"]) || baseTarget();
     const keepsOpener = (link) => apply(test, /(^|[\t\n\f\r ])opener([\t\n\f\r ]|$)/i, [apply(getAttribute, link, ["rel"]) || ""]);
     const opensBlankWithoutOpener = (link) => namespace(link) === XHTML && apply(test, /^_blank$/i, [effectiveTarget(link)]) && !keepsOpener(link);
     const noteAppLinkTab = (e, hit) => {
