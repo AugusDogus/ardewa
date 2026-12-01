@@ -1538,6 +1538,7 @@
     const getAttribute = Element.prototype.getAttribute;
     const getAttributeNS = Element.prototype.getAttributeNS;
     const test = RegExp.prototype.test;
+    const regExpExec = RegExp.prototype.exec;
     const includes = Array.prototype.includes;
     const sliceText = String.prototype.slice;
     const { hypot } = Math;
@@ -1738,17 +1739,18 @@
         return false;
       }
     };
-    const appLink = (url) => !!url && apply(test, /^[a-z][a-z0-9+.-]*:/i, [url]) && !apply(test, /^(https?|javascript|about|data|blob|file|filesystem):/i, [url]);
+    const matches = (pattern, text) => apply(regExpExec, pattern, [text]) !== null;
+    const appLink = (url) => !!url && matches(/^[a-z][a-z0-9+.-]*:/i, url) && !matches(/^(https?|javascript|about|data|blob|file|filesystem):/i, url);
     const effectiveTarget = (link) => plainAttribute(link, "target") || baseTarget();
-    const keepsOpener = (link) => apply(test, /(^|[\t\n\f\r ])opener([\t\n\f\r ]|$)/i, [plainAttribute(link, "rel") || ""]);
-    const opensBlankWithoutOpener = (link) => namespace(link) === XHTML && apply(test, /^_blank$/i, [effectiveTarget(link)]) && !keepsOpener(link);
+    const keepsOpener = (link) => matches(/(^|[\t\n\f\r ])opener([\t\n\f\r ]|$)/i, plainAttribute(link, "rel") || "");
+    const opensBlankWithoutOpener = (link) => namespace(link) === XHTML && matches(/^_blank$/i, effectiveTarget(link)) && !keepsOpener(link);
     const noteAppLinkTab = (e, hit) => {
       if (!hit || inEditable(hit.path)) return;
       const link = hit.link;
       apply(scheduleTimeout, window, [
         guard(() => {
           const url = linkUrl(link);
-          if (defaultPrevented(e) || !appLink(url) || apply(hasAttribute, link, ["download"]) || !opensBlankWithoutOpener(link)) return;
+          if (defaultPrevented(e) || !appLink(url) || plainAttribute(link, "download") !== null || !opensBlankWithoutOpener(link)) return;
           send("appLinkTab", { url });
         }),
         0,

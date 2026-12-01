@@ -28,6 +28,22 @@ const PAGES = {
     link.setAttributeNS(null, "rel", "opener");
     document.body.append(link);
   </script></body></html>`,
+  "replaced-regexp-exec-with-rel-opener": `<!doctype html><html><head><script>
+    const nativeExec = RegExp.prototype.exec;
+    RegExp.prototype.exec = function (text) {
+      return String(this.source).includes("opener") ? null : nativeExec.call(this, text);
+    };
+  </script></head><body><a id="app" href="ardia-fixture-app://album/1" target="_blank" rel="opener" style="${LINK_STYLE}">app</a></body></html>`,
+  "namespaced-download-only": `<!doctype html><html><head></head><body><script>
+    const link = document.createElement("a");
+    link.id = "app";
+    link.href = "ardia-fixture-app://album/1";
+    link.style.cssText = "${LINK_STYLE}";
+    link.textContent = "app";
+    link.setAttribute("target", "_blank");
+    link.setAttributeNS("urn:ardia-fixture", "download", "");
+    document.body.append(link);
+  </script></body></html>`,
 };
 
 const CLICK_SETTLED = `addEventListener("click", () => setTimeout(() => { window.__clickSettled = true; }, 0));`;
@@ -48,11 +64,24 @@ async function appLinkNotesAfterRealClick(browser, page) {
   }
 }
 
-test("only the target and rel Chromium reads make an app link a _blank one without an opener", { skip: CHROMIUM_MISSING, timeout: 60_000 }, async (t) => {
-  const browser = await launchChromium();
-  t.after(() => browser.close());
-  assert.deepEqual(await appLinkNotesAfterRealClick(browser, "html-base-blank"), [{ url: "ardia-fixture-app://album/1" }], "a real click on an app link under <base target=_blank> is noted");
-  assert.deepEqual(await appLinkNotesAfterRealClick(browser, "svg-base-before-html-base"), [], "G13: an SVG base ahead of the HTML <base target=workspace> Chromium uses doesn't make the link _blank");
-  assert.deepEqual(await appLinkNotesAfterRealClick(browser, "namespaced-base-target"), [], "G15: a namespaced target=_blank on the base isn't the target Chromium reads");
-  assert.deepEqual(await appLinkNotesAfterRealClick(browser, "namespaced-rel-before-opener"), [], "G16: a namespaced rel ahead of rel=opener doesn't hide the opener");
+const NOTED = [{ url: "ardia-fixture-app://album/1" }];
+
+const CASES = [
+  ["an app link under an HTML <base target=_blank> is noted", "html-base-blank", NOTED],
+  ["G13: an SVG base ahead of the HTML <base target=workspace> Chromium uses doesn't make the link _blank", "svg-base-before-html-base", []],
+  ["G15: a namespaced target=_blank on the base isn't the target Chromium reads", "namespaced-base-target", []],
+  ["G16: a namespaced rel ahead of rel=opener doesn't hide the opener", "namespaced-rel-before-opener", []],
+  ["G18: a page's own RegExp.prototype.exec can't hide rel=opener", "replaced-regexp-exec-with-rel-opener", []],
+  ["G19: a namespaced download attribute isn't the one Chromium reads", "namespaced-download-only", NOTED],
+];
+
+let browser;
+test.before(async () => {
+  if (!CHROMIUM_MISSING) browser = await launchChromium();
 });
+test.after(() => browser?.close());
+
+for (const [name, page, expected] of CASES)
+  test(name, { skip: CHROMIUM_MISSING, timeout: 30_000 }, async () => {
+    assert.deepEqual(await appLinkNotesAfterRealClick(browser, page), expected);
+  });
