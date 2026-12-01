@@ -1655,9 +1655,15 @@ pub fn note_cross_move(
     }
 }
 
-pub fn land_cross(window: &ardia_state::WindowId, emit: &Emit, win: &mut Window, cx: &mut App) {
+pub fn land_cross(
+    window: &ardia_state::WindowId,
+    store: &ardia_state::BrowserStore,
+    emit: &Emit,
+    win: &mut Window,
+    cx: &mut App,
+) {
     let moving = with_drag(window.as_str(), |s| s.moving.clone());
-    let msg = match crate::sidebar::strip_drag::release(window) {
+    let msg = match crate::sidebar::strip_drag::release(window, &store.snapshot().focus_order) {
         Some(crate::sidebar::strip_drag::Release::Across(landing)) => {
             let tabs = carried(&moving, &landing.tab);
             let last = tabs.last().cloned().unwrap_or_else(|| landing.tab.clone());

@@ -3322,26 +3322,31 @@ fn strip_items(c: &Chrome, frame: &StripFrame) -> AnyElement {
     let end_out_window = c.window.id.clone();
     let end_emit = c.emit.clone();
     let end_out_emit = c.emit.clone();
-    let land =
-        |window: &WindowId, emit: &crate::msg::Emit, w: &mut gpui::Window, cx: &mut gpui::App| {
-            let msg = match crate::sidebar::strip_drag::release(window) {
-                Some(crate::sidebar::strip_drag::Release::Across(landing)) => Msg::Stores(vec![
-                    Action::MoveTab {
-                        tab: landing.tab.clone(),
-                        window: landing.window,
-                        index: landing.index.unwrap_or(usize::MAX),
-                    },
-                    Action::ActivateTab { tab: landing.tab },
-                ]),
-                Some(crate::sidebar::strip_drag::Release::Outside { tab, at }) => Msg::TearOff {
-                    tabs: vec![tab],
-                    at,
+    let end_store = c.host.store().clone();
+    let end_out_store = end_store.clone();
+    let land = |window: &WindowId,
+                store: &ardia_state::BrowserStore,
+                emit: &crate::msg::Emit,
+                w: &mut gpui::Window,
+                cx: &mut gpui::App| {
+        let msg = match crate::sidebar::strip_drag::release(window, &store.snapshot().focus_order) {
+            Some(crate::sidebar::strip_drag::Release::Across(landing)) => Msg::Stores(vec![
+                Action::MoveTab {
+                    tab: landing.tab.clone(),
+                    window: landing.window,
+                    index: landing.index.unwrap_or(usize::MAX),
                 },
-                None => return,
-            };
-            emit.send(msg, w, cx);
-            cx.refresh_windows();
+                Action::ActivateTab { tab: landing.tab },
+            ]),
+            Some(crate::sidebar::strip_drag::Release::Outside { tab, at }) => Msg::TearOff {
+                tabs: vec![tab],
+                at,
+            },
+            None => return,
         };
+        emit.send(msg, w, cx);
+        cx.refresh_windows();
+    };
     let p = *c.p;
     let ring = (left - 4.0, frame.right - 4.0);
     div()
@@ -3454,10 +3459,10 @@ fn strip_items(c: &Chrome, frame: &StripFrame) -> AnyElement {
             }
         })
         .on_mouse_up(MouseButton::Left, move |_, w, cx| {
-            land(&end_window, &end_emit, w, cx)
+            land(&end_window, &end_store, &end_emit, w, cx)
         })
         .on_mouse_up_out(MouseButton::Left, move |_, w, cx| {
-            land(&end_out_window, &end_out_emit, w, cx)
+            land(&end_out_window, &end_out_store, &end_out_emit, w, cx)
         })
         .on_mouse_down(MouseButton::Right, move |event, window, cx| {
             menu_emit.send(

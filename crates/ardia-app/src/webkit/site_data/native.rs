@@ -210,12 +210,16 @@ fn http_cookie(cookie: &PageCookie, now_seconds: f64) -> Option<Retained<NSHTTPC
     unsafe { NSHTTPCookie::cookieWithProperties(&dictionary) }
 }
 
-fn all_cookies(cookie_store: &WKHTTPCookieStore) -> oneshot::Receiver<Vec<Retained<NSHTTPCookie>>> {
+fn all_cookies(
+    cookie_store: &WKHTTPCookieStore,
+    completed: impl FnOnce() + 'static,
+) -> oneshot::Receiver<Vec<Retained<NSHTTPCookie>>> {
     let (answer, reply) = oneshot::channel();
-    let answer = RefCell::new(Some(answer));
+    let answer = RefCell::new(Some((answer, completed)));
     let block = RcBlock::new(move |cookies: NonNull<NSArray<NSHTTPCookie>>| {
         let list = unsafe { cookies.as_ref() }.to_vec();
-        if let Some(answer) = answer.borrow_mut().take() {
+        if let Some((answer, completed)) = answer.borrow_mut().take() {
+            completed();
             let _ = answer.send(list);
         }
     });
@@ -247,6 +251,15 @@ pub fn read(
     domains: &[String],
     origins: &[String],
 ) -> LocalBoxFuture<'static, Option<WebKitRead>> {
+    read_with_cookie_completion(profile, domains, origins, || {})
+}
+
+pub(super) fn read_with_cookie_completion(
+    profile: &str,
+    domains: &[String],
+    origins: &[String],
+    completed: impl FnOnce() + 'static,
+) -> LocalBoxFuture<'static, Option<WebKitRead>> {
     let Some(store) = store(profile) else {
         return futures::future::ready(None).boxed_local();
     };
@@ -259,7 +272,7 @@ pub fn read(
     let origins = origins.to_vec();
     async move {
         let cookie_store = unsafe { store.httpCookieStore() };
-        let all = all_cookies(&cookie_store).await.ok()?;
+        let all = all_cookies(&cookie_store, completed).await.ok()?;
         let cookies: Vec<PageCookie> = all
             .iter()
             .filter(|c| super::covered_by(&c.domain().to_string(), &wanted) && !partitioned(c))
@@ -332,7 +345,7 @@ pub fn snapshot_site_clear(
         let cookie_store = unsafe { store.httpCookieStore() };
         let mut candidates = Vec::new();
         let mut ok = true;
-        let cookies = match all_cookies(&cookie_store).await {
+        let cookies = match all_cookies(&cookie_store, || {}).await {
             Ok(all) => {
                 for cookie in &all {
                     if let Some(host) =
@@ -492,7 +505,7 @@ pub fn write(
             .unwrap_or(0.0);
         let made: Vec<Retained<NSHTTPCookie>> =
             set.iter().filter_map(|c| http_cookie(c, now)).collect();
-        let all = all_cookies(&cookie_store).await.ok()?;
+        let all = all_cookies(&cookie_store, || {}).await.ok()?;
         if !super::write_allowed(&profile, epoch) || still.as_ref().is_some_and(|still| !still()) {
             return None;
         }

@@ -74,8 +74,7 @@ pub fn gate_origin_when(
         return None;
     }
     let origin = origin_of(url)?;
-    let host = gated_host(url);
-    (host != current.and_then(gated_host)).then_some(origin)
+    (Some(origin.as_str()) != current.and_then(origin_of).as_deref()).then_some(origin)
 }
 
 pub fn hold(
@@ -121,7 +120,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_a_new_web_host_in_a_normal_profile_is_gated() {
+    fn only_a_new_web_origin_in_a_normal_profile_is_gated() {
         assert_eq!(
             gate_origin_when(true, "", "https://Mail.Example.com/inbox", None).as_deref(),
             Some("https://mail.example.com")
@@ -134,6 +133,12 @@ mod tests {
             gate_origin_when(true, "", "https://a.test/next", Some("https://a.test/")),
             None
         );
+        for url in ["https://a.test:8443/next", "http://a.test/next"] {
+            assert_eq!(
+                gate_origin_when(true, "", url, Some("https://a.test/")),
+                origin_of(url)
+            );
+        }
         assert_eq!(gate_origin_when(true, "x@", "https://a.test/", None), None);
         assert_eq!(gate_origin_when(true, "", "about:blank", None), None);
         assert_eq!(gate_origin_when(false, "", "https://a.test/", None), None);

@@ -13,13 +13,14 @@ use futures::future::LocalBoxFuture;
 use parking_lot::Mutex;
 
 use super::site_data::{
-    self, Ledger, PageCookie, bare_domain, host_of_origin, needs_carry, site_of_host, touch,
+    self, Base, Ledger, PageCookie, bare_domain, cookie_fingerprint, cookie_key,
+    cookie_reaches_host, domain_of_key, host_of_origin, needs_carry, site_of_host, touch,
     web_origin, with_ledger,
 };
 use super::site_gate;
 use super::telemetry::{self, SiteDataCarry, SiteDataSkip};
 use crate::coordinator::AppCoordinator;
-use crate::counted::{Token, token};
+use crate::counted::{Counted, Token, token};
 
 pub const PUSH_DELAY: Duration = Duration::from_millis(400);
 pub const SETTLE_PUSH: Duration = Duration::from_millis(3_000);
@@ -57,6 +58,13 @@ pub fn fingerprints(cookies: &[PageCookie]) -> Prints {
     hashers
         .into_iter()
         .map(|(domain, hasher)| (domain, hasher.finish()))
+        .collect()
+}
+
+fn cookie_fingerprints(cookies: &[PageCookie]) -> Base {
+    cookies
+        .iter()
+        .map(|cookie| (cookie_key(cookie), cookie_fingerprint(cookie)))
         .collect()
 }
 
@@ -168,6 +176,12 @@ impl WebKitVisits {
             self.recent.insert(previous, now);
         }
         if let Some(next) = next {
+            if self.recent.remove(&next).is_some()
+                && !self.current.values().any(|visit| visit == &next)
+            {
+                self.checked.remove(&next);
+                *self.revisions.entry(next.0.clone()).or_default() += 1;
+            }
             if self.provisional_visits.get(tab) == Some(&next) {
                 self.provisional_visits.remove(tab);
             }
@@ -246,14 +260,100 @@ pub(super) fn retain_unchanged_grants(
     sampled.retain(|origin, grant| current.get(origin) == Some(grant));
 }
 
+struct ObservedDeletion {
+    at: Instant,
+    fingerprint: String,
+    grants: Arc<HashMap<String, u64>>,
+}
+
+struct CookieSnapshot {
+    epoch: u64,
+    keys: Base,
+    prints: Prints,
+}
+
+#[derive(Default)]
+struct CookieObservations {
+    snapshot: Option<CookieSnapshot>,
+    pending: BTreeMap<u64, Option<crate::counted::Counted<CookieUpdate>>>,
+    deletions: BTreeMap<String, ObservedDeletion>,
+}
+
+struct CookieObservation {
+    epoch: u64,
+    grants: HashMap<String, u64>,
+}
+
+struct CookieUpdate {
+    observation: CookieObservation,
+    at: Instant,
+    snapshot: CookieSnapshot,
+    announce: bool,
+}
+
+impl CookieObservations {
+    fn settle(&mut self, update: CookieUpdate) -> Vec<String> {
+        let CookieUpdate {
+            observation,
+            at,
+            snapshot,
+            announce,
+        } = update;
+        let changed = self.snapshot.as_ref().map_or_else(Vec::new, |before| {
+            if announce {
+                changed_domains(&before.prints, &snapshot.prints)
+            } else {
+                Vec::new()
+            }
+        });
+        if self
+            .snapshot
+            .as_ref()
+            .is_none_or(|before| before.epoch != observation.epoch)
+        {
+            self.deletions.clear();
+        } else {
+            self.deletions.retain(|key, deletion| {
+                !snapshot.keys.contains_key(key)
+                    && at.saturating_duration_since(deletion.at) < RECENT_WEBKIT_VISIT
+            });
+        }
+        let before = self.snapshot.take();
+        if let Some(before) = before
+            && before.epoch == observation.epoch
+            && !observation.grants.is_empty()
+        {
+            let grants = Arc::new(observation.grants);
+            let hosts: Vec<_> = grants.keys().map(|origin| host_of_origin(origin)).collect();
+            for (key, fingerprint) in before.keys {
+                if !snapshot.keys.contains_key(&key)
+                    && hosts
+                        .iter()
+                        .any(|host| cookie_reaches_host(domain_of_key(&key), host))
+                {
+                    self.deletions.insert(
+                        key,
+                        ObservedDeletion {
+                            at,
+                            fingerprint,
+                            grants: grants.clone(),
+                        },
+                    );
+                }
+            }
+        }
+        self.snapshot = Some(snapshot);
+        changed
+    }
+}
+
 #[derive(Default)]
 struct SyncState {
     hooked: bool,
     next_timer: u64,
     timers: HashMap<String, u64>,
-    snapshots: HashMap<String, Prints>,
-    generations: HashMap<String, u64>,
-    refreshing: HashSet<String>,
+    next_observation: u64,
+    observations: HashMap<String, CookieObservations>,
     tab_urls: HashMap<TabId, String>,
 }
 
@@ -630,21 +730,120 @@ impl AppCoordinator {
         });
     }
 
-    fn settle_webkit_cookies(&self, profile: String, generation: u64, now: Prints, announce: bool) {
-        let changed = with_sync(|sync| {
-            if sync.generations.get(&profile).copied().unwrap_or(0) != generation {
-                return None;
-            }
-            let was = sync.snapshots.insert(profile.clone(), now.clone());
-            match (announce, was) {
-                (true, Some(was)) => Some(changed_domains(&was, &now)),
-                _ => None,
-            }
-        });
-        if let Some(domains) = changed.filter(|d| !d.is_empty()) {
-            log::debug!("WebKit cookies changed for {} domains", domains.len());
-            self.on_site_cookies_changed(profile, domains);
+    fn begin_cookie_observation(&self, profile: &str) -> CookieObservation {
+        CookieObservation {
+            epoch: site_data::clear_epoch(profile),
+            grants: self.active_webkit_origins_with_checked_data(profile),
         }
+    }
+
+    fn complete_cookie_observation(
+        &self,
+        profile: &str,
+        observation: &mut CookieObservation,
+    ) -> u64 {
+        retain_unchanged_grants(
+            &mut observation.grants,
+            &self.active_webkit_origins_with_checked_data(profile),
+        );
+        with_sync(|sync| {
+            sync.next_observation += 1;
+            let sequence = sync.next_observation;
+            sync.observations
+                .entry(profile.to_owned())
+                .or_default()
+                .pending
+                .insert(sequence, None);
+            sequence
+        })
+    }
+
+    fn settle_webkit_cookies(&self, profile: &str, sequence: u64, update: Option<CookieUpdate>) {
+        let epoch = site_data::clear_epoch(profile);
+        let changed = with_sync(|sync| {
+            let book = sync.observations.entry(profile.to_owned()).or_default();
+            if let Some(update) = update {
+                book.pending.insert(sequence, Some(Counted::new(update)));
+            } else {
+                book.pending.remove(&sequence);
+            }
+            let mut changed = Vec::new();
+            while let Some((_, Some(_))) = book.pending.first_key_value() {
+                let (_, update) = book.pending.pop_first().unwrap();
+                if let Some(update) =
+                    update.filter(|update| update.get().observation.epoch == epoch)
+                {
+                    let domains = update.run(|update| Counted::new(book.settle(update)));
+                    if !domains.get().is_empty() {
+                        changed.push(domains);
+                    }
+                }
+            }
+            changed
+        });
+        for domains in changed {
+            domains.run(|domains| {
+                log::debug!("WebKit cookies changed for {} domains", domains.len());
+                self.on_site_cookies_changed(profile.to_owned(), domains);
+            });
+        }
+    }
+
+    pub(super) fn observed_cookie_deletions(
+        &self,
+        profile: &str,
+        epoch: u64,
+        base: &Base,
+        current: &HashMap<String, u64>,
+    ) -> HashSet<String> {
+        let now = Instant::now();
+        with_sync(|sync| {
+            let Some(book) = sync.observations.get_mut(profile) else {
+                return HashSet::new();
+            };
+            if book
+                .snapshot
+                .as_ref()
+                .is_none_or(|snapshot| snapshot.epoch != epoch)
+            {
+                return HashSet::new();
+            }
+            book.deletions.retain(|_, deletion| {
+                now.saturating_duration_since(deletion.at) < RECENT_WEBKIT_VISIT
+            });
+            book.deletions
+                .iter()
+                .filter(|(key, deletion)| {
+                    base.get(*key) == Some(&deletion.fingerprint)
+                        && deletion.grants.iter().any(|(origin, grant)| {
+                            current.get(origin) == Some(grant)
+                                && cookie_reaches_host(domain_of_key(key), &host_of_origin(origin))
+                        })
+                })
+                .map(|(key, _)| key.clone())
+                .collect()
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn observe_cookie_snapshot(&self, profile: &str, cookies: &[PageCookie]) {
+        let mut observation = self.begin_cookie_observation(profile);
+        let sequence = self.complete_cookie_observation(profile, &mut observation);
+        let snapshot = CookieSnapshot {
+            epoch: observation.epoch,
+            keys: cookie_fingerprints(cookies),
+            prints: fingerprints(cookies),
+        };
+        self.settle_webkit_cookies(
+            profile,
+            sequence,
+            Some(CookieUpdate {
+                observation,
+                at: Instant::now(),
+                snapshot,
+                announce: false,
+            }),
+        );
     }
 
     fn on_site_cookies_changed(&self, profile: String, domains: Vec<String>) {
@@ -666,7 +865,12 @@ impl AppCoordinator {
             });
             log::trace!("{bare:?} changed in {profile:?}, pushing {sites:?}");
             for site in sites {
-                me.carry_soon(&profile, &site, PageEngine::Chromium, PUSH_DELAY);
+                me.carry_soon(
+                    &profile,
+                    &site,
+                    PageEngine::Chromium,
+                    CHANGE_DEBOUNCE + PUSH_DELAY,
+                );
             }
         });
     }
@@ -681,39 +885,47 @@ impl AppCoordinator {
     }
 
     fn cookies_changed_in(&self, profile: String) {
-        if !self.carries_site_data_in_background() {
-            return;
+        if self.carries_site_data_in_background() {
+            self.refresh_webkit_cookies(profile, true);
         }
-        let first = with_sync(|sync| sync.refreshing.insert(profile.clone()));
-        if !first {
-            return;
-        }
-        self.site_sync_later(token(), CHANGE_DEBOUNCE, move |c| {
-            with_sync(|sync| sync.refreshing.remove(&profile));
-            if c.carries_site_data_in_background() {
-                c.refresh_webkit_cookies(profile, true);
-            }
-        });
     }
 
     fn refresh_webkit_cookies(&self, profile: String, announce: bool) {
-        let generation = with_sync(|sync| sync.generations.get(&profile).copied().unwrap_or(0));
         let me = self.weak();
         let reading = profile.clone();
         let refresh = token();
+        let mut observation = self.begin_cookie_observation(&profile);
         native::read_all(&reading, move |cookies| {
-            let posted = refresh.clone();
-            let spawned =
-                crate::counted::thread_under("ardia-cookie-fingerprints", refresh, move || {
-                    let now = fingerprints(&cookies);
-                    if let Some(coordinator) = me.upgrade() {
-                        coordinator.post_under(posted, move |c| {
-                            c.settle_webkit_cookies(profile, generation, now, announce)
+            if let Some(coordinator) = me.upgrade() {
+                let at = Instant::now();
+                let sequence = coordinator.complete_cookie_observation(&profile, &mut observation);
+                let posted = refresh.clone();
+                let fallback = profile.clone();
+                let app = coordinator.clone();
+                let spawned =
+                    crate::counted::thread_under("ardia-cookie-fingerprints", refresh, move || {
+                        let snapshot = CookieSnapshot {
+                            epoch: observation.epoch,
+                            keys: cookie_fingerprints(&cookies),
+                            prints: fingerprints(&cookies),
+                        };
+                        app.post_under(posted, move |c| {
+                            c.settle_webkit_cookies(
+                                &profile,
+                                sequence,
+                                Some(CookieUpdate {
+                                    observation,
+                                    at,
+                                    snapshot,
+                                    announce,
+                                }),
+                            )
                         });
-                    }
-                });
-            if let Err(problem) = spawned {
-                log::debug!("cookie fingerprints didn't start: {problem}");
+                    });
+                if let Err(problem) = spawned {
+                    coordinator.settle_webkit_cookies(&fallback, sequence, None);
+                    log::debug!("cookie fingerprints didn't start: {problem}");
+                }
             }
         });
     }
@@ -807,9 +1019,8 @@ mod native {
     }
 
     pub fn read_all(profile: &str, done: impl FnOnce(Vec<PageCookie>) + 'static) {
-        match cookies::cookie_store(profile) {
-            Some(cookie_store) => cookies::every_cookie(&cookie_store, done),
-            None => done(Vec::new()),
+        if let Some(cookie_store) = cookies::cookie_store(profile) {
+            cookies::every_cookie(&cookie_store, done);
         }
     }
 }
@@ -825,9 +1036,7 @@ mod native {
         false
     }
 
-    pub fn read_all(_: &str, done: impl FnOnce(Vec<PageCookie>) + 'static) {
-        done(Vec::new());
-    }
+    pub fn read_all(_: &str, _: impl FnOnce(Vec<PageCookie>) + 'static) {}
 }
 
 #[cfg(test)]

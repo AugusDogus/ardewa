@@ -280,22 +280,29 @@ fn overlapping_drops_follow_window_focus_and_keep_the_source() {
         );
     }
     let tab = fixture.open(&a, "https://drag.test/");
-    for front in [&b, &c] {
+    strip_drag::note_window_order(Arc::new(vec![b.clone(), c.clone(), a.clone()]));
+    for (front, floating, target) in [
+        (&b, false, &b),
+        (&c, false, &c),
+        (&c, true, &b),
+        (&c, false, &c),
+    ] {
+        strip_drag::note_window_floating(&b, floating);
         fixture.act(Action::FocusWindow {
             window: front.clone(),
         });
-        strip_drag::note_window_order(fixture.state().focus_order.clone());
         strip_drag::moved(&a, &tab, (300.0, 10.0));
-        let Some(Release::Across(landing)) = strip_drag::release(&a) else {
+        let Some(Release::Across(landing)) = strip_drag::release(&a, &fixture.state().focus_order)
+        else {
             panic!("drop missed both destination windows");
         };
         assert_eq!(
-            &landing.window, front,
+            &landing.window, target,
             "drop targeted an occluded destination"
         );
         strip_drag::moved(&a, &tab, (225.0, 10.0));
         assert!(
-            strip_drag::release(&a).is_none(),
+            strip_drag::release(&a, &fixture.state().focus_order).is_none(),
             "drop left its source in the overlap"
         );
     }

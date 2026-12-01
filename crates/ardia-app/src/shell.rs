@@ -488,7 +488,9 @@ impl Shell {
                             .ok()
                             .flatten()
                     });
-                    if flipped.is_none() {
+                    if let Some(floating) = flipped {
+                        ardia_ui::sidebar::strip_drag::note_window_floating(&window, floating);
+                    } else {
                         log::debug!("{window} has no native window to keep on top");
                     }
                     self.sync_menu(cx);

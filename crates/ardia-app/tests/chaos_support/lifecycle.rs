@@ -108,14 +108,30 @@ fn report_playing(fixture: &Fixture, engine: EngineTabId, pip: bool) {
     fixture.settle();
 }
 
-fn check_switcher(fixture: &Fixture, context: &str) {
+fn check_switcher(fixture: &Fixture, witness: Option<&TabId>, context: &str) {
     let state = fixture.state();
     for window in state.windows.values() {
+        let expected = witness
+            .filter(|id| state.tabs[*id].window_id == window.id)
+            .or_else(|| {
+                state
+                    .active_tab(window.id.as_str())
+                    .filter(|tab| {
+                        tab.page.has_page() && !tab.live.discarded && !state.hidden_empty_card(tab)
+                    })
+                    .map(|tab| &tab.id)
+            });
         for candidates in [
             recent_tab_ids(&state, window.id.as_str(), NOW),
             session_tab_ids(&state, window.id.as_str(), NOW - 1, NOW),
             in_order_tab_ids(&state, window.id.as_str()),
         ] {
+            if let Some(expected) = expected {
+                assert!(
+                    candidates.contains(expected),
+                    "{context}: eligible switcher tab {expected} is missing"
+                );
+            }
             let mut unique = BTreeSet::new();
             for id in candidates {
                 assert!(
@@ -228,7 +244,7 @@ enum Invariant {
 impl Invariant {
     fn check_after_step(self, fixture: &Fixture, seen: &BTreeSet<TabId>, context: &str) {
         match self {
-            Self::Switcher => check_switcher(fixture, context),
+            Self::Switcher => check_switcher(fixture, None, context),
             Self::Media => check_media(fixture, seen, context),
             Self::Session | Self::Close => {}
         }
@@ -271,6 +287,14 @@ fn seeded_coordinator_lifecycle(invariant: Invariant) {
             pinned: true,
         });
         fixture.open(&window, &format!("https://active.test/{index}"));
+    }
+    if invariant == Invariant::Switcher {
+        let state = fixture.state();
+        let witness = &state
+            .active_tab(window.as_str())
+            .expect("seeded active tab")
+            .id;
+        check_switcher(&fixture, Some(witness), "switcher witness");
     }
     let mut seen = BTreeSet::new();
     let mut exercised = [0; 13];

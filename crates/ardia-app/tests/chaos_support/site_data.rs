@@ -20,10 +20,11 @@ enum VisitState {
     GraceExpired,
     Revoked,
     Regranted,
+    ReturnedFromAnotherOrigin,
     Cancelled,
 }
 
-const STATES: [VisitState; 13] = [
+const STATES: [VisitState; 14] = [
     VisitState::Inactive,
     VisitState::Provisional,
     VisitState::ProvisionalRestored,
@@ -36,6 +37,7 @@ const STATES: [VisitState; 13] = [
     VisitState::GraceExpired,
     VisitState::Revoked,
     VisitState::Regranted,
+    VisitState::ReturnedFromAnotherOrigin,
     VisitState::Cancelled,
 ];
 
@@ -104,14 +106,17 @@ fn site_data_carry_transition_matrix() {
                     | VisitState::DepartedAfterRead
                     | VisitState::GraceExpired
                     | VisitState::Revoked
-                    | VisitState::Regranted => {
+                    | VisitState::Regranted
+                    | VisitState::ReturnedFromAnotherOrigin => {
                         visits.note(&tab, Some(visit.clone()), now);
                         record(&mut visits, now);
                         if !matches!(state, VisitState::ActiveReconciled) {
                             if !matches!(state, VisitState::DepartedBeforeRead) {
                                 stale = Some(visits.active_origins(profile));
                             }
-                            visits.note(&tab, None, now);
+                            let next = matches!(state, VisitState::ReturnedFromAnotherOrigin)
+                                .then(|| (profile.into(), format!("{origin}:8443")));
+                            visits.note(&tab, next, now);
                         }
                         if matches!(state, VisitState::GraceExpired) {
                             time = after_grace;
@@ -121,7 +126,13 @@ fn site_data_carry_transition_matrix() {
                             visits.note(&tab, Some(visit.clone()), now);
                             visits.record_checked(profile, vec![origin.into()], 0, now);
                         }
-                        if matches!(state, VisitState::Regranted) {
+                        if matches!(state, VisitState::ReturnedFromAnotherOrigin) {
+                            visits.note(&tab, Some(visit.clone()), now);
+                        }
+                        if matches!(
+                            state,
+                            VisitState::Regranted | VisitState::ReturnedFromAnotherOrigin
+                        ) {
                             record(&mut visits, now);
                         }
                     }

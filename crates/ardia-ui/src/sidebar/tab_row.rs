@@ -1819,8 +1819,10 @@ pub fn new_tab_row(c: &Chrome, at_list_end: bool) -> AnyElement {
     let cross_window = c.window.id.clone();
     let land_window = c.window.id.clone();
     let land_emit = c.emit.clone();
+    let land_store = c.host.store().clone();
     let land_out_window = c.window.id.clone();
     let land_out_emit = c.emit.clone();
+    let land_out_store = land_store.clone();
     let drops = DropContext::new(c);
     let end_key = c.window.id.as_str().to_owned();
     let new_tab_key = c.window.id.as_str().to_owned();
@@ -1868,10 +1870,10 @@ pub fn new_tab_row(c: &Chrome, at_list_end: bool) -> AnyElement {
             }
         })
         .on_mouse_up(MouseButton::Left, move |_, w, cx| {
-            drag::land_cross(&land_window, &land_emit, w, cx)
+            drag::land_cross(&land_window, &land_store, &land_emit, w, cx)
         })
         .on_mouse_up_out(MouseButton::Left, move |_, w, cx| {
-            drag::land_cross(&land_out_window, &land_out_emit, w, cx)
+            drag::land_cross(&land_out_window, &land_out_store, &land_out_emit, w, cx)
         })
         .child(drag::note_window_bounds(c))
         .children(at_list_end.then(|| list_end_gap(c)).flatten())
