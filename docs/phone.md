@@ -4338,7 +4338,7 @@ Nothing big can go without losing something:
   builds it for an x86_64 emulator. Nothing 32-bit is built, so a 32-bit-only phone can't install the app.
 - There are no fonts, and no image or resource shipped twice (under 2 KB of duplicates).
 - expo-sqlite, SVG, Reanimated, worklets and kotlin.reflect are in use.
-- CameraX serves only the sync code scanner, which a release build hides; it stays for now.
+- CameraX serves only the sync code scanner.
 
 Packaging (`apps/phone/scripts/build-apk`):
 
