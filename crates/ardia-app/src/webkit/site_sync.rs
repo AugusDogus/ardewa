@@ -212,12 +212,23 @@ impl WebKitVisits {
         }
     }
 
+    fn active_origins(&self, profile: &str) -> HashMap<String, u64> {
+        self.checked_origins(profile, self.current.values())
+    }
+
     fn origins(&self, profile: &str, now: Instant) -> HashMap<String, u64> {
-        self.current
-            .values()
-            .chain(self.recent.iter().filter_map(|(visit, at)| {
-                (now.saturating_duration_since(*at) < RECENT_WEBKIT_VISIT).then_some(visit)
-            }))
+        let recent = self.recent.iter().filter_map(|(visit, at)| {
+            (now.saturating_duration_since(*at) < RECENT_WEBKIT_VISIT).then_some(visit)
+        });
+        self.checked_origins(profile, self.current.values().chain(recent))
+    }
+
+    fn checked_origins<'a>(
+        &self,
+        profile: &str,
+        visits: impl Iterator<Item = &'a WebKitVisit>,
+    ) -> HashMap<String, u64> {
+        visits
             .filter(|visit| visit.0 == profile)
             .filter_map(|visit| {
                 self.checked
@@ -226,6 +237,13 @@ impl WebKitVisits {
             })
             .collect()
     }
+}
+
+pub(super) fn retain_unchanged_grants(
+    sampled: &mut HashMap<String, u64>,
+    current: &HashMap<String, u64>,
+) {
+    sampled.retain(|origin, grant| current.get(origin) == Some(grant));
 }
 
 #[derive(Default)]
@@ -288,6 +306,17 @@ impl AppCoordinator {
         let mut bridge = self.bridge.lock();
         bridge.webkit.committed_sites.note(tab, None, now);
         bridge.webkit.committed_sites.finish_load(tab, now);
+    }
+
+    pub(super) fn active_webkit_origins_with_checked_data(
+        &self,
+        profile: &str,
+    ) -> HashMap<String, u64> {
+        self.bridge
+            .lock()
+            .webkit
+            .committed_sites
+            .active_origins(profile)
     }
 
     pub(crate) fn webkit_origins_with_checked_data(&self, profile: &str) -> HashMap<String, u64> {
@@ -1103,3 +1132,7 @@ mod tests {
         assert!(webkit_in_use(&settings, &Ledger::new(), "z"));
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/chaos_support/site_data.rs"]
+mod contract_matrix;

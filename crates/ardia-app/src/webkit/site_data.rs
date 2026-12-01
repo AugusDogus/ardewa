@@ -129,7 +129,7 @@ pub fn cookie_fingerprint(cookie: &PageCookie) -> String {
     format!("{}|{expiry}", fingerprint_of(&cookie.value))
 }
 
-fn merge_site_cookies(
+pub(super) fn merge_site_cookies(
     source: &[PageCookie],
     dest: &[PageCookie],
     base: &Base,
@@ -276,6 +276,25 @@ pub fn merge_into<T: Clone>(
         }
     }
     merged
+}
+
+pub(super) fn merge_site_storage(
+    source: &StorageItems,
+    dest: &StorageItems,
+    base: &Base,
+    wins: bool,
+    to: PageEngine,
+    webkit_can_drop: bool,
+) -> Merged<String> {
+    merge_into(
+        &storage_map(source),
+        &storage_map(dest),
+        base,
+        |value| storage_fingerprint(value),
+        |_, _| wins,
+        |_| to == PageEngine::Webkit || webkit_can_drop,
+        |_| to == PageEngine::Chromium || webkit_can_drop,
+    )
 }
 
 pub fn settled_base(before: &Base, merged: &Base, moved: &[String], landed: bool) -> Base {
@@ -1909,6 +1928,21 @@ impl AppCoordinator {
         }
     }
 
+    async fn read_webkit_with_grants(
+        &self,
+        profile: &str,
+        domains: &[String],
+        origins: &[String],
+    ) -> (Option<WebKitRead>, HashMap<String, u64>) {
+        let mut grants = self.active_webkit_origins_with_checked_data(profile);
+        let read = self.read_webkit(profile, domains, origins).await;
+        super::site_sync::retain_unchanged_grants(
+            &mut grants,
+            &self.active_webkit_origins_with_checked_data(profile),
+        );
+        (read, grants)
+    }
+
     fn write_webkit(
         &self,
         profile: &str,
@@ -2193,13 +2227,15 @@ impl AppCoordinator {
         let restore_revision = self.webkit_restore_revision(profile);
         let seen = commit_count(profile);
         let mut chromium = self.read_chromium(profile, &domains, &origins).await;
-        let mut webkit_origins = self.webkit_origins_with_checked_data(profile);
-        let mut webkit = self.read_webkit(profile, &domains, &origins).await;
+        let (mut webkit, mut webkit_origins) = self
+            .read_webkit_with_grants(profile, &domains, &origins)
+            .await;
         let turn = enter_commit_lane(profile).await;
         if committed_since(profile, seen, &domains, &origins) {
             chromium = self.read_chromium(profile, &domains, &origins).await;
-            webkit_origins = self.webkit_origins_with_checked_data(profile);
-            webkit = self.read_webkit(profile, &domains, &origins).await;
+            (webkit, webkit_origins) = self
+                .read_webkit_with_grants(profile, &domains, &origins)
+                .await;
         }
         let Some(mut webkit) = webkit else {
             return SiteDataCarry::default();
@@ -2290,7 +2326,7 @@ impl AppCoordinator {
         let open_dest = self.open_in(profile, site, to);
         let wins = source_is_newer(Some(&entry), to, open_source, open_dest);
         let current_origins = self.webkit_origins_with_checked_data(profile);
-        webkit_origins.retain(|origin, grant| current_origins.get(origin) == Some(grant));
+        super::site_sync::retain_unchanged_grants(&mut webkit_origins, &current_origins);
         let webkit_hosts: HashSet<String> = webkit_origins
             .keys()
             .map(|origin| host_of_origin(origin))
@@ -2354,15 +2390,8 @@ impl AppCoordinator {
                 continue;
             };
             let before = storage_bases.get(o).cloned().unwrap_or_default();
-            let merged = merge_into(
-                &storage_map(s),
-                &storage_map(d),
-                &before,
-                |v: &String| storage_fingerprint(v),
-                |_, _| wins,
-                |_| from == PageEngine::Chromium || webkit_origins.contains_key(o),
-                |_| to == PageEngine::Chromium || webkit_origins.contains_key(o),
-            );
+            let merged =
+                merge_site_storage(s, d, &before, wins, to, webkit_origins.contains_key(o));
             conflicts += merged.conflicts;
             held += merged.held;
             if !merged.put.is_empty() || !merged.drop.is_empty() {

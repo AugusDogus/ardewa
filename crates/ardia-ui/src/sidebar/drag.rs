@@ -1613,9 +1613,11 @@ pub fn incoming(c: &Chrome) -> Option<Incoming> {
 
 pub fn note_window_bounds(c: &Chrome) -> AnyElement {
     let window = c.window.id.clone();
+    let order = c.state.focus_order.clone();
     gpui::canvas(
         move |_, w, _| {
             let b = w.bounds();
+            crate::sidebar::strip_drag::note_window_order(order.clone());
             crate::sidebar::strip_drag::note_bounds(
                 &window,
                 crate::sidebar::strip_drag::ScreenRect {

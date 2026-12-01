@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ardia_state::{GroupId, TabId, WindowId};
@@ -139,6 +140,7 @@ pub struct CrossDrag {
     pub from: Option<WindowId>,
     pub point: Option<(f32, f32)>,
     pub windows: HashMap<WindowId, ScreenRect>,
+    window_order: Arc<Vec<WindowId>>,
     pub inserts: HashMap<WindowId, usize>,
     pub external: HashMap<WindowId, ((f32, f32), Instant)>,
     pub snapshots: HashMap<WindowId, StripSnapshot>,
@@ -201,6 +203,10 @@ pub fn note_bounds(window: &WindowId, rect: ScreenRect) {
     with(|c| {
         c.windows.insert(window.clone(), rect);
     });
+}
+
+pub fn note_window_order(front_to_back: Arc<Vec<WindowId>>) {
+    with(|c| c.window_order = front_to_back);
 }
 
 pub fn note_strip(window: &WindowId, snapshot: StripSnapshot) {
@@ -832,9 +838,15 @@ fn over(c: &CrossDrag, point: (f32, f32)) -> Option<&WindowId> {
     {
         return Some(source);
     }
-    c.windows
+    c.window_order
         .iter()
-        .find_map(|(id, rect)| rect.contains(point).then_some(id))
+        .find(|id| c.windows.get(*id).is_some_and(|rect| rect.contains(point)))
+        .or_else(|| {
+            c.windows
+                .iter()
+                .filter_map(|(id, rect)| rect.contains(point).then_some(id))
+                .min()
+        })
 }
 
 pub fn incoming(window: &WindowId) -> Option<(f32, f32)> {
@@ -908,16 +920,19 @@ pub fn release(window: &WindowId) -> Option<Release> {
         c.from = None;
         c.inserts.clear();
         let point = point?;
+        if let Some(target) = &target
+            && c.windows
+                .iter()
+                .any(|(id, rect)| id != target && rect.contains(point))
+        {
+            ardia_telemetry::counts::count(if target == window {
+                "tab_drag_releases_kept_in_overlapping_windows"
+            } else {
+                "tab_drag_releases_to_frontmost_window"
+            });
+        }
         match target {
-            Some(target) if target == *window => {
-                if c.windows
-                    .iter()
-                    .any(|(id, rect)| id != window && rect.contains(point))
-                {
-                    ardia_telemetry::counts::count("tab_drag_releases_kept_in_overlapping_windows");
-                }
-                None
-            }
+            Some(target) if target == *window => None,
             Some(target) => Some(Release::Across(Landing {
                 tab,
                 window: target,

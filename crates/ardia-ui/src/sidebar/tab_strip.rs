@@ -2613,10 +2613,11 @@ fn incoming_gap(width: f32) -> AnyElement {
         .into_any_element()
 }
 
-fn bounds_probe(window: WindowId) -> AnyElement {
+fn bounds_probe(window: WindowId, order: std::sync::Arc<Vec<WindowId>>) -> AnyElement {
     canvas(
         move |_, w, cx| {
             let b = w.bounds();
+            crate::sidebar::strip_drag::note_window_order(order.clone());
             crate::sidebar::strip_drag::note_bounds(
                 &window,
                 crate::sidebar::strip_drag::ScreenRect {
@@ -3466,7 +3467,10 @@ fn strip_items(c: &Chrome, frame: &StripFrame) -> AnyElement {
             )
         })
         .child(measure_probe(probes))
-        .child(bounds_probe(c.window.id.clone()))
+        .child(bounds_probe(
+            c.window.id.clone(),
+            c.state.focus_order.clone(),
+        ))
         .child(crate::sidebar::strip_motion::frame_driver(
             running
                 || revealing
