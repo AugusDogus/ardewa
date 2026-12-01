@@ -3014,6 +3014,7 @@ mod tests {
     #[derive(Debug)]
     enum CookieReadTiming {
         ObservedBeforeRedirect,
+        RedirectedDuringObservation,
         ObservedAfterDeparture,
         DepartedDuringStorage,
         DepartedDuringCookies,
@@ -3026,6 +3027,7 @@ mod tests {
 
         for (timing, deleted) in [
             (ObservedBeforeRedirect, vec!["login"]),
+            (RedirectedDuringObservation, vec!["login"]),
             (ObservedAfterDeparture, Vec::new()),
             (DepartedDuringStorage, vec!["login", "remember"]),
             (DepartedDuringCookies, Vec::new()),
@@ -3073,14 +3075,21 @@ mod tests {
                 vec![origin.into()],
                 app.webkit_restore_revision(&profile),
             );
-            if matches!(timing, ObservedBeforeRedirect | ObservedAfterDeparture) {
-                app.observe_cookie_snapshot(&profile, &baseline);
-                if matches!(timing, ObservedBeforeRedirect) {
-                    app.observe_cookie_snapshot(&profile, &baseline[1..]);
-                    app.note_webkit_commit(&tab, &profile, "https://signed-out.test");
-                } else {
+            if matches!(
+                timing,
+                ObservedBeforeRedirect | RedirectedDuringObservation | ObservedAfterDeparture
+            ) {
+                app.hold_cookie_observation(&profile)(&baseline);
+                if matches!(timing, ObservedAfterDeparture) {
                     app.leave_webkit_site(&tab);
-                    app.observe_cookie_snapshot(&profile, &baseline[1..]);
+                }
+                let observed = app.hold_cookie_observation(&profile);
+                if matches!(timing, RedirectedDuringObservation) {
+                    app.note_webkit_commit(&tab, &profile, "https://signed-out.test");
+                }
+                observed(&baseline[1..]);
+                if matches!(timing, ObservedBeforeRedirect) {
+                    app.note_webkit_commit(&tab, &profile, "https://signed-out.test");
                 }
             }
 
@@ -3120,7 +3129,7 @@ mod tests {
                         app.webkit_restore_revision(&profile),
                     );
                 }
-                ObservedBeforeRedirect | ObservedAfterDeparture => {}
+                ObservedBeforeRedirect | RedirectedDuringObservation | ObservedAfterDeparture => {}
             }
             resume.send(()).unwrap();
             futures::executor::block_on(carry);

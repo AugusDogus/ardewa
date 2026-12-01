@@ -205,6 +205,7 @@ impl BrowserWindowView {
         cx: &mut Context<Self>,
     ) -> Self {
         crate::sidebar::tab_strip::forget_window(&window_id);
+        crate::sidebar::strip_drag::note_window_visibility(&window_id, window.is_visible());
         let (applied_revision, state) = host.store().current();
         crate::scale::sync(&state, cx);
         crate::look::note_window_glass(window);
@@ -251,6 +252,13 @@ impl BrowserWindowView {
                 this.card_pane.invalidate(cx);
             }),
             cx.observe_window_appearance(window, |this, window, cx| this.restyle(window, cx)),
+            cx.observe_window_visibility(window, |this, visibility, _, cx| {
+                crate::sidebar::strip_drag::note_window_visibility(
+                    &this.window_id,
+                    visibility.is_visible(),
+                );
+                cx.refresh_windows();
+            }),
             cx.observe_global_in::<crate::look::SystemContrast>(window, |this, window, cx| {
                 this.restyle(window, cx)
             }),

@@ -142,6 +142,7 @@ pub struct CrossDrag {
     pub windows: HashMap<WindowId, ScreenRect>,
     window_order: Arc<Vec<WindowId>>,
     floating_windows: HashSet<WindowId>,
+    hidden_windows: HashSet<WindowId>,
     pub inserts: HashMap<WindowId, usize>,
     pub external: HashMap<WindowId, ((f32, f32), Instant)>,
     pub snapshots: HashMap<WindowId, StripSnapshot>,
@@ -161,6 +162,7 @@ pub(crate) fn forget_window(window: &WindowId) {
     with(|c| {
         c.windows.remove(window);
         c.floating_windows.remove(window);
+        c.hidden_windows.remove(window);
         c.inserts.remove(window);
         c.external.remove(window);
         c.snapshots.remove(window);
@@ -209,6 +211,17 @@ pub fn note_bounds(window: &WindowId, rect: ScreenRect) {
 
 pub fn note_window_order(front_to_back: Arc<Vec<WindowId>>) {
     with(|c| c.window_order = front_to_back);
+}
+
+pub fn note_window_visibility(window: &WindowId, visible: bool) {
+    with(|c| {
+        if visible {
+            c.hidden_windows.remove(window);
+        } else {
+            c.hidden_windows.insert(window.clone());
+            c.inserts.remove(window);
+        }
+    });
 }
 
 pub fn note_window_floating(window: &WindowId, floating: bool) {
@@ -843,16 +856,16 @@ pub fn moved(window: &WindowId, tab: &TabId, point: (f32, f32)) -> bool {
 }
 
 fn over<'a>(c: &'a CrossDrag, point: (f32, f32), order: &[WindowId]) -> Option<&'a WindowId> {
-    if let Some(source) = c
-        .from
-        .as_ref()
-        .filter(|w| c.windows.get(*w).is_some_and(|rect| rect.contains(point)))
-    {
+    if let Some(source) = c.from.as_ref().filter(|id| {
+        !c.hidden_windows.contains(*id)
+            && c.windows.get(*id).is_some_and(|rect| rect.contains(point))
+    }) {
         return Some(source);
     }
     c.windows
         .iter()
-        .filter_map(|(id, rect)| rect.contains(point).then_some(id))
+        .filter(|(id, rect)| !c.hidden_windows.contains(*id) && rect.contains(point))
+        .map(|(id, _)| id)
         .min_by_key(|id| {
             let priority = order.iter().position(|window| window == *id);
             (
@@ -938,9 +951,9 @@ pub fn release(window: &WindowId, focus_order: &[WindowId]) -> Option<Release> {
         c.inserts.clear();
         let point = point?;
         if let Some(target) = &target
-            && c.windows
-                .iter()
-                .any(|(id, rect)| id != target && rect.contains(point))
+            && c.windows.iter().any(|(id, rect)| {
+                id != target && !c.hidden_windows.contains(id) && rect.contains(point)
+            })
         {
             ardia_telemetry::counts::count(if target == window {
                 "tab_drag_releases_kept_in_overlapping_windows"

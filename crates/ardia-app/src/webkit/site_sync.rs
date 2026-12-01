@@ -275,74 +275,138 @@ struct CookieSnapshot {
 #[derive(Default)]
 struct CookieObservations {
     snapshot: Option<CookieSnapshot>,
-    pending: BTreeMap<u64, Option<crate::counted::Counted<CookieUpdate>>>,
+    in_flight: bool,
+    pending: Option<Counted<CookieObservation>>,
     deletions: BTreeMap<String, ObservedDeletion>,
 }
 
 struct CookieObservation {
     epoch: u64,
     grants: HashMap<String, u64>,
+    announce: bool,
+    previous_keys: Base,
+}
+
+impl CookieObservation {
+    fn include(&mut self, other: &Self) {
+        if self.epoch == other.epoch {
+            self.grants.extend(
+                other
+                    .grants
+                    .iter()
+                    .map(|(origin, grant)| (origin.clone(), *grant)),
+            );
+            self.announce |= other.announce;
+        }
+    }
+
+    fn fingerprint(self, at: Instant, cookies: &[PageCookie]) -> CookieUpdate {
+        CookieUpdate {
+            snapshot: CookieSnapshot {
+                epoch: self.epoch,
+                keys: cookie_fingerprints(cookies),
+                prints: fingerprints(cookies),
+            },
+            observation: self,
+            at,
+        }
+    }
 }
 
 struct CookieUpdate {
     observation: CookieObservation,
     at: Instant,
     snapshot: CookieSnapshot,
-    announce: bool,
 }
 
 impl CookieObservations {
+    fn request(&mut self, observation: CookieObservation) -> Option<CookieObservation> {
+        if !self.in_flight {
+            self.in_flight = true;
+            return Some(observation);
+        }
+        if let Some(pending) = &mut self.pending
+            && pending.get().epoch == observation.epoch
+        {
+            pending.get_mut().include(&observation);
+        } else {
+            self.pending = Some(Counted::new(observation));
+        }
+        None
+    }
+
+    fn finish(&mut self, epoch: u64) -> Option<Counted<CookieObservation>> {
+        let next = self.pending.take().filter(|next| next.get().epoch == epoch);
+        self.in_flight = next.is_some();
+        next
+    }
+
     fn settle(&mut self, update: CookieUpdate) -> Vec<String> {
         let CookieUpdate {
             observation,
             at,
             snapshot,
-            announce,
         } = update;
-        let changed = self.snapshot.as_ref().map_or_else(Vec::new, |before| {
-            if announce {
-                changed_domains(&before.prints, &snapshot.prints)
-            } else {
-                Vec::new()
-            }
-        });
-        if self
-            .snapshot
-            .as_ref()
-            .is_none_or(|before| before.epoch != observation.epoch)
-        {
-            self.deletions.clear();
+        let before = self.snapshot.replace(snapshot);
+        let Some(before) = before else {
+            return Vec::new();
+        };
+        let snapshot = self.snapshot.as_ref().unwrap();
+        let mut changed = if observation.announce {
+            changed_domains(&before.prints, &snapshot.prints)
         } else {
-            self.deletions.retain(|key, deletion| {
-                !snapshot.keys.contains_key(key)
-                    && at.saturating_duration_since(deletion.at) < RECENT_WEBKIT_VISIT
-            });
+            Vec::new()
+        };
+        if before.epoch != snapshot.epoch {
+            self.deletions.clear();
+            return changed;
         }
-        let before = self.snapshot.take();
-        if let Some(before) = before
-            && before.epoch == observation.epoch
-            && !observation.grants.is_empty()
-        {
-            let grants = Arc::new(observation.grants);
-            let hosts: Vec<_> = grants.keys().map(|origin| host_of_origin(origin)).collect();
-            for (key, fingerprint) in before.keys {
-                if !snapshot.keys.contains_key(&key)
-                    && hosts
-                        .iter()
-                        .any(|host| cookie_reaches_host(domain_of_key(&key), host))
-                {
-                    self.deletions.insert(
-                        key,
-                        ObservedDeletion {
-                            at,
-                            fingerprint,
-                            grants: grants.clone(),
-                        },
-                    );
-                }
+        self.deletions.retain(|key, deletion| {
+            !snapshot.keys.contains_key(key)
+                && at.saturating_duration_since(deletion.at) < RECENT_WEBKIT_VISIT
+        });
+
+        let pending = self
+            .pending
+            .as_mut()
+            .map(Counted::get_mut)
+            .filter(|pending| pending.epoch == snapshot.epoch);
+        let grants = Arc::new(observation.grants);
+        let hosts: Vec<_> = grants.keys().map(|origin| host_of_origin(origin)).collect();
+        let mut pending = pending.map(|next| {
+            let hosts: Vec<_> = next
+                .grants
+                .keys()
+                .map(|origin| host_of_origin(origin))
+                .collect();
+            (next, hosts)
+        });
+        let mut previous = observation.previous_keys;
+        previous.extend(before.keys);
+        for (key, fingerprint) in previous {
+            if snapshot.keys.contains_key(&key) {
+                continue;
+            }
+            let domain = domain_of_key(&key);
+            if hosts.iter().any(|host| cookie_reaches_host(domain, host)) {
+                changed.push(bare_domain(domain));
+                self.deletions.insert(
+                    key,
+                    ObservedDeletion {
+                        at,
+                        fingerprint,
+                        grants: grants.clone(),
+                    },
+                );
+            } else if let Some((next, hosts)) = &mut pending
+                && hosts.iter().any(|host| cookie_reaches_host(domain, host))
+            {
+                next.previous_keys.insert(key, fingerprint);
             }
         }
-        self.snapshot = Some(snapshot);
+        changed.sort_unstable();
+        changed.dedup();
+        changed.truncate(MAX_CHANGED_DOMAINS);
         changed
     }
 }
@@ -352,7 +416,6 @@ struct SyncState {
     hooked: bool,
     next_timer: u64,
     timers: HashMap<String, u64>,
-    next_observation: u64,
     observations: HashMap<String, CookieObservations>,
     tab_urls: HashMap<TabId, String>,
 }
@@ -730,62 +793,56 @@ impl AppCoordinator {
         });
     }
 
-    fn begin_cookie_observation(&self, profile: &str) -> CookieObservation {
-        CookieObservation {
-            epoch: site_data::clear_epoch(profile),
-            grants: self.active_webkit_origins_with_checked_data(profile),
-        }
-    }
-
-    fn complete_cookie_observation(
+    fn request_cookie_observation(
         &self,
         profile: &str,
-        observation: &mut CookieObservation,
-    ) -> u64 {
-        retain_unchanged_grants(
-            &mut observation.grants,
-            &self.active_webkit_origins_with_checked_data(profile),
-        );
+        announce: bool,
+    ) -> Option<CookieObservation> {
+        let observation = CookieObservation {
+            epoch: site_data::clear_epoch(profile),
+            grants: if announce {
+                self.active_webkit_origins_with_checked_data(profile)
+            } else {
+                HashMap::new()
+            },
+            announce,
+            previous_keys: Base::new(),
+        };
         with_sync(|sync| {
-            sync.next_observation += 1;
-            let sequence = sync.next_observation;
             sync.observations
                 .entry(profile.to_owned())
                 .or_default()
-                .pending
-                .insert(sequence, None);
-            sequence
+                .request(observation)
         })
     }
 
-    fn settle_webkit_cookies(&self, profile: &str, sequence: u64, update: Option<CookieUpdate>) {
+    fn settle_webkit_cookies(
+        &self,
+        profile: &str,
+        update: Option<CookieUpdate>,
+        schedule_carry: bool,
+    ) {
         let epoch = site_data::clear_epoch(profile);
-        let changed = with_sync(|sync| {
-            let book = sync.observations.entry(profile.to_owned()).or_default();
-            if let Some(update) = update {
-                book.pending.insert(sequence, Some(Counted::new(update)));
-            } else {
-                book.pending.remove(&sequence);
-            }
-            let mut changed = Vec::new();
-            while let Some((_, Some(_))) = book.pending.first_key_value() {
-                let (_, update) = book.pending.pop_first().unwrap();
-                if let Some(update) =
-                    update.filter(|update| update.get().observation.epoch == epoch)
-                {
-                    let domains = update.run(|update| Counted::new(book.settle(update)));
-                    if !domains.get().is_empty() {
-                        changed.push(domains);
-                    }
-                }
-            }
-            changed
-        });
-        for domains in changed {
-            domains.run(|domains| {
-                log::debug!("WebKit cookies changed for {} domains", domains.len());
-                self.on_site_cookies_changed(profile.to_owned(), domains);
+        let update = update
+            .filter(|update| update.observation.epoch == epoch)
+            .map(|mut update| {
+                retain_unchanged_grants(
+                    &mut update.observation.grants,
+                    &self.webkit_origins_with_checked_data(profile),
+                );
+                update
             });
+        let (changed, next) = with_sync(|sync| {
+            let book = sync.observations.entry(profile.to_owned()).or_default();
+            let changed = update.map_or_else(Vec::new, |update| book.settle(update));
+            (changed, book.finish(epoch))
+        });
+        if !changed.is_empty() && schedule_carry {
+            log::debug!("WebKit cookies changed for {} domains", changed.len());
+            self.on_site_cookies_changed(profile.to_owned(), changed);
+        }
+        if let Some(next) = next {
+            next.run(|observation| self.refresh_webkit_cookies(profile.to_owned(), observation));
         }
     }
 
@@ -826,24 +883,15 @@ impl AppCoordinator {
     }
 
     #[cfg(test)]
-    pub(super) fn observe_cookie_snapshot(&self, profile: &str, cookies: &[PageCookie]) {
-        let mut observation = self.begin_cookie_observation(profile);
-        let sequence = self.complete_cookie_observation(profile, &mut observation);
-        let snapshot = CookieSnapshot {
-            epoch: observation.epoch,
-            keys: cookie_fingerprints(cookies),
-            prints: fingerprints(cookies),
-        };
-        self.settle_webkit_cookies(
-            profile,
-            sequence,
-            Some(CookieUpdate {
-                observation,
-                at: Instant::now(),
-                snapshot,
-                announce: false,
-            }),
-        );
+    pub(super) fn hold_cookie_observation<'a>(
+        &'a self,
+        profile: &'a str,
+    ) -> impl FnOnce(&[PageCookie]) + 'a {
+        let observation = self.request_cookie_observation(profile, true).unwrap();
+        move |cookies| {
+            let update = observation.fingerprint(Instant::now(), cookies);
+            self.settle_webkit_cookies(profile, Some(update), false);
+        }
     }
 
     fn on_site_cookies_changed(&self, profile: String, domains: Vec<String>) {
@@ -880,54 +928,48 @@ impl AppCoordinator {
             return;
         }
         if native::watch(self.weak(), profile) {
-            self.refresh_webkit_cookies(profile.to_owned(), false);
+            self.queue_cookie_observation(profile.to_owned(), false);
         }
     }
 
     fn cookies_changed_in(&self, profile: String) {
         if self.carries_site_data_in_background() {
-            self.refresh_webkit_cookies(profile, true);
+            self.queue_cookie_observation(profile, true);
         }
     }
 
-    fn refresh_webkit_cookies(&self, profile: String, announce: bool) {
+    fn queue_cookie_observation(&self, profile: String, announce: bool) {
+        if let Some(observation) = self.request_cookie_observation(&profile, announce) {
+            self.refresh_webkit_cookies(profile, observation);
+        }
+    }
+
+    fn refresh_webkit_cookies(&self, profile: String, observation: CookieObservation) {
         let me = self.weak();
         let reading = profile.clone();
         let refresh = token();
-        let mut observation = self.begin_cookie_observation(&profile);
-        native::read_all(&reading, move |cookies| {
+        if native::read_all(&reading, move |cookies| {
             if let Some(coordinator) = me.upgrade() {
                 let at = Instant::now();
-                let sequence = coordinator.complete_cookie_observation(&profile, &mut observation);
                 let posted = refresh.clone();
                 let fallback = profile.clone();
                 let app = coordinator.clone();
                 let spawned =
                     crate::counted::thread_under("ardia-cookie-fingerprints", refresh, move || {
-                        let snapshot = CookieSnapshot {
-                            epoch: observation.epoch,
-                            keys: cookie_fingerprints(&cookies),
-                            prints: fingerprints(&cookies),
-                        };
+                        let update = observation.fingerprint(at, &cookies);
                         app.post_under(posted, move |c| {
-                            c.settle_webkit_cookies(
-                                &profile,
-                                sequence,
-                                Some(CookieUpdate {
-                                    observation,
-                                    at,
-                                    snapshot,
-                                    announce,
-                                }),
-                            )
+                            c.settle_webkit_cookies(&profile, Some(update), true);
                         });
                     });
                 if let Err(problem) = spawned {
-                    coordinator.settle_webkit_cookies(&fallback, sequence, None);
+                    coordinator.settle_webkit_cookies(&fallback, None, true);
                     log::debug!("cookie fingerprints didn't start: {problem}");
                 }
             }
-        });
+        }) {
+            return;
+        }
+        self.settle_webkit_cookies(&reading, None, true);
     }
 }
 
@@ -1018,10 +1060,12 @@ mod native {
         true
     }
 
-    pub fn read_all(profile: &str, done: impl FnOnce(Vec<PageCookie>) + 'static) {
-        if let Some(cookie_store) = cookies::cookie_store(profile) {
-            cookies::every_cookie(&cookie_store, done);
-        }
+    pub fn read_all(profile: &str, done: impl FnOnce(Vec<PageCookie>) + 'static) -> bool {
+        let Some(cookie_store) = cookies::cookie_store(profile) else {
+            return false;
+        };
+        cookies::every_cookie(&cookie_store, done);
+        true
     }
 }
 
@@ -1036,7 +1080,9 @@ mod native {
         false
     }
 
-    pub fn read_all(_: &str, _: impl FnOnce(Vec<PageCookie>) + 'static) {}
+    pub fn read_all(_: &str, _: impl FnOnce(Vec<PageCookie>) + 'static) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]
@@ -1049,6 +1095,82 @@ mod tests {
             "name": name, "value": value, "domain": domain, "path": "/", "expires": 1_900_000_000.0
         }))
         .expect("cookie")
+    }
+
+    #[test]
+    fn cookie_observer_confirms_batched_deletions_on_the_follow_up_snapshot() {
+        for cookie_returns in [false, true] {
+            let mut book = CookieObservations::default();
+            let now = Instant::now();
+            let login = cookie("a.test", "login", "signed-in");
+            let observation = |grants| CookieObservation {
+                epoch: 0,
+                grants,
+                announce: true,
+                previous_keys: Base::new(),
+            };
+            let baseline = book.request(observation(HashMap::new())).unwrap();
+            book.settle(baseline.fingerprint(now, std::slice::from_ref(&login)));
+            assert!(book.finish(0).is_none());
+
+            let first = book.request(observation(HashMap::new())).unwrap();
+            let notified = HashMap::from([("https://a.test".into(), 1)]);
+            assert!(book.request(observation(notified)).is_none());
+            book.settle(first.fingerprint(now, &[]));
+            assert!(book.deletions.is_empty());
+
+            let next = book.finish(0).expect("follow-up snapshot");
+            let cookies = if cookie_returns {
+                std::slice::from_ref(&login)
+            } else {
+                &[]
+            };
+            let changed = next.run(|next| book.settle(next.fingerprint(now, cookies)));
+            assert_eq!(changed, ["a.test"]);
+            assert_eq!(
+                book.deletions.contains_key(&cookie_key(&login)),
+                !cookie_returns
+            );
+            assert!(book.finish(0).is_none());
+        }
+    }
+
+    #[test]
+    fn cookie_observer_coalesces_a_burst_and_keeps_notified_grants() {
+        let mut book = CookieObservations::default();
+        let observe = |epoch, grants| CookieObservation {
+            epoch,
+            grants,
+            announce: true,
+            previous_keys: Base::new(),
+        };
+        let first = book.request(observe(0, HashMap::new())).unwrap();
+        assert!(first.grants.is_empty());
+        for grant in 1..=100 {
+            let origin = if grant % 2 == 0 {
+                "https://a.test"
+            } else {
+                "https://b.test"
+            };
+            assert!(
+                book.request(observe(0, HashMap::from([(origin.into(), grant)])))
+                    .is_none()
+            );
+        }
+        assert!(book.request(observe(0, HashMap::new())).is_none());
+        let expected = HashMap::from([
+            ("https://a.test".into(), 100),
+            ("https://b.test".into(), 99),
+        ]);
+        let next = book
+            .finish(0)
+            .expect("one follow-up snapshot for the burst");
+        assert_eq!(next.get().grants, expected);
+        assert!(book.finish(0).is_none());
+        assert!(book.request(observe(0, HashMap::new())).is_some());
+        assert!(book.request(observe(0, expected)).is_none());
+        assert!(book.finish(1).is_none());
+        assert!(book.request(observe(1, HashMap::new())).is_some());
     }
 
     #[test]
