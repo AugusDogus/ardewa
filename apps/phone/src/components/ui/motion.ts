@@ -94,6 +94,7 @@ export const trayMotion = {
   resultsIn: 100,
   modeToggle: spring(0.2, 1),
   rise: trayRise,
+  arrive: { ms: 160, rise: 24 },
 } as const;
 
 export const barReturnMotion = { leaveMs: 100, fadeMs: glassFadeMs, shift: 12 } as const;
