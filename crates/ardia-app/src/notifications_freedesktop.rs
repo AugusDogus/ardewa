@@ -1,6 +1,5 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -178,7 +177,6 @@ struct Service {
 struct Shared {
     tracked: Mutex<Tracked>,
     responder: Option<Responder>,
-    listening: AtomicBool,
     service: Mutex<Service>,
     bus: Option<String>,
 }
@@ -287,17 +285,14 @@ async fn activate_service(connection: &zbus::Connection) -> Option<String> {
     service_owner(connection).await
 }
 
-fn listen(shared: &Arc<Shared>) {
-    if shared.listening.swap(true, Ordering::AcqRel) {
-        return;
-    }
+fn listen(shared: &Arc<Shared>, connection: &zbus::Connection) {
     let (ready, readied) = mpsc::channel::<()>();
     let heard = shared.clone();
+    let connection = connection.clone();
     let spawned = std::thread::Builder::new()
         .name("ardia-notifications".into())
         .spawn(move || {
             let listened = async_io::block_on(async {
-                let connection = bus_of(heard.bus.as_deref()).await?;
                 let rule = zbus::MatchRule::builder()
                     .msg_type(zbus::message::Type::Signal)
                     .interface(INTERFACE)?
@@ -345,10 +340,8 @@ fn listen(shared: &Arc<Shared>) {
             if let Err(problem) = listened {
                 log::warn!("[notifications] responses can't be heard: {problem}");
             }
-            heard.listening.store(false, Ordering::Release);
         });
     if spawned.is_err() {
-        shared.listening.store(false, Ordering::Release);
         return;
     }
     let _ = readied.recv_timeout(LISTENER_WAIT);
@@ -401,7 +394,6 @@ fn show(
     connection: &zbus::Connection,
     note: &RichNotification,
 ) -> zbus::Result<()> {
-    listen(shared);
     let service = current_service(shared, connection, true);
     let owner = service.owner.as_deref().ok_or_else(|| {
         zbus::Error::Failure("no desktop notification service owns the bus name".into())
@@ -488,6 +480,9 @@ fn work(shared: Arc<Shared>, jobs: mpsc::Receiver<crate::counted::Counted<Job>>)
                         log::warn!("[notifications] the session bus isn't reachable: {problem}")
                     })
                     .ok();
+                if let Some(connection) = &connection {
+                    listen(&shared, connection);
+                }
             }
             match job {
                 Job::Show(note, done) => {
@@ -497,7 +492,9 @@ fn work(shared: Arc<Shared>, jobs: mpsc::Receiver<crate::counted::Counted<Job>>)
                     };
                     if let Err(problem) = &shown {
                         log::warn!("[notifications] a notification wasn't shown: {problem}");
-                        connection = None;
+                        if let Some(connection) = connection.take() {
+                            let _ = run(connection.close());
+                        }
                     }
                     if let Some(done) = done {
                         done(PostReport {
@@ -514,6 +511,9 @@ fn work(shared: Arc<Shared>, jobs: mpsc::Receiver<crate::counted::Counted<Job>>)
             }
         });
     }
+    if let Some(connection) = connection {
+        let _ = run(connection.close());
+    }
 }
 
 impl DesktopNotifications {
@@ -522,7 +522,6 @@ impl DesktopNotifications {
             shared: Arc::new(Shared {
                 tracked: Mutex::new(Tracked::default()),
                 responder,
-                listening: AtomicBool::new(false),
                 service: Mutex::new(Service::default()),
                 bus,
             }),
@@ -774,7 +773,7 @@ mod tests {
                             let action = if next == 42 { "default" } else { "other" };
                             connection
                                 .emit_signal(
-                                    None::<()>,
+                                    header.sender().cloned(),
                                     PATH,
                                     INTERFACE,
                                     "ActionInvoked",
