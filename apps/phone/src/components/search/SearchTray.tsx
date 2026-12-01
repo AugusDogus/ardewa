@@ -9,7 +9,7 @@ import { countRender } from "../../state/app/interactionPerf";
 import { AppState, Keyboard, Platform, Pressable, ScrollView, StyleSheet, Text, useWindowDimensions, View, type ViewInstance } from "react-native";
 import { SheetScrollContext, SheetScrollView, sheetPullTranslation, type SheetScroll } from "../ui/Sheet";
 import { Gesture, GestureDetector } from "react-native-gesture-handler";
-import Animated, { cancelAnimation, FadeIn, FadeOut, runOnJS, runOnUI, useAnimatedProps, useAnimatedReaction, useAnimatedStyle, useDerivedValue, useSharedValue, withSpring, withTiming, type SharedValue } from "react-native-reanimated";
+import Animated, { cancelAnimation, FadeIn, FadeOut, ReduceMotion, runOnJS, runOnUI, useAnimatedProps, useAnimatedReaction, useAnimatedStyle, useDerivedValue, useSharedValue, withSpring, withTiming, type SharedValue } from "react-native-reanimated";
 import type { GestureType } from "react-native-gesture-handler";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { activateRow, cancelSearch, pageCovered, submitSearch, toggleTrayIncognito } from "../../state/browse/store";
@@ -309,7 +309,7 @@ function TrayLayer({ session, closing, standby = false, onClosed }: LayerProps) 
     () => !standby || shownNow.value,
     (shown, was) => {
       if (!arrives || shown === was) return;
-      arrival.value = shown ? withTiming(1, { duration: reduceMotion ? trayMotion.reduced : trayMotion.arrive.ms, easing: trayMotion.dimEasing }) : 0;
+      arrival.value = shown ? withTiming(1, { duration: reduceMotion ? trayMotion.reduced : trayMotion.arrive.ms, easing: trayMotion.dimEasing, reduceMotion: ReduceMotion.Never }) : 0;
     },
   );
   const shownMark = useAnimatedProps(() => ({ markWhenShown: armed.value !== 0 ? `search-ui:${armed.value}` : "" }));
