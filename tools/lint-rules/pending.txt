@@ -85,3 +85,5 @@ process-wide-mutable-static crates/ardia-app/src/webui_pages.rs the ardia:// pag
 process-wide-mutable-static crates/ardia-app/src/window_roles.rs ObjC accessibilitySubrole IMP swizzle table for NSWindow classes in the process; process-wide by nature
 smol-timer crates/ardia-app/src/os_secrets/secret_service.rs bounds Secret Service calls on their blocking D-Bus executor, outside GPUI
 process-wide-mutable-static crates/ardia-app/src/system_setup.rs caches the operating system default browser state for all onboarding windows
+process-wide-mutable-static crates/ardia-app/src/notifications_freedesktop.rs shares the current app responder across D-Bus notification callbacks
+smol-timer crates/ardia-app/src/notifications_freedesktop.rs bounds D-Bus request time on the notification worker, outside GPUI
