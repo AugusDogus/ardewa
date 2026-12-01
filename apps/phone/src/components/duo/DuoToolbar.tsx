@@ -8,8 +8,9 @@ import { useNavigation, usePageTone } from "../../state/browse/hooks";
 import { editPageQuery, menuBack, menuForward, menuReload, menuStop, openPageMenu, shareCurrentPage } from "../../state/page/actions";
 import { useIncognito, useSelectedTab } from "../../state/tabs/hooks";
 import { isSyncableUrl, type BrowserTab } from "../../state/tabs/tabModels";
-import { shownTone } from "../../lib/pageTone";
-import { capsule, controlRadius, ChromeSurface, floatingBarLayout, iconRoles, isDarkColor, PlateSymbol, PressInPlace, smoothCorners, Symbol, Tappable, useSurfaceInk, useTheme, type SymbolName } from "../ui";
+import { shownTone, toolbarIsDark } from "../../lib/pageTone";
+import { usePreferences } from "../../state/settings/hooks";
+import { capsule, controlRadius, ChromeSurface, floatingBarLayout, iconRoles, isDarkColor, PlateSymbol, PressInPlace, smoothCorners, Symbol, Tappable, useDesign, useSurfaceInk, useTheme, type SymbolName } from "../ui";
 import { AddressFace } from "../browsing/AddressFace";
 import { barAddress } from "../browsing/FloatingBar";
 import { openPageMenuFrom } from "../browsing/pageMenuOpener";
@@ -27,8 +28,10 @@ export function useToolbarDark(tab: BrowserTab | null): boolean {
   const incognito = useIncognito();
   const tone = usePageTone(tab?.id ?? null);
   const failed = useNavigation(tab?.id ?? null, (n) => n?.failure != null);
+  const design = useDesign();
+  const matchesPage = usePreferences((p) => p.barMatchesPage);
   const top = tab && !failed ? shownTone(tone, tab.themeColorHex).top : null;
-  return top ? isDarkColor(top) : incognito || theme.dark;
+  return toolbarIsDark({ design, matchesPage, toneTop: top, topDark: top ? isDarkColor(top) : false, incognito, themeDark: theme.dark });
 }
 
 export function DuoToolbar({ showsAddress, sidebarShown, sidebar, onToggleSidebar }: Props) {

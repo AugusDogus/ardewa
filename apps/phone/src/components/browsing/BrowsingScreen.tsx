@@ -299,7 +299,8 @@ const BrowsingPage = memo(function BrowsingPage({ tab }: { tab: BrowserTab }) {
   const barKept = tabSwitchCuts() && design === "redesigned";
   const parked = usePageParked();
   const sourceHold = usePageSourceHold(barKept);
-  const barDark = pageBarDark({ design, glassTone: failed ? undefined : tone?.barDark, toneBottom: pageTone?.bottom, themeDark: theme.dark, bottomDark: isDarkColor(bottom), incognitoLook: tab.isPrivate, os: Platform.OS, nativeGlass: usesGlass() });
+  const barMatchesPage = usePreferences((p) => p.barMatchesPage);
+  const barDark = pageBarDark({ design, matchesPage: barMatchesPage, glassTone: failed ? undefined : tone?.barDark, toneBottom: pageTone?.bottom, themeDark: theme.dark, bottomDark: isDarkColor(bottom), incognitoLook: tab.isPrivate, os: Platform.OS, nativeGlass: usesGlass() });
   useEffect(() => notePageBarDark(barDark), [barDark]);
   useEffect(() => () => notePageBarDark(null), []);
   const bodyStyle = useAnimatedStyle(() => ({ transform: [{ translateX: barKept && pageBodyShown.value === 0 ? BODY_UNDER_DECK : 0 }] }));

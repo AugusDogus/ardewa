@@ -85,6 +85,12 @@ export function setMaterialYou(on: boolean) {
   setPreference("materialYou", on);
   countUsage(on ? "material_you_turned_on" : "material_you_turned_off");
 }
+
+export function setBarMatchesPage(on: boolean) {
+  if (currentPreferences().barMatchesPage === on) return;
+  setPreference("barMatchesPage", on);
+  countUsage(on ? "bar_matches_page_turned_on" : "bar_matches_page_turned_off");
+}
 export const setInterfaceStyle = (choice: InterfaceStyleChoice) => setPreference("interfaceStyle", choice);
 export const setSchemeChoice = (choice: SchemeChoice) => setPreference("schemeChoice", choice);
 export const setPageBorder = (on: boolean) => setPreference("pageBorder", on);

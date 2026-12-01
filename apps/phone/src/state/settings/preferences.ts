@@ -28,6 +28,7 @@ export type Preferences = {
   presetThemes: PresetThemes;
   dynamicColors: boolean | null;
   materialYou: boolean;
+  barMatchesPage: boolean;
   interfaceStyle: InterfaceStyleChoice;
   schemeChoice: SchemeChoice;
   readerStep: number;
@@ -76,6 +77,7 @@ export const DEFAULT_PREFERENCES: Preferences = {
   presetThemes: {},
   dynamicColors: null,
   materialYou: false,
+  barMatchesPage: true,
   interfaceStyle: "glass",
   schemeChoice: "matchMac",
   readerStep: 2,
@@ -109,6 +111,7 @@ export const PREFERENCE_KEYS: Record<keyof Preferences, string> = {
   presetThemes: "settings.presetThemes",
   dynamicColors: "settings.dynamicColors",
   materialYou: "settings.materialYou",
+  barMatchesPage: "settings.barMatchesPage",
   interfaceStyle: "settings.interfaceStyle",
   schemeChoice: "settings.schemeChoice",
   readerStep: "reader.sizeStep",
@@ -172,6 +175,7 @@ const PARSERS: { [K in keyof Preferences]: (raw: string) => Preferences[K] | und
   presetThemes: storedPresetThemes,
   dynamicColors: flag,
   materialYou: flag,
+  barMatchesPage: flag,
   interfaceStyle: oneOf<InterfaceStyleChoice>(["glass", "classic"]),
   schemeChoice: oneOf<SchemeChoice>(["matchMac", "system", "light", "dark"]),
   readerStep: (raw) => (/^\d$/.test(raw) && Number(raw) <= 6 ? Number(raw) : undefined),

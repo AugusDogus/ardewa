@@ -4,6 +4,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { pageBarGhostOpacity } from "../../lib/deckGeometry";
 import { pageBarDark, shownTone } from "../../lib/pageTone";
 import { useNavigation, usePageTone } from "../../state/browse/hooks";
+import { usePreferences } from "../../state/settings/hooks";
 import { useDeckOrder } from "../../state/tabs/hooks";
 import type { BrowserTab } from "../../state/tabs/tabModels";
 import { barCenterFromBottom, barHeight, browseLayout, floatingBarLayout, isDarkColor, rolesFor, useDesign, usePageUnderBars, usesGlass, useTheme } from "../ui";
@@ -23,7 +24,8 @@ export function PageBarGhost({ tab, positionProgress, cardsOpacity }: { tab: Bro
   const tone = failed ? null : shownTone(live, tab.themeColorHex);
   const redesigned = design === "redesigned";
   const bottom = tone?.bottom ?? (usePageUnderBars() ? theme.pageSurface : theme.canvas);
-  const dark = pageBarDark({ design, glassTone: failed ? undefined : live?.barDark, toneBottom: tone?.bottom, themeDark: theme.dark, bottomDark: isDarkColor(bottom), incognitoLook: tab.isPrivate, os: Platform.OS, nativeGlass: usesGlass() });
+  const matchesPage = usePreferences((p) => p.barMatchesPage);
+  const dark = pageBarDark({ design, matchesPage, glassTone: failed ? undefined : live?.barDark, toneBottom: tone?.bottom, themeDark: theme.dark, bottomDark: isDarkColor(bottom), incognitoLook: tab.isPrivate, os: Platform.OS, nativeGlass: usesGlass() });
   const control = redesigned ? floatingBarLayout.control : browseLayout.hitTarget;
   const style = useAnimatedStyle(() => ({ opacity: pageBarGhostOpacity(positionProgress.value) * (cardsOpacity ? cardsOpacity.value : 1) }));
   if (design === "material") {

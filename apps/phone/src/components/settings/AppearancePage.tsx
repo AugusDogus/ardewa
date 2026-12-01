@@ -5,9 +5,9 @@ import Animated, { useAnimatedStyle, useSharedValue, withTiming } from "react-na
 import { linearGradientCss } from "../../lib/gradient";
 import { wallpaperColorsEnabled } from "../../lib/material/schemePick";
 import { rainbow } from "../../lib/themeEditor";
-import { INTERFACE_STYLE_NAMES, INTERFACE_STYLES, offeredScheme, SCHEME_CHOICES, SCHEME_NAMES } from "../../lib/appearance";
+import { BAR_MATCH_WORDS, barMatchOffered, INTERFACE_STYLE_NAMES, INTERFACE_STYLES, offeredScheme, SCHEME_CHOICES, SCHEME_NAMES } from "../../lib/appearance";
 import { syncOffered } from "../../state/sync/offer";
-import { setColorChoice, setDynamicColors, setGlassClarity, setInterfaceStyle, setSchemeChoice, settleGlassClarity } from "../../state/settings/actions";
+import { setBarMatchesPage, setColorChoice, setDynamicColors, setGlassClarity, setInterfaceStyle, setSchemeChoice, settleGlassClarity } from "../../state/settings/actions";
 import { useAppearanceSummary } from "../../state/settings/appearance";
 import { chooseCustomTheme, resetPresetTheme } from "../../state/settings/customTheme";
 import { selectedSwatch } from "../../state/settings/themeDraft";
@@ -47,6 +47,7 @@ export function AppearancePage() {
   const materialSwitch = useRef<ViewInstance>(null);
   const { reveal, change } = useMaterialYouSwitch(material, () => materialSwitch.current);
   const glass = useGlassClarityOffer();
+  const barMatch = barMatchOffered(useDesign());
   return (
     <SettingsPage title="Appearance" onBack={popSettings} revealRef={reveal}>
       <Group footer={wallpaper ? "Turn off Dynamic Colors to choose a color." : material ? "Custom themes are available with Material You off." : undefined}>
@@ -59,6 +60,7 @@ export function AppearancePage() {
         ))}
       </Group>
       {glass === "hidden" ? null : <GlassGroup reduced={glass === "reduced"} />}
+      {barMatch ? <BarMatchGroup /> : null}
       <Group header="Light or dark" footer={offersSync ? "Match My Mac follows your Mac. System follows this device." : "System follows this device."}>
         {schemeChoices.map((choice, index) => (
           <CheckRow key={choice} title={SCHEME_NAMES[choice]} checked={scheme === choice} divider={index < schemeChoices.length - 1} onPress={() => setSchemeChoice(choice)} />
@@ -85,6 +87,15 @@ function GlassGroup({ reduced }: { reduced: boolean }) {
         onChange={setGlassClarity}
         onCancel={settleGlassClarity}
       />
+    </Group>
+  );
+}
+
+function BarMatchGroup() {
+  const matches = usePreferences((p) => p.barMatchesPage);
+  return (
+    <Group footer={BAR_MATCH_WORDS.footer}>
+      <ToggleRow title={BAR_MATCH_WORDS.title} value={matches} onChange={setBarMatchesPage} />
     </Group>
   );
 }

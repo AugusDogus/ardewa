@@ -11,6 +11,9 @@ export const SCHEME_CHOICES: readonly SchemeChoice[] = ["matchMac", "system", "l
 
 export const INTERFACE_STYLE_NAMES: Record<InterfaceStyleChoice, string> = { glass: "Glass", classic: "Classic" };
 export const SCHEME_NAMES: Record<SchemeChoice, string> = { matchMac: "Match My Mac", system: "System", light: "Light", dark: "Dark" };
+export const BAR_MATCH_WORDS = { title: "Match Bar to Page", footer: "When off, the bar stays light or dark with the app." } as const;
+
+export const barMatchOffered = (design: Design) => design === "redesigned";
 
 export const macLookOf = (syncEnabled: boolean, look: MacLook | null | undefined): MacLook | null => (syncEnabled ? (look ?? null) : null);
 
