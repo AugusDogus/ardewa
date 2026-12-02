@@ -11,7 +11,7 @@ diff --git a/cc/input/input_handler.cc b/cc/input/input_handler.cc
          ScrollEnd(/*should_snap=*/true, std::nullopt);
        }
        // If the `finished_id` is the currently scrolling node, and `ScrollEnd`
-@@ -1590,17 +1591,13 @@ void InputHandler::ElasticOverscrollAnimationFinished(ElementId finished_id) {
+@@ -1590,17 +1591,20 @@ void InputHandler::ElasticOverscrollAnimationFinished(ElementId finished_id) {
    }
    // If finished node did not match `CurrentlyScrollingNode()`, then manually
    // finish it if needed.
@@ -25,21 +25,35 @@ diff --git a/cc/input/input_handler.cc b/cc/input/input_handler.cc
 -      // scroll node that is tracked as the CurrentlyScrollingNode and is
 -      // associated with the snap targets.
 -      finished_node = OuterViewportScrollNode();
--    }
 +  ScrollNode* finished_node =
 +      GetScrollTree().MutableFindNodeFromElementId(finished_id);
-+  if (InnerViewportScrollNode() && finished_node == InnerViewportScrollNode()) {
-+    finished_node = OuterViewportScrollNode();
++  if (!finished_node) {
++    return;
 +  }
-+  if (finished_node &&
-+      deferred_scroll_ends_.contains(finished_node->element_id)) {
++  if (!deferred_scroll_ends_.contains(finished_node->element_id) &&
++      InnerViewportScrollNode() && finished_node == InnerViewportScrollNode()) {
++    ScrollNode* outer = OuterViewportScrollNode();
++    if (!outer || IsAnimatingForSnap(outer->element_id)) {
++      return;
+     }
++    finished_node = outer;
++  }
++  if (deferred_scroll_ends_.contains(finished_node->element_id)) {
      ScrollEnd(finished_node);
    }
  }
 diff --git a/cc/trees/layer_tree_host_unittest_scroll.cc b/cc/trees/layer_tree_host_unittest_scroll.cc
 --- a/cc/trees/layer_tree_host_unittest_scroll.cc
 +++ b/cc/trees/layer_tree_host_unittest_scroll.cc
-@@ -2892,6 +2892,82 @@ class LayerTreeHostScrollTestElasticOverscrollDeferredCleanup
+@@ -27,6 +27,7 @@
+ #include "cc/test/layer_tree_test.h"
+ #include "cc/test/test_task_graph_runner.h"
+ #include "cc/trees/clip_node.h"
++#include "cc/trees/compositor_commit_data.h"
+ #include "cc/trees/effect_node.h"
+ #include "cc/trees/layer_tree_host.h"
+ #include "cc/trees/layer_tree_impl.h"
+@@ -2892,6 +2893,173 @@ class LayerTreeHostScrollTestElasticOverscrollDeferredCleanup
  
  MULTI_THREAD_TEST_F(LayerTreeHostScrollTestElasticOverscrollDeferredCleanup);
  
@@ -118,6 +132,97 @@ diff --git a/cc/trees/layer_tree_host_unittest_scroll.cc b/cc/trees/layer_tree_h
 +
 +MULTI_THREAD_TEST_F(
 +    LayerTreeHostScrollTestElasticOverscrollRelatchSameScroller);
++
++class LayerTreeHostScrollTestElasticOverscrollInterruptedInnerViewport
++    : public LayerTreeHostScrollTestSnapWhileOtherScrollerOverscrolls {
++ private:
++  void DoGestureScrollBegin(InputHandler& handler,
++                            ElementId element_id,
++                            ui::ScrollInputType input_type) {
++    ScrollStateData begin_scroll_state_data;
++    begin_scroll_state_data.set_current_native_scrolling_element(element_id);
++    ScrollState begin_scroll_state(begin_scroll_state_data);
++    handler.ScrollBegin(&begin_scroll_state, input_type);
++  }
++
++ public:
++  void SetupTree() override {
++    LayerTreeHostScrollTestSnapWhileOtherScrollerOverscrolls::SetupTree();
++    if (Layer* root_scroll =
++            layer_tree_host()->OuterViewportScrollLayerForTesting()) {
++      root_scroll->SetBounds(gfx::Size(200, 200));
++    }
++  }
++
++  void WillBeginImplFrameOnThread(LayerTreeHostImpl* host_impl,
++                                  const viz::BeginFrameArgs& args,
++                                  bool has_damage) override {
++    if (!host_impl->active_tree()->LayerById(child_scroller_->id())) {
++      return;
++    }
++
++    InputHandler& handler = host_impl->GetInputHandler();
++    const ElementId inner_id = host_impl->InnerViewportScrollNode()->element_id;
++    const ElementId outer_id = host_impl->OuterViewportScrollNode()->element_id;
++    const ElementId child_id = child_scroller_element_id_;
++
++    switch (num_begin_impl_frames_++) {
++      case 0: {
++        DoGestureScrollBegin(handler, inner_id, ui::ScrollInputType::kWheel);
++        ASSERT_EQ(inner_id, handler.LatchedScrollerElementId());
++        scroll_elasticity_helper_->SetStretchAmount(inner_id,
++                                                    gfx::Vector2dF(0, -10.f));
++        handler.ScrollEnd(true, std::nullopt);
++
++        DoGestureScrollBegin(handler, child_id, ui::ScrollInputType::kWheel);
++        ASSERT_EQ(child_id, handler.LatchedScrollerElementId());
++
++        scroll_elasticity_helper_->SetStretchAmount(inner_id, gfx::Vector2dF());
++        handler.ElasticOverscrollAnimationFinished(inner_id);
++        EXPECT_EQ(child_id, handler.LatchedScrollerElementId());
++
++        CompositorCommitData commit_data;
++        handler.ProcessCommitDeltas(&commit_data, nullptr);
++        EXPECT_TRUE(commit_data.scroll_end_data.done_containers.contains(
++            inner_id));
++
++        handler.ScrollEnd(false, std::nullopt);
++        EXPECT_EQ(ElementId(), handler.LatchedScrollerElementId());
++        break;
++      }
++      case 1: {
++        DoGestureScrollBegin(handler, outer_id, ui::ScrollInputType::kWheel);
++        ASSERT_EQ(outer_id, handler.LatchedScrollerElementId());
++        ScrollStateData update_data;
++        update_data.delta_y = 5.f;
++        handler.ScrollUpdate(ScrollState(update_data));
++        scroll_elasticity_helper_->SetStretchAmount(outer_id,
++                                                    gfx::Vector2dF(0, -10.f));
++        handler.ScrollEnd(true, std::nullopt);
++
++        DoGestureScrollBegin(handler, child_id, ui::ScrollInputType::kWheel);
++        ASSERT_EQ(child_id, handler.LatchedScrollerElementId());
++
++        scroll_elasticity_helper_->SetStretchAmount(outer_id, gfx::Vector2dF());
++        handler.ElasticOverscrollAnimationFinished(inner_id);
++        EXPECT_EQ(child_id, handler.LatchedScrollerElementId());
++
++        CompositorCommitData commit_data;
++        handler.ProcessCommitDeltas(&commit_data, nullptr);
++        EXPECT_TRUE(commit_data.scroll_end_data.done_containers.contains(
++            outer_id));
++
++        handler.ScrollEnd(false, std::nullopt);
++        EXPECT_EQ(ElementId(), handler.LatchedScrollerElementId());
++        EndTest();
++        break;
++      }
++    }
++  }
++};
++
++MULTI_THREAD_TEST_F(
++    LayerTreeHostScrollTestElasticOverscrollInterruptedInnerViewport);
 +
  class LayerTreeHostScrollTestPropertyTreeUpdate
      : public LayerTreeHostScrollTest {
@@ -391,7 +496,7 @@ diff --git a/third_party/blink/renderer/platform/widget/input/input_handler_prox
  };
  
  // Whether or not the input handler says that the viewport is scrolling the
-@@ -4614,5 +4620,425 @@ TEST_F(InputHandlerProxyEventMetricsTest, ScrollEndRequiresMainThreadRepaint) {
+@@ -4614,5 +4620,433 @@ TEST_F(InputHandlerProxyEventMetricsTest, ScrollEndRequiresMainThreadRepaint) {
    EXPECT_TRUE(saved_metrics[0]->requires_main_thread_update());
  }
  
@@ -470,9 +575,13 @@ diff --git a/third_party/blink/renderer/platform/widget/input/input_handler_prox
 +
 +class InputHandlerProxyElasticOverscrollTest : public testing::Test {
 + public:
-+  InputHandlerProxyElasticOverscrollTest()
-+      : input_handler_proxy_(mock_input_handler_, &mock_client_) {
-+    input_handler_proxy_.SetEventAttributionEnabledForTest(false);
++  InputHandlerProxyElasticOverscrollTest() {
++#if !BUILDFLAG(IS_APPLE)
++    scoped_feature_list_.InitAndEnableFeature(::features::kElasticOverscroll);
++#endif
++    input_handler_proxy_ = std::make_unique<TestInputHandlerProxy>(
++        mock_input_handler_, &mock_client_);
++    input_handler_proxy_->SetEventAttributionEnabledForTest(false);
 +  }
 +
 + protected:
@@ -517,7 +626,7 @@ diff --git a/third_party/blink/renderer/platform/widget/input/input_handler_prox
 +        event.Clone(), ui::LatencyInfo());
 +    InputHandlerProxy::EventDisposition event_disposition =
 +        InputHandlerProxy::DID_NOT_HANDLE;
-+    input_handler_proxy_.HandleInputEventWithLatencyInfo(
++    input_handler_proxy_->HandleInputEventWithLatencyInfo(
 +        std::move(scoped_input_event), nullptr,
 +        base::BindLambdaForTesting(
 +            [&event_disposition](
@@ -529,7 +638,7 @@ diff --git a/third_party/blink/renderer/platform/widget/input/input_handler_prox
 +                std::unique_ptr<cc::EventMetrics> metrics) {
 +              event_disposition = disposition;
 +            }));
-+    input_handler_proxy_.DispatchQueuedInputEventsHelper();
++    input_handler_proxy_->DispatchQueuedInputEventsHelper();
 +    return event_disposition;
 +  }
 +
@@ -556,29 +665,30 @@ diff --git a/third_party/blink/renderer/platform/widget/input/input_handler_prox
 +        mock_input_handler_.elasticity_helper().StretchAmount(scroller_id).y(),
 +        0.f);
 +    ASSERT_NE(nullptr,
-+              input_handler_proxy_.elastic_overscroll_controller()->GetEntry(
++              input_handler_proxy_->elastic_overscroll_controller()->GetEntry(
 +                  scroller_id));
 +    ASSERT_EQ(ElasticOverscrollController::kStateActiveScroll,
-+              input_handler_proxy_.elastic_overscroll_controller()
++              input_handler_proxy_->elastic_overscroll_controller()
 +                  ->GetEntry(scroller_id)
 +                  ->state);
 +  }
 +
 +  void AnimateUntilZeroOrLimit(base::TimeTicks start_time, int max_frames) {
 +    for (int i = 1; i <= max_frames; ++i) {
-+      input_handler_proxy_.Animate(start_time + base::Milliseconds(i * 16));
++      input_handler_proxy_->Animate(start_time + base::Milliseconds(i * 16));
 +    }
 +  }
 +
 +  base::test::SingleThreadTaskEnvironment task_environment_;
++  base::test::ScopedFeatureList scoped_feature_list_;
 +  testing::StrictMock<ElasticMockInputHandler> mock_input_handler_;
 +  testing::StrictMock<MockInputHandlerProxyClient> mock_client_;
-+  TestInputHandlerProxy input_handler_proxy_;
++  std::unique_ptr<TestInputHandlerProxy> input_handler_proxy_;
 +};
 +
 +TEST_F(InputHandlerProxyElasticOverscrollTest,
 +       SyntheticGestureScrollEndReleasesActiveElasticOverscroll) {
-+  ASSERT_NE(nullptr, input_handler_proxy_.elastic_overscroll_controller());
++  ASSERT_NE(nullptr, input_handler_proxy_->elastic_overscroll_controller());
 +  const cc::ElementId kScrollerId(101);
 +  const base::TimeTicks t0 = base::TimeTicks() + base::Milliseconds(100);
 +  StartOverscrollOnScroller(kScrollerId, t0);
@@ -590,12 +700,13 @@ diff --git a/third_party/blink/renderer/platform/widget/input/input_handler_prox
 +  EXPECT_EQ(InputHandlerProxy::DID_HANDLE,
 +            HandleAndFlush(CreateScrollEnd(t_end, WebGestureDevice::kTouchpad,
 +                                           true)));
-+  EXPECT_FALSE(input_handler_proxy_.gesture_scroll_on_impl_thread_for_testing());
++  EXPECT_FALSE(
++      input_handler_proxy_->gesture_scroll_on_impl_thread_for_testing());
 +  ASSERT_NE(nullptr,
-+            input_handler_proxy_.elastic_overscroll_controller()->GetEntry(
++            input_handler_proxy_->elastic_overscroll_controller()->GetEntry(
 +                kScrollerId));
 +  EXPECT_EQ(ElasticOverscrollController::kStateMomentumAnimated,
-+            input_handler_proxy_.elastic_overscroll_controller()
++            input_handler_proxy_->elastic_overscroll_controller()
 +                ->GetEntry(kScrollerId)
 +                ->state);
 +
@@ -614,7 +725,7 @@ diff --git a/third_party/blink/renderer/platform/widget/input/input_handler_prox
 +
 +TEST_F(InputHandlerProxyElasticOverscrollTest,
 +       SourceMismatchedGestureScrollEndDoesNotReleaseElasticOverscroll) {
-+  ASSERT_NE(nullptr, input_handler_proxy_.elastic_overscroll_controller());
++  ASSERT_NE(nullptr, input_handler_proxy_->elastic_overscroll_controller());
 +  const cc::ElementId kScrollerId(102);
 +  const base::TimeTicks t0 = base::TimeTicks() + base::Milliseconds(100);
 +  StartOverscrollOnScroller(kScrollerId, t0);
@@ -631,9 +742,10 @@ diff --git a/third_party/blink/renderer/platform/widget/input/input_handler_prox
 +                                           WebGestureDevice::kTouchscreen,
 +                                           false)));
 +
-+  EXPECT_TRUE(input_handler_proxy_.gesture_scroll_on_impl_thread_for_testing());
++  EXPECT_TRUE(
++      input_handler_proxy_->gesture_scroll_on_impl_thread_for_testing());
 +  EXPECT_EQ(ElasticOverscrollController::kStateActiveScroll,
-+            input_handler_proxy_.elastic_overscroll_controller()
++            input_handler_proxy_->elastic_overscroll_controller()
 +                ->GetEntry(kScrollerId)
 +                ->state);
 +  EXPECT_EQ(stretch_before,
@@ -654,7 +766,7 @@ diff --git a/third_party/blink/renderer/platform/widget/input/input_handler_prox
 +
 +TEST_F(InputHandlerProxyElasticOverscrollTest,
 +       ClearedLatchOnNonRootScrollerStillReleasesTrackedElasticOverscroll) {
-+  ASSERT_NE(nullptr, input_handler_proxy_.elastic_overscroll_controller());
++  ASSERT_NE(nullptr, input_handler_proxy_->elastic_overscroll_controller());
 +  const cc::ElementId kNonRootScrollerId(203);
 +  const base::TimeTicks t0 = base::TimeTicks() + base::Milliseconds(100);
 +  StartOverscrollOnScroller(kNonRootScrollerId, t0);
@@ -670,10 +782,10 @@ diff --git a/third_party/blink/renderer/platform/widget/input/input_handler_prox
 +                                           true)));
 +
 +  ASSERT_NE(nullptr,
-+            input_handler_proxy_.elastic_overscroll_controller()->GetEntry(
++            input_handler_proxy_->elastic_overscroll_controller()->GetEntry(
 +                kNonRootScrollerId));
 +  EXPECT_EQ(ElasticOverscrollController::kStateMomentumAnimated,
-+            input_handler_proxy_.elastic_overscroll_controller()
++            input_handler_proxy_->elastic_overscroll_controller()
 +                ->GetEntry(kNonRootScrollerId)
 +                ->state);
 +
@@ -687,7 +799,7 @@ diff --git a/third_party/blink/renderer/platform/widget/input/input_handler_prox
 +
 +TEST_F(InputHandlerProxyElasticOverscrollTest,
 +       ReplacementSyntheticScrollBeginReleasesPreviousElasticOverscroll) {
-+  ASSERT_NE(nullptr, input_handler_proxy_.elastic_overscroll_controller());
++  ASSERT_NE(nullptr, input_handler_proxy_->elastic_overscroll_controller());
 +  const cc::ElementId kScrollerId(204);
 +  const base::TimeTicks t0 = base::TimeTicks() + base::Milliseconds(100);
 +  StartOverscrollOnScroller(kScrollerId, t0);
@@ -703,10 +815,10 @@ diff --git a/third_party/blink/renderer/platform/widget/input/input_handler_prox
 +            HandleAndFlush(CreateTrackpadScrollBegin(t_replace, true)));
 +
 +  ASSERT_NE(nullptr,
-+            input_handler_proxy_.elastic_overscroll_controller()->GetEntry(
++            input_handler_proxy_->elastic_overscroll_controller()->GetEntry(
 +                kScrollerId));
 +  EXPECT_EQ(ElasticOverscrollController::kStateMomentumAnimated,
-+            input_handler_proxy_.elastic_overscroll_controller()
++            input_handler_proxy_->elastic_overscroll_controller()
 +                ->GetEntry(kScrollerId)
 +                ->state);
 +
@@ -717,7 +829,7 @@ diff --git a/third_party/blink/renderer/platform/widget/input/input_handler_prox
 +
 +TEST_F(InputHandlerProxyElasticOverscrollTest,
 +       ScrollbarPointerDownTakeoverReleasesActiveElasticOverscroll) {
-+  ASSERT_NE(nullptr, input_handler_proxy_.elastic_overscroll_controller());
++  ASSERT_NE(nullptr, input_handler_proxy_->elastic_overscroll_controller());
 +  const cc::ElementId kScrollerId(205);
 +  const base::TimeTicks t0 = base::TimeTicks() + base::Milliseconds(100);
 +  StartOverscrollOnScroller(kScrollerId, t0);
@@ -747,10 +859,10 @@ diff --git a/third_party/blink/renderer/platform/widget/input/input_handler_prox
 +
 +  EXPECT_EQ(InputHandlerProxy::DID_NOT_HANDLE, HandleAndFlush(mouse_down));
 +  ASSERT_NE(nullptr,
-+            input_handler_proxy_.elastic_overscroll_controller()->GetEntry(
++            input_handler_proxy_->elastic_overscroll_controller()->GetEntry(
 +                kScrollerId));
 +  EXPECT_EQ(ElasticOverscrollController::kStateMomentumAnimated,
-+            input_handler_proxy_.elastic_overscroll_controller()
++            input_handler_proxy_->elastic_overscroll_controller()
 +                ->GetEntry(kScrollerId)
 +                ->state);
 +
@@ -761,7 +873,7 @@ diff --git a/third_party/blink/renderer/platform/widget/input/input_handler_prox
 +
 +TEST_F(InputHandlerProxyElasticOverscrollTest,
 +       SnapFlingTakeoverReleasesActiveElasticOverscroll) {
-+  ASSERT_NE(nullptr, input_handler_proxy_.elastic_overscroll_controller());
++  ASSERT_NE(nullptr, input_handler_proxy_->elastic_overscroll_controller());
 +  const cc::ElementId kScrollerId(206);
 +  const base::TimeTicks t0 = base::TimeTicks() + base::Milliseconds(100);
 +  mock_input_handler_.SetLatchedScrollerElementId(kScrollerId);
@@ -772,7 +884,7 @@ diff --git a/third_party/blink/renderer/platform/widget/input/input_handler_prox
 +  EXPECT_EQ(InputHandlerProxy::DID_HANDLE,
 +            HandleAndFlush(CreateTrackpadScrollBegin(t0)));
 +  ASSERT_EQ(ElasticOverscrollController::kStateActiveScroll,
-+            input_handler_proxy_.elastic_overscroll_controller()
++            input_handler_proxy_->elastic_overscroll_controller()
 +                ->GetEntry(kScrollerId)
 +                ->state);
 +
@@ -805,12 +917,13 @@ diff --git a/third_party/blink/renderer/platform/widget/input/input_handler_prox
 +  EXPECT_CALL(mock_input_handler_, ScrollEndForSnapFling(true)).Times(1);
 +  EXPECT_EQ(InputHandlerProxy::DROP_EVENT, HandleAndFlush(momentum_update_2));
 +
-+  EXPECT_FALSE(input_handler_proxy_.gesture_scroll_on_impl_thread_for_testing());
++  EXPECT_FALSE(
++      input_handler_proxy_->gesture_scroll_on_impl_thread_for_testing());
 +  ASSERT_NE(nullptr,
-+            input_handler_proxy_.elastic_overscroll_controller()->GetEntry(
++            input_handler_proxy_->elastic_overscroll_controller()->GetEntry(
 +                kScrollerId));
 +  EXPECT_EQ(ElasticOverscrollController::kStateInactive,
-+            input_handler_proxy_.elastic_overscroll_controller()
++            input_handler_proxy_->elastic_overscroll_controller()
 +                ->GetEntry(kScrollerId)
 +                ->state);
 +}
