@@ -90,6 +90,31 @@ pub fn test_hooks_allowed_for(scratch: bool, debug: bool, bundle_id: Option<&str
 pub fn test_hooks_allowed(scratch: bool) -> bool {
     test_hooks_allowed_for(scratch, cfg!(debug_assertions), main_bundle_id().as_deref())
 }
+
+pub fn is_dev_build_for(
+    debug: bool,
+    macos: bool,
+    bundle_id: Option<&str>,
+    release_version: Option<&str>,
+) -> bool {
+    if debug {
+        return true;
+    }
+    if macos {
+        bundle_id != Some(RELEASE_BUNDLE_ID)
+    } else {
+        release_version.is_none_or(|v| v.trim().is_empty())
+    }
+}
+
+pub fn is_dev_build() -> bool {
+    is_dev_build_for(
+        cfg!(debug_assertions),
+        cfg!(target_os = "macos"),
+        main_bundle_id().as_deref(),
+        option_env!("ARDIA_RELEASE_VERSION"),
+    )
+}
 pub const PREWARM_ENV: &str = "ARDIA_PREWARM";
 pub const APP_VERSION: &str = match option_env!("ARDIA_RELEASE_VERSION") {
     Some(version) => version,
@@ -100,11 +125,20 @@ pub fn app_version() -> &'static str {
     APP_VERSION
 }
 
+fn valid_version(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()
+        && trimmed
+            .chars()
+            .all(|c| !c.is_control() && !c.is_whitespace()))
+    .then_some(trimmed)
+}
+
 pub fn resolved_app_version(bundle_version: Option<&str>, fallback: &str) -> String {
     bundle_version
-        .map(str::trim)
-        .filter(|version| !version.is_empty())
-        .unwrap_or(fallback)
+        .and_then(valid_version)
+        .or_else(|| valid_version(fallback))
+        .unwrap_or(env!("CARGO_PKG_VERSION"))
         .to_owned()
 }
 
@@ -825,7 +859,7 @@ mod tests {
     }
 
     #[test]
-    fn resolved_app_version_prefers_bundle_version_over_crate_version() {
+    fn resolved_app_version_prefers_bundle_version_and_rejects_control_or_whitespace() {
         assert_eq!(
             resolved_app_version(Some("0.2.50-nightly.3"), "0.3.0"),
             "0.2.50-nightly.3"
@@ -834,7 +868,57 @@ mod tests {
             resolved_app_version(Some("  0.2.50-nightly.4  "), "0.3.0"),
             "0.2.50-nightly.4"
         );
+        assert_eq!(
+            resolved_app_version(Some("0.2.50\nnightly.3"), "0.3.0"),
+            "0.3.0"
+        );
+        assert_eq!(
+            resolved_app_version(Some("0.2.50\r\nX-Injected: 1"), "0.3.0"),
+            "0.3.0"
+        );
+        assert_eq!(
+            resolved_app_version(Some("0.2.50 nightly.3"), "0.3.0"),
+            "0.3.0"
+        );
+        assert_eq!(resolved_app_version(Some("\0bad"), "0.3.0"), "0.3.0");
         assert_eq!(resolved_app_version(Some("  "), "0.3.0"), "0.3.0");
         assert_eq!(resolved_app_version(None, "0.3.0"), "0.3.0");
+    }
+
+    #[test]
+    fn dev_build_gate_catches_debug_and_release_mode_dev_bundles() {
+        assert!(is_dev_build_for(
+            true,
+            true,
+            Some(RELEASE_BUNDLE_ID),
+            Some("0.2.50")
+        ));
+        assert!(is_dev_build_for(
+            false,
+            true,
+            Some(DEV_BUNDLE_ID),
+            Some("0.2.50")
+        ));
+        assert!(is_dev_build_for(
+            false,
+            true,
+            Some("com.ardia.browser.dev"),
+            Some("0.2.50")
+        ));
+        assert!(is_dev_build_for(false, true, None, Some("0.2.50")));
+        assert!(!is_dev_build_for(
+            false,
+            true,
+            Some(RELEASE_BUNDLE_ID),
+            None
+        ));
+        assert!(is_dev_build_for(false, false, None, None));
+        assert!(is_dev_build_for(false, false, None, Some("  ")));
+        assert!(!is_dev_build_for(
+            false,
+            false,
+            None,
+            Some("0.2.50-nightly.3")
+        ));
     }
 }

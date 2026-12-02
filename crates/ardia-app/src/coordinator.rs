@@ -53,9 +53,9 @@ pub struct CoordinatorConfig {
     pub favicon_dir: Option<PathBuf>,
     pub delays_new_tab_pages: bool,
     pub reads_config_at_launch: bool,
-    pub debug_build: bool,
+    pub dev_build: bool,
     pub force_release_notes: bool,
-    pub app_updated: bool,
+    pub release_notes_launch: Option<crate::app_commands::ReleaseNotesLaunch>,
     pub release_notes_page: Option<String>,
     pub app_version: Option<String>,
 }
@@ -72,9 +72,9 @@ impl Default for CoordinatorConfig {
             favicon_dir: None,
             delays_new_tab_pages: false,
             reads_config_at_launch: false,
-            debug_build: cfg!(debug_assertions),
+            dev_build: crate::cli::is_dev_build(),
             force_release_notes: false,
-            app_updated: false,
+            release_notes_launch: None,
             release_notes_page: None,
             app_version: None,
         }
@@ -372,7 +372,7 @@ pub struct AppCoordinator {
     pub(crate) launch_actions_ran: AtomicBool,
     pub(crate) launch_window_up: AtomicBool,
     pub(crate) launch_config_pending: AtomicBool,
-    app_updated: AtomicBool,
+    release_notes_launch: Mutex<Option<crate::app_commands::ReleaseNotesLaunch>>,
     pending_urls: Mutex<Vec<crate::counted::Counted<(String, Batch)>>>,
     link_batches: Mutex<crate::links::LinkBatches>,
     next_link_batch: std::sync::atomic::AtomicU64,
@@ -424,7 +424,7 @@ impl AppCoordinator {
         let feed = EngineFeed::attach(engine.as_ref(), store.clone(), shutting_down.clone());
         let backend = engine.backend();
         let reads_config_at_launch = config.reads_config_at_launch;
-        let app_updated = config.app_updated;
+        let release_notes_launch = config.release_notes_launch.clone();
         let coordinator = Arc::new_cyclic(|me: &Weak<AppCoordinator>| AppCoordinator {
             icon_disk: config.favicon_dir.clone().and_then(|dir| {
                 let me = me.clone();
@@ -466,7 +466,7 @@ impl AppCoordinator {
             launch_actions_ran: AtomicBool::new(false),
             launch_window_up: AtomicBool::new(false),
             launch_config_pending: AtomicBool::new(reads_config_at_launch),
-            app_updated: AtomicBool::new(app_updated),
+            release_notes_launch: Mutex::new(release_notes_launch),
             pending_urls: Mutex::new(Vec::new()),
             link_batches: Mutex::new(crate::links::LinkBatches::default()),
             next_link_batch: std::sync::atomic::AtomicU64::new(1),
@@ -523,14 +523,14 @@ impl AppCoordinator {
         &self.config
     }
 
-    pub fn note_app_updated(&self, updated: bool) {
-        if updated {
-            self.app_updated.store(true, Ordering::Release);
-        }
+    pub fn note_release_notes_launch(&self, plan: crate::app_commands::ReleaseNotesLaunch) {
+        *self.release_notes_launch.lock() = Some(plan);
     }
 
-    pub(crate) fn take_app_updated(&self) -> bool {
-        self.app_updated.swap(false, Ordering::AcqRel)
+    pub(crate) fn take_release_notes_launch(
+        &self,
+    ) -> Option<crate::app_commands::ReleaseNotesLaunch> {
+        self.release_notes_launch.lock().take()
     }
 
     pub fn engine(&self) -> Option<Arc<dyn BrowserEngine>> {

@@ -41,22 +41,22 @@ fn store(dir: &Path) -> &'static Store {
     })
 }
 
-pub fn load_for_launch_with_version(dir: &Path, version: &str, has_saved_session: bool) -> bool {
-    let loaded = ntp_extras::load_ntp_extras_with_update(
-        &DataDir::new(dir),
-        version,
-        has_saved_session,
-        now_ms(),
-    );
-    let _ = STORE.set(Store {
-        dir: dir.to_path_buf(),
-        extras: Mutex::new(loaded.extras),
-    });
-    loaded.updated
+pub fn inspect_for_launch_with_version(
+    dir: &Path,
+    version: &str,
+    has_saved_session: bool,
+) -> ntp_extras::InspectedNtpExtras {
+    ntp_extras::inspect_ntp_extras(&DataDir::new(dir), version, has_saved_session, now_ms())
 }
 
-pub fn load_for_launch(dir: &Path, has_saved_session: bool) -> bool {
-    load_for_launch_with_version(dir, &crate::cli::current_app_version(), has_saved_session)
+pub fn load_for_launch(dir: &Path, has_saved_session: bool) -> ntp_extras::InspectedNtpExtras {
+    let inspected =
+        inspect_for_launch_with_version(dir, &crate::cli::current_app_version(), has_saved_session);
+    let _ = STORE.set(Store {
+        dir: dir.to_path_buf(),
+        extras: Mutex::new(inspected.extras),
+    });
+    inspected
 }
 
 pub fn extras(dir: &Path) -> NtpExtras {
@@ -269,7 +269,7 @@ mod tests {
     }
 
     #[test]
-    fn launch_version_tracking_writes_bundle_version_instead_of_crate_version_once() {
+    fn launch_version_inspection_tracks_bundle_version_without_touching_global_store() {
         let dir = tempfile::tempdir().expect("dir");
         let data = DataDir::new(dir.path());
         assert!(ntp_extras::save_release_notes(
@@ -277,30 +277,30 @@ mod tests {
             &ntp_extras::ReleaseNotesDoc {
                 last_version: env!("CARGO_PKG_VERSION").to_owned(),
                 pending: None,
+                version_tracked: false,
             },
         ));
-        assert!(load_for_launch_with_version(
-            dir.path(),
-            "0.2.50-nightly.4",
-            true,
-        ));
+        let first = inspect_for_launch_with_version(dir.path(), "0.2.50-nightly.4", true);
+        assert!(first.updated);
+        assert!(first.needs_save);
+        assert!(ntp_extras::save_release_notes(&data, &first.doc));
         assert_eq!(
-            ntp_extras::load_release_notes(&data).map(|doc| doc.last_version),
-            Some("0.2.50-nightly.4".into())
+            ntp_extras::load_release_notes(&data)
+                .map(|doc| (doc.last_version, doc.version_tracked)),
+            Some(("0.2.50-nightly.4".into(), true))
         );
-        assert!(!load_for_launch_with_version(
-            dir.path(),
-            "0.2.50-nightly.4",
-            true,
-        ));
-        assert!(load_for_launch_with_version(
-            dir.path(),
-            "0.2.50-nightly.5",
-            true,
-        ));
+        let same = inspect_for_launch_with_version(dir.path(), "0.2.50-nightly.4", true);
+        assert!(!same.updated);
+        let next = inspect_for_launch_with_version(dir.path(), "0.2.50-nightly.5", true);
+        assert!(next.updated);
+        assert!(ntp_extras::save_release_notes(&data, &next.doc));
         assert_eq!(
             ntp_extras::load_release_notes(&data).map(|doc| doc.last_version),
             Some("0.2.50-nightly.5".into())
+        );
+        assert!(
+            STORE.get().is_none_or(|store| store.dir != dir.path()),
+            "isolated test inspection never binds the process-wide store to a temporary folder"
         );
     }
 }

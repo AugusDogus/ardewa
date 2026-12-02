@@ -68,11 +68,11 @@ pub struct OwnerWrites {
 }
 
 impl OwnerWrites {
-    pub fn run(self) -> bool {
+    pub fn run(self) -> crate::app_commands::ReleaseNotesLaunch {
         if self.mark_onboarding {
             crate::onboarding_doc::mark_completed_for_existing_session(&self.data_dir);
         }
-        crate::ntp_extras::load_for_launch(&self.data_dir, self.has_saved_session)
+        crate::ntp_extras::load_for_launch(&self.data_dir, self.has_saved_session).into()
     }
 }
 
@@ -613,8 +613,8 @@ pub fn hosted_coordinator(
             note_session_counts(&store);
             crate::telemetry::started(&coordinator);
             kept.push(Box::new(crate::auto_clean_up::start(&store)));
-            let app_updated = owner_writes.run();
-            coordinator.note_app_updated(app_updated);
+            let release_notes_launch = owner_writes.run();
+            coordinator.note_release_notes_launch(release_notes_launch);
             coordinator.start_plugins(&config.data_dir, config.scratch);
             kept.push(Box::new(start_ipc(&config, &coordinator)));
             kept
@@ -645,7 +645,7 @@ fn run_standalone(
     }
     crate::telemetry_events::mark_engine_started();
     let (store, onboarding, owner_writes) = open_store(&config)?;
-    let app_updated = owner_writes.run();
+    let release_notes_launch = owner_writes.run();
     crate::telemetry::start(&config.data_dir, config.scratch);
     let _usage = crate::telemetry::watch_store(&store);
     let _snapshot = crate::telemetry_snapshot::start(&store, &config.data_dir);
@@ -663,7 +663,7 @@ fn run_standalone(
             delays_new_tab_pages: true,
             reads_config_at_launch: true,
             force_release_notes: config.force_release_notes,
-            app_updated,
+            release_notes_launch: Some(release_notes_launch),
             ..CoordinatorConfig::default()
         },
     );
