@@ -57,6 +57,7 @@
 #include "ardia/linux/ac_linux_extension_views.h"
 #include "ardia/linux/ac_linux_glass.h"
 #include "ardia/linux/ac_linux_extensions.h"
+#include "ardia/linux/ac_linux_native_messaging.h"
 #include "ardia/linux/ac_linux_notifications.h"
 #include "ardia/desktop/ac_desktop_notifications_core.h"
 #include "ardia/linux/ac_linux_files.h"
@@ -328,6 +329,7 @@ extern const char* (*g_ardia_linux_window_class)(const BrowserWindowInterface*);
 extern void (*g_ardia_devtools_dock_changed)(BrowserWindowInterface* browser,
                                              content::WebContents* inspected,
                                              content::WebContents* devtools);
+extern base::FilePath (*g_ardia_native_messaging_manifest)(const std::string& host_name);
 
 extern BrowserWindowInterface* (*g_ardia_linux_companion_owner)(const BrowserWindowInterface*);
 extern bool (*g_ardia_linux_present_companion)(BrowserWindowInterface*, bool activate);
@@ -365,6 +367,16 @@ constexpr size_t kAssetLimit = 32 * 1024 * 1024;
 constexpr char kSessionName[] = "linux-session.json";
 constexpr const char* kCliControlCalls[] = {"engine.cliControlStatus", "engine.setCliControl",
                                             "engine.setCliActiveTab"};
+
+base::FilePath NativeMessagingManifest(const std::string& host_name) {
+  std::unique_ptr<base::Environment> environment = base::Environment::Create();
+  linux_native_messaging::Environment paths;
+  paths.home = environment->GetVar("HOME").value_or("");
+  paths.xdg_config_home = environment->GetVar("XDG_CONFIG_HOME").value_or("");
+  paths.chrome_config_home = environment->GetVar("CHROME_CONFIG_HOME").value_or("");
+  return base::FilePath(
+      linux_native_messaging::FindManifest(linux_native_messaging::ExtraUserDirectories(paths), host_name));
+}
 
 class ShellHostView;
 class HostMessageHandler;
@@ -9209,6 +9221,7 @@ void StartLinuxHost() {
       }
     }
   });
+  g_ardia_native_messaging_manifest = &NativeMessagingManifest;
   StartLinuxExtensions(std::move(extensions));
   ardiacore::LinuxPagePromptsDelegate prompts;
   prompts.tab_for = base::BindRepeating([](content::WebContents* contents) {

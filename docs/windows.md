@@ -596,7 +596,7 @@ desktop host sets it, which only the WebUI shell will. Guards that would change 
 links) and the `ac_linux_content_hooks.h` header
 `-media-player-pip` includes. `chromium-win-autoplay-policy.patch` stays Windows' autoplay patch and
 `-autoplay-policy` stays Linux, and so do `-window-state`, `-borderless-frame`, `-glass-compositing`,
-`-frameless-utility-windows`, `-open-urls`, `-branding`, `-wayland-cursor-fallback`,
+`-frameless-utility-windows`, `-open-urls`, `-native-messaging-hosts`, `-branding`, `-wayland-cursor-fallback`,
 `chromium-helium-branding-linux` and `chromium-ardia-linux-layer`.
 
 

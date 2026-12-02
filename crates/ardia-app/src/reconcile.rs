@@ -159,6 +159,7 @@ impl AppCoordinator {
         }
         self.take_in_strays(&state, &engine);
         self.refresh_profile_bindings(&state);
+        self.show_extension_install_notices(&state);
         self.adopt_moved_tabs(&state, &engine);
         self.close_vanished_tabs(&state, &engine);
         self.close_vanished_windows(&state, &engine);

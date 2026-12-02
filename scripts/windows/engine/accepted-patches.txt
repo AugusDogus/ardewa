@@ -60,6 +60,7 @@ chromium-window-docked-devtools.patch
 chromium-window-hosted.patch
 chromium-linux-document-close.patch
 chromium-linux-devtools-authority.patch
+chromium-extension-installed-bubble.patch
 chromium-pip-overlay-window.patch
 chromium-tab-sharing-capturer.patch
 chromium-desktop-capture-window-audio.patch

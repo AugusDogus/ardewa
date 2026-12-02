@@ -57,7 +57,7 @@ pub fn start(
     anyhow::ensure!(!is_running(), "the app already runs on this thread");
     let instance = prepare_profile(&config)?;
     #[cfg(target_os = "linux")]
-    crate::native_messaging::sync_at_launch(&config.chromium_data_dir());
+    let native_messaging = crate::native_messaging::sync_at_launch(&config.chromium_data_dir());
     crate::telemetry_events::mark_main();
     if !engine.is_started() {
         engine.run_with_args(&config.launch_options().to_args())?;
@@ -72,6 +72,12 @@ pub fn start(
         let _ = sender.unbounded_send(());
     });
     let kept = once_owned();
+    #[cfg(target_os = "linux")]
+    let kept = {
+        let mut kept = kept;
+        kept.extend(native_messaging.map(|watch| Box::new(watch) as Box<dyn std::any::Any>));
+        kept
+    };
     let installing = coordinator.clone();
     let app = app
         .with_quit_mode(gpui::QuitMode::Explicit)

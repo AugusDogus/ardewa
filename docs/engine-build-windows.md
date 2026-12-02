@@ -357,6 +357,7 @@ a Windows build needs.
 | `chromium-window-docked-devtools.patch` | applies | OS-neutral | Shared; for ArdiaCore's windows and hooks, inert until a Windows ArdiaCore uses them |
 | `chromium-window-hosted.patch` | applies | Mac and shared | Its `bridged_content_view` hunks are Mac only; counterpart in the Windows host window |
 | `chromium-window-hosted-mac.patch` | **skipped** (`series-win`) | Mac only | Changes AppKit hit testing in the Remote Cocoa content view |
+| `chromium-extension-installed-bubble.patch` | applies | OS-neutral | Keeps install confirmations anchored in the hosted Windows browser |
 | `chromium-pip-overlay-window.patch` | applies | OS-neutral | Calls `NewArdiaVideoOverlayWindow` (Dia's PiP window, in the Mac-only `chrome/browser/ardia`): on Windows `chromium-win-ardia-layer-calls-mac-only.patch` makes Chrome's own window instead |
 | `chromium-tab-sharing-capturer.patch` | applies | OS-neutral | Shared; for ArdiaCore's windows and hooks, inert until a Windows ArdiaCore uses them |
 | `chromium-desktop-capture-window-audio.patch` | applies | OS-neutral | Shared; nothing more |

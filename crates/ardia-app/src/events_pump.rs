@@ -2607,7 +2607,7 @@ impl AppCoordinator {
         self.dispatch_quietly(Action::PushToast {
             window,
             toast: Toast {
-                id: now.max(0) as u64,
+                id: ardia_ui::popovers::toast::next_toast_id(),
                 kind,
                 message,
                 action: None,

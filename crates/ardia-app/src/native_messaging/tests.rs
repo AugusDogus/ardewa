@@ -608,7 +608,10 @@ fn linux_uses_the_chromium_config_root_and_ignores_relative_roots() {
         root(None, None, Some("/home/u")),
         Some(PathBuf::from("/home/u/.config"))
     );
-    assert_eq!(root(None, Some("relative"), Some("/home/u")), None);
+    assert_eq!(
+        root(None, Some("relative"), Some("/home/u")),
+        Some(PathBuf::from("/home/u/.config"))
+    );
     assert_eq!(root(None, None, None), None);
 }
 
@@ -672,4 +675,29 @@ fn linux_sync_preserves_precedence_and_prunes_only_its_own_manifests() {
         std::fs::read(manifest_path(&dest, "com.example.manual")).unwrap(),
         b"owner"
     );
+}
+
+#[test]
+fn private_native_messaging_directory_refuses_writable_modes_and_symlink_ancestors() {
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path().canonicalize().unwrap();
+    let data = root.join("Chromium");
+    let dest = hosts_dir(&data);
+    open_private_folder(&dest).unwrap();
+    std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o770)).unwrap();
+    assert!(open_private_folder(&dest).is_err());
+    std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::rename(&data, root.join("elsewhere")).unwrap();
+    std::os::unix::fs::symlink(root.join("elsewhere"), data).unwrap();
+    assert!(open_private_folder(&dest).is_err());
+}
+
+#[test]
+fn a_long_valid_native_host_can_be_written_atomically() {
+    let scratch = tempfile::tempdir().unwrap();
+    let name = "a".repeat(240);
+    assert!(host_name_is_valid(&name));
+    let dest = manifest_path(scratch.path(), &name);
+    assert!(write_atomically(&dest, b"manifest"));
+    assert_eq!(std::fs::read(dest).unwrap(), b"manifest");
 }

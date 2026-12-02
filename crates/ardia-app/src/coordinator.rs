@@ -269,6 +269,7 @@ pub struct Bridge {
     pub password_app_asks: crate::password_app_pairing::Asks,
     pub(crate) extension_loads: HashMap<ProfileId, crate::extensions::ExtensionLoad>,
     pub extension_watched: HashSet<ProfileId>,
+    pub(crate) extension_install_notices: crate::extensions::ExtensionInstallNotices,
     pub(crate) crx_installs: Arc<AtomicUsize>,
     pub action_states: HashMap<TabId, ardia_engine::ExtensionActionStates>,
     pub action_refresh_at: Option<std::time::Instant>,

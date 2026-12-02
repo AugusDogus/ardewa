@@ -121,7 +121,7 @@ diff --git a/content/browser/renderer_host/render_widget_host_impl.cc b/content/
  #include "ui/base/clipboard/clipboard_constants.h"
  #include "ui/base/cursor/cursor.h"
  #include "ui/base/dragdrop/mojom/drag_drop_types.mojom.h"
-@@ -2226,7 +2227,7 @@
+@@ -2213,7 +2214,7 @@
        ConvertWindowPointToViewport(client_point), screen_point, operation,
        std::move(callback));
    if (frame_tree_) {
@@ -130,7 +130,7 @@ diff --git a/content/browser/renderer_host/render_widget_host_impl.cc b/content/
    }
  }
  
-@@ -2240,7 +2241,7 @@
+@@ -2224,7 +2225,7 @@
    }
    blink_frame_widget_->DragSourceSystemDragEnded();
    if (frame_tree_) {
@@ -139,7 +139,7 @@ diff --git a/content/browser/renderer_host/render_widget_host_impl.cc b/content/
    }
  }
  
-@@ -3258,6 +3259,13 @@
+@@ -3244,6 +3245,13 @@
      if (intercepted) {
        return;
      }
@@ -156,7 +156,7 @@ diff --git a/content/browser/renderer_host/render_widget_host_impl.cc b/content/
 diff --git a/content/browser/devtools/devtools_instrumentation.h b/content/browser/devtools/devtools_instrumentation.h
 --- a/content/browser/devtools/devtools_instrumentation.h
 +++ b/content/browser/devtools/devtools_instrumentation.h
-@@ -83,6 +83,7 @@
+@@ -84,6 +84,7 @@
  class NavigationThrottleRegistry;
  class RenderFrameHost;
  class RenderFrameHostImpl;
@@ -164,7 +164,7 @@ diff --git a/content/browser/devtools/devtools_instrumentation.h b/content/brows
  class RenderProcessHost;
  class SharedWorkerHost;
  class ServiceWorkerContextWrapper;
-@@ -454,7 +455,7 @@
+@@ -480,7 +481,7 @@
                         const blink::mojom::DragEventSourceInfo* event_info,
                         bool* intercepted);
  
@@ -176,7 +176,7 @@ diff --git a/content/browser/devtools/devtools_instrumentation.h b/content/brows
 diff --git a/content/browser/devtools/devtools_instrumentation.cc b/content/browser/devtools/devtools_instrumentation.cc
 --- a/content/browser/devtools/devtools_instrumentation.cc
 +++ b/content/browser/devtools/devtools_instrumentation.cc
-@@ -2184,9 +2184,9 @@
+@@ -2331,9 +2331,9 @@
                     event_info, intercepted);
  }
  
@@ -954,7 +954,7 @@ diff --git a/content/browser/devtools/protocol/input_handler.cc b/content/browse
      callback->sendSuccess();
      return;
    }
-@@ -2350,6 +2614,7 @@
+@@ -2351,6 +2615,7 @@
  
  void InputHandler::ClearInputState() {
    ardia_press_.reset();

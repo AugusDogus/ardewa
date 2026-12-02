@@ -2158,10 +2158,11 @@
    "id": "native-messaging:linux-chromium-manifests",
    "detected": false,
    "source": "other-app",
-   "guard": "Linux launch sync checks host filenames, checks that each source is a capped regular JSON manifest for the same host with an absolute executable path, keeps existing manual Ardia registrations and leaves runtime authorization to Chromium.",
+   "guard": "Linux launch sync checks host filenames, checks that each source is a capped regular JSON manifest for the same host with an absolute executable path, keeps existing manual Ardia registrations and leaves runtime authorization to Chromium. Linux opens each destination component without following symlinks and holds the private directory descriptor during writes.",
    "checks": [
     "crates/ardia-app/src/native_messaging.rs#fn sync_linux_hosts",
-    "crates/ardia-app/src/native_messaging/tests.rs#linux_sync_preserves_precedence_and_prunes_only_its_own_manifests"
+    "crates/ardia-app/src/native_messaging/tests.rs#linux_sync_preserves_precedence_and_prunes_only_its_own_manifests",
+    "crates/ardia-app/src/native_messaging/tests.rs#private_native_messaging_directory_refuses_writable_modes_and_symlink_ancestors"
    ]
   },
   {

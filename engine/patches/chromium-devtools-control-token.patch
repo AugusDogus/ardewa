@@ -640,15 +640,7 @@
    // Only allow when Input.setInterceptDrags is disabled.
    if (!intercept_drags_) {
      // If `last_mouse_move_` exists, then CDP is the currently handling mouse
-@@ -1751,7 +1789,6 @@
-   }
-   RenderWidgetHostImpl* widget_host =
-       RenderWidgetHostImpl::From(target->GetRenderWidgetHost());
--
-   RenderWidgetHostViewBase* root_view = target->GetRootView();
-   if (!root_view) {
-     root_view = target.get();
-@@ -2312,6 +2349,7 @@
+@@ -2312,6 +2350,7 @@
  }
  
  void InputHandler::ClearInputState() {
