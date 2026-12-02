@@ -2,6 +2,8 @@ import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { StyleSheet, View } from "react-native";
 import { WindowBackdrop } from "./rootBackdropUi";
 import { spaceLookSource } from "../../browser/src/lib/profileLook";
+import { pageTintFor } from "../../browser/src/lib/pageTint";
+import { usePageTint } from "../../browser/src/state/app/theme";
 import { PageThemeContext, profileTheme } from "../../browser/src/components/ui/theme";
 import { useProfileLooks } from "../../browser/src/state/profiles/hooks";
 import { useWindowId } from "../../browser/src/state/browser/hooks";
@@ -88,7 +90,8 @@ export function ProfileTint() {
   const { pages, paging } = usePagerPages(windowId);
   const host = useRef<HTMLElement | null>(null);
   usePositionVariable(windowId, host, paging);
-  const themes = useProfileLooks(pages, (profile, appDark, settings, palette) => profileTheme(profile, appDark, spaceLookSource(settings), palette, settings.adaptTextToColor));
+  const pageTint = usePageTint();
+  const themes = useProfileLooks(pages, (profile, appDark, settings, palette) => profileTheme(pageTintFor(pageTint, profile), appDark, spaceLookSource(settings), palette, settings.adaptTextToColor));
   const [crossfade] = useState(behindWindowGlassAvailable);
   const last = trackSpan(pages) - 1;
   if (!paging) return null;

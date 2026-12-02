@@ -83,7 +83,7 @@ export const SETTING_SPECS = {
   undoReopensClosedTab: flag(false, SYNCED),
   warnBeforeMovingTabsToProfile: flag(true, SYNCED),
   shareTabsAcrossWindows: flag(false),
-  extendWebsiteColor: flag(true, SYNCED),
+  extendWebsiteColor: flag(true, SYNCED), windowFollowsPage: flag(false, SYNCED),
   cmdClickCreatesTabGroup: flag(false, SYNCED),
   optShiftClickOpensInGroup: flag(true, SYNCED),
   peekModifier: oneOf(["alt", "shift", "off"], "shift", SYNCED),

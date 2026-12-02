@@ -41,6 +41,11 @@ export const appearanceRows = {
           title: "Extend website color into tab bar",
           keywords: ["theme color", "tint", "colour"],
         },
+        windowFollowsPage: {
+          title: "Tint the window with each page's color",
+          description: "The sidebar and window take the color of the page you're on, and change as you switch tabs.",
+          keywords: ["magic", "page color", "website color", "tint", "colour", "theme", "dew", "adaptive", "follow page"],
+        },
         selectedTabGlow: {
           title: "Glow around the selected tab",
           description: "Full is Dia's.",

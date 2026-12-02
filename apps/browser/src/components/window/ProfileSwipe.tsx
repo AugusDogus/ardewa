@@ -3,6 +3,8 @@ import { SwipeArea, type SwipeAreaHandle, type SwipeEvent, WindowBackdrop } from
 import { useEffect, useMemo, useRef, type ReactNode } from "react";
 import { Animated, StyleSheet, View, type StyleProp, type ViewStyle } from "react-native";
 import { spaceLookSource } from "../../lib/profileLook";
+import { pageTintFor } from "../../lib/pageTint";
+import { usePageTint } from "../../state/app/theme";
 import { profileTheme } from "../ui/theme";
 import { currentWindow } from "../../state/browser/current";
 import { useProfileLooks } from "../../state/profiles/hooks";
@@ -67,7 +69,8 @@ export function ProfileTint() {
   const windowId = useWindowId();
   const { pages, paging, pager } = usePagerPages(windowId);
   useNativePagerPosition(windowId);
-  const themes = useProfileLooks(pages, (profile, appDark, settings, palette) => profileTheme(profile, appDark, spaceLookSource(settings), palette, settings.adaptTextToColor));
+  const pageTint = usePageTint();
+  const themes = useProfileLooks(pages, (profile, appDark, settings, palette) => profileTheme(pageTintFor(pageTint, profile), appDark, spaceLookSource(settings), palette, settings.adaptTextToColor));
   const opacities = useMemo(
     () => pages.map((page, k) => (k === 0 ? 1 : pager.pos.interpolate({ inputRange: [pages[k - 1]!.slot, page.slot], outputRange: [0, 1], extrapolate: "clamp" }))),
     [pages, pager],

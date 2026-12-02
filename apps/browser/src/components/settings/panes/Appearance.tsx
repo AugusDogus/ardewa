@@ -136,6 +136,7 @@ function LookSection() {
           <GlassTintRow anchor="appearance.glassTint" />
           <SettingToggle anchor="appearance.elementOutlines" />
           <SettingToggle anchor="appearance.extendWebsiteColor" />
+          <SettingToggle anchor="appearance.windowFollowsPage" />
           <Row anchor="appearance.selectedTabGlow">
             <PopUp value={glow} options={GLOWS} onChange={(v) => updateSettings({ selectedTabGlow: v })} minWidth={120} />
           </Row>

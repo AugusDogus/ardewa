@@ -1,6 +1,7 @@
 import { useMemo, type ReactNode } from "react";
 import { spaceLookSource } from "../../lib/profileLook";
-import { useGlassSettings, useScopedLook } from "../../state/app/theme";
+import { useGlassSettings, usePageTint, useScopedLook } from "../../state/app/theme";
+import { pageTintFor } from "../../lib/pageTint";
 import { isIncognitoProfile } from "../../state/browser/model";
 import { useProfileLook } from "../../state/profiles/hooks";
 import { GlassLookContext, liquidGlass } from "../ui/Glass";
@@ -10,7 +11,8 @@ import { PageThemeContext, scopedTheme, ThemeContext, type Theme } from "../ui/t
 
 export function ThemeScope({ page = false, children }: { page?: boolean; children: ReactNode }) {
   const Scope = page ? PageThemeContext : ThemeContext;
-  const theme = useScopedLook(scopedTheme);
+  const pageTint = usePageTint();
+  const theme = useScopedLook((incognito, profile, appDark, source, palette) => scopedTheme(incognito, pageTintFor(pageTint, profile), appDark, source, palette));
   const { glass, tint } = useGlassSettings();
   const look = useMemo(() => ({ controls: liquidGlass && glass, panes: liquidGlass && glass, tint }), [glass, tint]);
   const row = useToolbarRow();
