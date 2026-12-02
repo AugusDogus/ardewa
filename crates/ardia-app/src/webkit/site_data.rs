@@ -3094,17 +3094,18 @@ mod tests {
             }
 
             let (resume, suspended) = futures::channel::oneshot::channel();
-            let now_in_storage = Rc::new(std::cell::Cell::new(false));
-            let began_storage = now_in_storage.clone();
+            let waiting_for = Rc::new(std::cell::Cell::new(None));
+            let reached_wait = waiting_for.clone();
             let during_storage = matches!(timing, DepartedDuringStorage);
             WEBKIT_READ_FIXTURE.with(|fixture| {
                 fixture.replace(Some(Box::new(move |completed| {
                     async move {
                         if during_storage {
                             completed();
-                            began_storage.set(true);
+                            reached_wait.set(Some("storage"));
                             suspended.await.unwrap();
                         } else {
+                            reached_wait.set(Some("cookies"));
                             suspended.await.unwrap();
                             completed();
                         }
@@ -3117,7 +3118,8 @@ mod tests {
                 app.carry_site(profile.clone(), site.to_owned(), PageEngine::Chromium, None);
             let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
             assert!(carry.as_mut().poll(&mut cx).is_pending(), "{timing:?}");
-            assert_eq!(now_in_storage.get(), during_storage, "{timing:?}");
+            let expected_wait = if during_storage { "storage" } else { "cookies" };
+            assert_eq!(waiting_for.get(), Some(expected_wait), "{timing:?}");
             match timing {
                 DepartedDuringStorage | DepartedDuringCookies => app.leave_webkit_site(&tab),
                 ReturnedFromAnotherOrigin => {

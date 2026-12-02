@@ -840,7 +840,7 @@ pub fn list_in_motion(c: &Chrome) -> bool {
     let window = c.window.id.as_str();
     drag::live_drag(window).is_some()
         || drag_motion::busy(window)
-        || crate::sidebar::strip_drag::incoming(&c.window.id).is_some()
+        || crate::sidebar::strip_drag::incoming(&c.window.id, &c.state.focus_order).is_some()
         || crate::sidebar::pager::paging(window)
 }
 

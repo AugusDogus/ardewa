@@ -3158,7 +3158,8 @@ fn strip_items(c: &Chrome, frame: &StripFrame) -> AnyElement {
     });
     let dragging_in =
         crate::sidebar::strip_drag::external(&c.window.id).map(|(x, y)| (x - frame.origin, y));
-    let incoming = crate::sidebar::strip_drag::incoming(&c.window.id)
+    let state = c.host.store().snapshot();
+    let incoming = crate::sidebar::strip_drag::incoming(&c.window.id, &state.focus_order)
         .map(|(x, y)| (x - frame.origin, y))
         .or(dragging_in);
     let insert = incoming.and_then(|(x, y)| {

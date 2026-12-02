@@ -222,9 +222,9 @@ fn pin_drops_keep_the_original_tab_in_its_own_window(cx: &mut TestAppContext) {
         let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
         press_and_lift(&mut visual, from);
         hover(&mut visual, at);
-        let covered_preview = other_window
-            .as_ref()
-            .and_then(crate::sidebar::strip_drag::incoming);
+        let covered_preview = other_window.as_ref().and_then(|window| {
+            crate::sidebar::strip_drag::incoming(window, &browser.state().focus_order)
+        });
         release(&mut visual, at);
         let state = browser.state();
         let dropped = state.tab(tab.as_str()).expect("released tab still exists");

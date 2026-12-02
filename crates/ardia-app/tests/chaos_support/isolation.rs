@@ -295,10 +295,15 @@ fn overlapping_drops_follow_window_focus_and_keep_the_source() {
             window: front.clone(),
         });
         strip_drag::moved(&a, &tab, (300.0, 10.0));
-        if !visible {
-            assert!(strip_drag::incoming(&b).is_none());
-            assert!(strip_drag::incoming(&c).is_some());
-        }
+        let state = fixture.state();
+        assert_eq!(
+            strip_drag::incoming(&b, &state.focus_order).is_some(),
+            target == &b
+        );
+        assert_eq!(
+            strip_drag::incoming(&c, &state.focus_order).is_some(),
+            target == &c
+        );
         let Some(Release::Across(landing)) = strip_drag::release(&a, &fixture.state().focus_order)
         else {
             panic!("drop missed both destination windows");

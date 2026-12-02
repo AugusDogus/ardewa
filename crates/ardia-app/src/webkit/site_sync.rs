@@ -144,10 +144,15 @@ fn background_carry_enabled(settings: &Settings) -> bool {
 
 type WebKitVisit = (String, String);
 
+struct ProvisionalVisit {
+    visit: WebKitVisit,
+    reconciled: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct WebKitVisits {
     current: HashMap<TabId, WebKitVisit>,
-    provisional_visits: HashMap<TabId, WebKitVisit>,
+    provisional_visits: HashMap<TabId, ProvisionalVisit>,
     recent: HashMap<WebKitVisit, Instant>,
     checked: HashMap<WebKitVisit, u64>,
     next_grant: u64,
@@ -161,7 +166,7 @@ impl WebKitVisits {
         let retained: HashSet<_> = self
             .current
             .values()
-            .chain(self.provisional_visits.values())
+            .chain(self.provisional_visits.values().map(|load| &load.visit))
             .chain(self.recent.keys())
             .collect();
         self.checked.retain(|visit, _| retained.contains(visit));
@@ -176,14 +181,25 @@ impl WebKitVisits {
             self.recent.insert(previous, now);
         }
         if let Some(next) = next {
-            if self.recent.remove(&next).is_some()
-                && !self.current.values().any(|visit| visit == &next)
-            {
-                self.checked.remove(&next);
-                *self.revisions.entry(next.0.clone()).or_default() += 1;
-            }
-            if self.provisional_visits.get(tab) == Some(&next) {
-                self.provisional_visits.remove(tab);
+            let provisional = self
+                .provisional_visits
+                .get(tab)
+                .is_some_and(|load| load.visit == next)
+                .then(|| self.provisional_visits.remove(tab))
+                .flatten();
+            let returning = self.recent.remove(&next).is_some();
+            if !self.current.values().any(|visit| visit == &next) {
+                if returning {
+                    *self.revisions.entry(next.0.clone()).or_default() += 1;
+                }
+                if provisional.is_some_and(|load| load.reconciled) {
+                    if let Some(grant) = self.checked.get_mut(&next) {
+                        self.next_grant += 1;
+                        *grant = self.next_grant;
+                    }
+                } else {
+                    self.checked.remove(&next);
+                }
             }
             self.current.insert(tab.clone(), next);
         }
@@ -197,7 +213,13 @@ impl WebKitVisits {
             self.recent.remove(&visit);
         }
         if let Some(tab) = tab {
-            self.provisional_visits.insert(tab.clone(), visit);
+            self.provisional_visits.insert(
+                tab.clone(),
+                ProvisionalVisit {
+                    visit,
+                    reconciled: false,
+                },
+            );
         }
         self.prune_checked(now);
     }
@@ -215,12 +237,18 @@ impl WebKitVisits {
     fn record_checked(&mut self, profile: &str, origins: Vec<String>, revision: u64, now: Instant) {
         if revision == self.revision(profile) {
             for origin in origins {
-                self.checked
-                    .entry((profile.to_owned(), origin))
-                    .or_insert_with(|| {
-                        self.next_grant += 1;
-                        self.next_grant
-                    });
+                let visit = (profile.to_owned(), origin);
+                for load in self
+                    .provisional_visits
+                    .values_mut()
+                    .filter(|load| load.visit == visit)
+                {
+                    load.reconciled = true;
+                }
+                self.checked.entry(visit).or_insert_with(|| {
+                    self.next_grant += 1;
+                    self.next_grant
+                });
             }
             self.prune_checked(now);
         }
@@ -1095,6 +1123,30 @@ mod tests {
             "name": name, "value": value, "domain": domain, "path": "/", "expires": 1_900_000_000.0
         }))
         .expect("cookie")
+    }
+
+    #[test]
+    fn a_reconciled_provisional_commit_starts_a_new_grant_after_the_last_tab_leaves() {
+        let mut visits = WebKitVisits::default();
+        let active = TabId::new("active");
+        let loading = TabId::new("loading");
+        let profile = "personal";
+        let origin = "https://a.test";
+        let visit = (profile.into(), origin.into());
+        let now = Instant::now();
+        visits.note(&active, Some(visit.clone()), now);
+        visits.record_checked(profile, vec![origin.into()], visits.revision(profile), now);
+        let old_grants = visits.active_origins(profile);
+        assert!(old_grants.contains_key(origin));
+        visits.begin_load(Some(&loading), profile, origin, now);
+        visits.record_checked(profile, vec![origin.into()], visits.revision(profile), now);
+        visits.note(&active, None, now);
+        visits.note(&loading, Some(visit), now);
+        let current = visits.active_origins(profile);
+        assert!(current.contains_key(origin));
+        let mut stale = old_grants;
+        retain_unchanged_grants(&mut stale, &current);
+        assert!(stale.is_empty());
     }
 
     #[test]

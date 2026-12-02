@@ -876,12 +876,12 @@ fn over<'a>(c: &'a CrossDrag, point: (f32, f32), order: &[WindowId]) -> Option<&
         })
 }
 
-pub fn incoming(window: &WindowId) -> Option<(f32, f32)> {
+pub fn incoming(window: &WindowId, focus_order: &[WindowId]) -> Option<(f32, f32)> {
     with(|c| {
         let point = c.point?;
         if c.from.as_ref() == Some(window)
             || c.tab.is_none()
-            || over(c, point, &c.window_order) != Some(window)
+            || over(c, point, focus_order) != Some(window)
         {
             return None;
         }
@@ -1045,17 +1045,17 @@ mod tests {
         );
         let tab = TabId::new("t");
         moved(&a, &tab, (100.0, 20.0));
-        assert_eq!(incoming(&b), None);
+        assert_eq!(incoming(&b, &[]), None);
         assert!(moved(&a, &tab, (700.0, 20.0)));
-        assert_eq!(incoming(&b), Some((100.0, 20.0)));
-        assert_eq!(incoming(&a), None);
+        assert_eq!(incoming(&b, &[]), Some((100.0, 20.0)));
+        assert_eq!(incoming(&a, &[]), None);
         set_insert(&b, Some(2));
         let landing = match release(&a, &[]) {
             Some(Release::Across(l)) => l.index.map(|i| (l.tab, l.window, i)),
             _ => None,
         };
         assert_eq!(landing, Some((tab, b.clone(), 2)));
-        assert_eq!(incoming(&b), None);
+        assert_eq!(incoming(&b, &[]), None);
     }
 
     #[test]
@@ -1076,7 +1076,7 @@ mod tests {
         let tab = TabId::new("moving");
         let results = [(&a, &b), (&b, &a)].map(|(source, other)| {
             moved(source, &tab, (90.0, 120.0));
-            let preview = incoming(other);
+            let preview = incoming(other, &[]);
             (release(source, &[]), preview)
         });
         assert!(

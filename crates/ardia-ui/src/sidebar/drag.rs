@@ -1590,7 +1590,8 @@ pub fn incoming_before(rows: &[(TabId, f32)], y: f32, row_height: f32) -> Incomi
 }
 
 pub fn incoming(c: &Chrome) -> Option<Incoming> {
-    let (_, y) = crate::sidebar::strip_drag::incoming(&c.window.id)?;
+    let state = c.host.store().snapshot();
+    let (_, y) = crate::sidebar::strip_drag::incoming(&c.window.id, &state.focus_order)?;
     let drops = DropContext::new(c);
     let window = c.window.id.as_str();
     let rows: Vec<(TabId, f32)> = drops
