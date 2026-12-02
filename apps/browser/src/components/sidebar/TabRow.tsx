@@ -44,6 +44,7 @@ import { entryKey } from "../../state/sidebar/entryKey";
 import type { RowSection } from "./dragModel";
 import type { SplitDropSide } from "../../state/drag/drops";
 import { buttonMotion, usePressScaleMotion } from "../ui/motion";
+import { AgentRowMark } from "../agents/AgentRowMark";
 
 export const TabRowItem = memo(function TabRowItem({
   tabId,
@@ -197,6 +198,7 @@ export const TabRow = memo(function TabRow({
               ) : null}
             </RowCloseSlot>
             </>, rowSurfaceFrame(textOnly ? TAB_ROW.contentLeft - TAB_ROW.titleGap : TAB_ROW.contentLeft))}
+          <AgentRowMark tabId={tabId} />
         </>
       ) })}
       {preview.values ? <SplitPreview panes={SINGLE(tabId)} values={preview.values} rowActive={active && !quiet} /> : null}

@@ -21,6 +21,7 @@ import { INCOGNITO_ICON } from "../ntp/IncognitoHeading";
 import { rowPitch, ROWS_PER_FRAME, type SidebarGeometry } from "./pageLayout";
 import { NewTabRow } from "./NewTabRow";
 import { CleanUpUpsell } from "./CleanUpUpsell";
+import { AgentsSection } from "../agents/AgentsSection";
 import { PluginSidebarViews } from "../plugins/PluginSidebarViews";
 import { PLUGIN_CHROME, usePluginChrome } from "../../state/plugins/chrome";
 import { sidebarTokens, TAB_ROW } from "./tokens";
@@ -124,6 +125,7 @@ export function PageRows({ windowId, profileId, current, rows, lazy, offScreen, 
             pinned={pinnedSection ? { collapsed, open: pinnedFold.open } : null}
           />
         ) : null}
+        {offScreen ? null : <AgentsSection profileId={profileId} />}
         <View
           ref={(v) => {
             controller?.regions.set("list", v);

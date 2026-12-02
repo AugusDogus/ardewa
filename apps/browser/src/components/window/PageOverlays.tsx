@@ -2,6 +2,7 @@ import { useEffect } from "react";
 import { Animated, StyleSheet, type ViewStyle } from "react-native";
 import { ENGINE_OFFER_WIDTH, EngineOfferPrompt } from "../site/EnginePrompt";
 import { ControlPill } from "./ControlPill";
+import { AgentPageGlow } from "../agents/AgentPageGlow";
 import { LoadingPill } from "./LoadingPill";
 import { NewTabNotice } from "./NewTabNotice";
 import { FindBar } from "../find/FindBar";
@@ -74,6 +75,7 @@ export function PageOverlays({
   useEffect(startPopoverEscape, []);
   return (
     <>
+      {!newTabShown && <AgentPageGlow tabId={tabId} corner={geometry.cardRadius} topCorner={toolbar ? 0 : geometry.cardRadius} />}
       {has("find") && <FindBar tabId={tabId} />}
       {has("status") && (
         <Animated.View pointerEvents="none" style={[StyleSheet.absoluteFill, statusStyle]}>

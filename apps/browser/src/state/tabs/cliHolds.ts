@@ -3,7 +3,7 @@ export const CLI_HOLD_MAX_S = 300;
 export const CLI_HOLD_MAX_TABS = 32;
 const CLI_HOLD_MAX_SESSIONS = 4;
 
-type Lease = { tabs: ReadonlySet<string>; until: number; ends: ReturnType<typeof setTimeout> | null; connection: number | null; live: boolean };
+type Lease = { session: string; tabs: ReadonlySet<string>; until: number; ends: ReturnType<typeof setTimeout> | null; connection: number | null; live: boolean };
 
 export type CliHoldOptions = { connection?: number; live?: boolean };
 
@@ -66,10 +66,10 @@ export function holdForCli(session: string, tabIds: readonly string[], seconds =
   const tabs = new Set(tabIds.slice(0, CLI_HOLD_MAX_TABS));
   const live = options.live === true;
   drop(key);
-  if (tabs.size > 0 && connection !== null) leases.set(key, { tabs, until: Infinity, ends: null, connection, live });
+  if (tabs.size > 0 && connection !== null) leases.set(key, { session, tabs, until: Infinity, ends: null, connection, live });
   else if (tabs.size > 0) {
     const ms = Math.min(Math.max(seconds, 1), CLI_HOLD_MAX_S) * 1000;
-    leases.set(key, { tabs, until: now + ms, ends: setTimeout(() => endWhenDue(key), ms), connection: null, live });
+    leases.set(key, { session, tabs, until: now + ms, ends: setTimeout(() => endWhenDue(key), ms), connection: null, live });
   }
   changed();
   return { started: [...tabs].filter((id) => !before.has(id)), liveStarted: live ? [...tabs].filter((id) => !wasLive.has(id)) : [] };
@@ -119,6 +119,20 @@ export function cliHoldsLeft(wallNow = Date.now()): { tabId: string; until: numb
     }
   }
   return [...left].map(([tabId, { ms, live }]) => ({ tabId, until: wallNow + ms, live }));
+}
+
+export type CliHoldSession = { session: string; tabs: string[]; live: boolean };
+
+export function cliHoldSessions(): CliHoldSession[] {
+  const now = clock();
+  const sessions = new Map<string, CliHoldSession>();
+  for (const lease of leases.values()) {
+    if (lease.until <= now) continue;
+    const had = sessions.get(lease.session);
+    if (!had) sessions.set(lease.session, { session: lease.session, tabs: [...lease.tabs], live: lease.live });
+    else sessions.set(lease.session, { session: lease.session, tabs: [...new Set([...had.tabs, ...lease.tabs])], live: had.live || lease.live });
+  }
+  return [...sessions.values()];
 }
 
 export const cliHoldsTethered = (): boolean => [...leases.values()].some((lease) => lease.connection !== null);
