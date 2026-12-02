@@ -8,7 +8,9 @@ use oo7::zbus;
 use oo7::zbus::zvariant::Value;
 use parking_lot::Mutex;
 
-use super::{NotificationResponse, Notifier, PostDone, PostReport, Responder, RichNotification};
+use super::{
+    IconPosted, NotificationResponse, Notifier, PostDone, PostReport, Responder, RichNotification,
+};
 
 pub const DESTINATION: &str = "org.freedesktop.Notifications";
 pub const PATH: &str = "/org/freedesktop/Notifications";
@@ -17,6 +19,7 @@ pub const MAX_TRACKED: usize = 64;
 pub const MAX_EARLY: usize = 16;
 pub const MAX_TITLE_BYTES: usize = 1024;
 pub const MAX_BODY_BYTES: usize = 4096;
+const MAX_PENDING: usize = 16;
 const CLOSED_BY_USER: u32 = 2;
 const CALL_WAIT: Duration = Duration::from_secs(5);
 const LISTENER_WAIT: Duration = Duration::from_secs(2);
@@ -226,7 +229,7 @@ impl Job {
 
 pub struct DesktopNotifications {
     shared: Arc<Shared>,
-    jobs: Mutex<Option<mpsc::Sender<crate::counted::Counted<Job>>>>,
+    jobs: Mutex<Option<mpsc::SyncSender<crate::counted::Counted<Job>>>>,
 }
 
 impl Default for DesktopNotifications {
@@ -257,7 +260,7 @@ async fn close(connection: &zbus::Connection, owner: &str, server: u32) -> zbus:
         .map(|_| ())
 }
 
-async fn service_owner(connection: &zbus::Connection) -> Option<String> {
+async fn service_owner(connection: &zbus::Connection) -> zbus::Result<Option<String>> {
     let reply = connection
         .call_method(
             Some("org.freedesktop.DBus"),
@@ -266,12 +269,19 @@ async fn service_owner(connection: &zbus::Connection) -> Option<String> {
             "GetNameOwner",
             &(DESTINATION,),
         )
-        .await
-        .ok()?;
-    reply.body().deserialize::<String>().ok()
+        .await;
+    match reply {
+        Ok(reply) => reply.body().deserialize::<String>().map(Some),
+        Err(zbus::Error::MethodError(name, _, _))
+            if name.as_str() == "org.freedesktop.DBus.Error.NameHasNoOwner" =>
+        {
+            Ok(None)
+        }
+        Err(problem) => Err(problem),
+    }
 }
 
-async fn activate_service(connection: &zbus::Connection) -> Option<String> {
+async fn activate_service(connection: &zbus::Connection) -> zbus::Result<Option<String>> {
     connection
         .call_method(
             Some("org.freedesktop.DBus"),
@@ -280,8 +290,7 @@ async fn activate_service(connection: &zbus::Connection) -> Option<String> {
             "StartServiceByName",
             &(DESTINATION, 0u32),
         )
-        .await
-        .ok()?;
+        .await?;
     service_owner(connection).await
 }
 
@@ -360,21 +369,25 @@ async fn markup_capable(connection: &zbus::Connection, owner: &str) -> bool {
         .is_ok_and(|capabilities| capabilities.iter().any(|c| c == "body-markup"))
 }
 
-fn current_service(shared: &Arc<Shared>, connection: &zbus::Connection, activate: bool) -> Service {
+fn current_service(
+    shared: &Arc<Shared>,
+    connection: &zbus::Connection,
+    activate: bool,
+) -> zbus::Result<Service> {
     let owner = run(async {
-        let mut owner = service_owner(connection).await;
+        let owner = service_owner(connection).await?;
         if owner.is_none() && activate {
-            owner = activate_service(connection).await;
+            activate_service(connection).await
+        } else {
+            Ok(owner)
         }
-        Ok(owner)
-    })
-    .unwrap_or(None);
+    })?;
     shared.adopt(owner.clone());
     if let Some(markup) = shared.service.lock().markup {
-        return Service {
+        return Ok(Service {
             owner,
             markup: Some(markup),
-        };
+        });
     }
     let markup = owner.as_deref().is_some_and(|owner| {
         run(async { Ok(markup_capable(connection, owner).await) }).unwrap_or(false)
@@ -383,18 +396,18 @@ fn current_service(shared: &Arc<Shared>, connection: &zbus::Connection, activate
     if known.owner == owner {
         known.markup = Some(markup);
     }
-    Service {
+    Ok(Service {
         owner,
         markup: Some(markup),
-    }
+    })
 }
 
 fn show(
     shared: &Arc<Shared>,
     connection: &zbus::Connection,
     note: &RichNotification,
-) -> zbus::Result<()> {
-    let service = current_service(shared, connection, true);
+) -> zbus::Result<IconPosted> {
+    let service = current_service(shared, connection, true)?;
     let owner = service.owner.as_deref().ok_or_else(|| {
         zbus::Error::Failure("no desktop notification service owns the bus name".into())
     })?;
@@ -404,12 +417,7 @@ fn show(
     } else {
         shown_body(note)
     };
-    let icon = note
-        .icon
-        .as_ref()
-        .and_then(|path| path.to_str())
-        .unwrap_or("ardia")
-        .to_owned();
+    let icon = note.icon.as_deref().and_then(std::path::Path::to_str);
     let mut hints: HashMap<&str, Value<'_>> = HashMap::new();
     hints.insert("desktop-entry", Value::from("ardia"));
     if note.silent {
@@ -430,7 +438,7 @@ fn show(
                 &(
                     "Ardia",
                     replaces,
-                    icon.as_str(),
+                    icon.unwrap_or("ardia"),
                     summary.as_str(),
                     body.as_str(),
                     vec!["default", "Open"],
@@ -454,11 +462,21 @@ fn show(
     for old in added.evicted {
         let _ = run(close(connection, owner, old));
     }
-    Ok(())
+    Ok(if icon.is_some() {
+        IconPosted::Attached
+    } else {
+        IconPosted::None
+    })
 }
 
 fn remove(shared: &Arc<Shared>, connection: &zbus::Connection, ids: &[String]) {
-    let service = current_service(shared, connection, false);
+    let service = match current_service(shared, connection, false) {
+        Ok(service) => service,
+        Err(problem) => {
+            log::warn!("[notifications] the desktop service isn't reachable: {problem}");
+            return;
+        }
+    };
     let Some(owner) = service.owner.as_deref() else {
         return;
     };
@@ -474,6 +492,10 @@ fn work(shared: Arc<Shared>, jobs: mpsc::Receiver<crate::counted::Counted<Job>>)
     let mut connection: Option<zbus::Connection> = None;
     for job in jobs {
         job.run(|job| {
+            if connection.as_ref().is_some_and(zbus::Connection::is_closed) {
+                connection = None;
+                shared.adopt(None);
+            }
             if connection.is_none() {
                 connection = run(bus_of(shared.bus.as_deref()))
                     .inspect_err(|problem| {
@@ -492,13 +514,11 @@ fn work(shared: Arc<Shared>, jobs: mpsc::Receiver<crate::counted::Counted<Job>>)
                     };
                     if let Err(problem) = &shown {
                         log::warn!("[notifications] a notification wasn't shown: {problem}");
-                        if let Some(connection) = connection.take() {
-                            let _ = run(connection.close());
-                        }
                     }
                     if let Some(done) = done {
                         done(PostReport {
                             failed: shown.is_err(),
+                            icon: shown.unwrap_or_default(),
                             ..PostReport::default()
                         });
                     }
@@ -532,7 +552,7 @@ impl DesktopNotifications {
     fn send(&self, job: Job) {
         let mut jobs = self.jobs.lock();
         if jobs.is_none() {
-            let (sender, receiver) = mpsc::channel();
+            let (sender, receiver) = mpsc::sync_channel(MAX_PENDING);
             let shared = self.shared.clone();
             let started = crate::counted::thread_under(
                 "ardia-notifications-worker",
@@ -548,11 +568,17 @@ impl DesktopNotifications {
             *jobs = Some(sender);
         }
         if let Some(sender) = jobs.as_ref()
-            && let Err(problem) = sender.send(crate::counted::Counted::new(job))
+            && let Err(problem) = sender.try_send(crate::counted::Counted::new(job))
         {
-            *jobs = None;
+            let rejected = match problem {
+                mpsc::TrySendError::Full(rejected) => rejected,
+                mpsc::TrySendError::Disconnected(rejected) => {
+                    *jobs = None;
+                    rejected
+                }
+            };
             drop(jobs);
-            problem.0.into_inner().fail();
+            rejected.into_inner().fail();
         }
     }
 }
@@ -702,6 +728,7 @@ mod tests {
             summary: String,
             body: String,
             replaces: u32,
+            icon: String,
         },
         Close(u32),
     }
@@ -753,6 +780,7 @@ mod tests {
                 let _ = ready.send(());
                 let mut stream = zbus::MessageStream::from(&connection);
                 let mut next = 41u32;
+                let mut deferred = None;
                 while let Some(message) = stream.next().await {
                     let Ok(message) = message else { continue };
                     let header = message.header();
@@ -761,15 +789,33 @@ mod tests {
                     }
                     match header.member().map(|m| m.as_str().to_owned()).as_deref() {
                         Some("Notify") => {
-                            let (_, replaces, _, summary, body, _, _, _): NotifyCall =
+                            let (_, replaces, icon, summary, body, _, _, _): NotifyCall =
                                 message.body().deserialize()?;
-                            next += 1;
+                            let hold_click = summary == "Wait for click";
+                            let fail = summary == "Failed post";
                             let _ = heard.send(Heard::Notify {
                                 summary,
                                 body,
                                 replaces,
+                                icon,
                             });
+                            if fail {
+                                connection
+                                    .reply_error(
+                                        &header,
+                                        "org.freedesktop.Notifications.Failed",
+                                        &("post failed",),
+                                    )
+                                    .await?;
+                                continue;
+                            }
+                            next += 1;
                             connection.reply(&header, &(next,)).await?;
+                            if hold_click {
+                                deferred =
+                                    Some((header.sender().map(|name| name.to_owned()), next));
+                                continue;
+                            }
                             let action = if next == 42 { "default" } else { "other" };
                             connection
                                 .emit_signal(
@@ -789,6 +835,20 @@ mod tests {
                         Some("GetCapabilities") => {
                             connection.reply(&header, &(vec!["body"],)).await?;
                         }
+                        Some("ClickDeferred") => {
+                            if let Some((recipient, server)) = deferred.take() {
+                                let _ = connection
+                                    .emit_signal(
+                                        recipient,
+                                        PATH,
+                                        INTERFACE,
+                                        "ActionInvoked",
+                                        &(server, "default"),
+                                    )
+                                    .await;
+                            }
+                            connection.reply(&header, &()).await?;
+                        }
                         Some("Quit") => {
                             connection.release_name(DESTINATION).await?;
                             connection.reply(&header, &()).await?;
@@ -805,15 +865,15 @@ mod tests {
         went
     }
 
-    fn quit_service(address: &str) {
+    fn call_fake_service(address: &str, method: &str) {
         async_io::block_on(async {
             let connection = zbus::connection::Builder::address(address)?.build().await?;
             connection
-                .call_method(Some(DESTINATION), PATH, Some(INTERFACE), "Quit", &())
+                .call_method(Some(DESTINATION), PATH, Some(INTERFACE), method, &())
                 .await?;
             zbus::Result::Ok(())
         })
-        .expect("the fake service quits");
+        .expect("the fake service answers");
     }
 
     #[test]
@@ -840,7 +900,7 @@ mod tests {
             Heard::Notify { .. }
         ));
         assert_eq!(clicks.recv_timeout(wait).expect("first click").id, "before");
-        quit_service(&bus.address);
+        call_fake_service(&bus.address, "Quit");
         first
             .recv_timeout(wait)
             .expect("the first service leaves the bus");
@@ -865,6 +925,79 @@ mod tests {
     }
 
     #[test]
+    fn a_full_queue_fails_a_post_and_accepts_another_when_drained() {
+        let notifier = DesktopNotifications::default();
+        let (jobs, pending) = mpsc::sync_channel(1);
+        *notifier.jobs.lock() = Some(jobs);
+        notifier.post_rich(&note("queued"));
+
+        let (posted, posts) = mpsc::channel();
+        notifier.post_rich_reporting(
+            &note("overflow"),
+            Box::new(move |report| posted.send(report).unwrap()),
+        );
+        assert!(posts.try_recv().unwrap().failed);
+        assert!(matches!(
+            pending.try_recv().unwrap().into_inner(),
+            Job::Show(note, _) if note.id == "queued"
+        ));
+        notifier.post_rich(&note("accepted"));
+        assert!(matches!(
+            pending.try_recv().unwrap().into_inner(),
+            Job::Show(note, _) if note.id == "accepted"
+        ));
+    }
+
+    #[test]
+    fn a_failed_post_keeps_earlier_notifications_clickable() {
+        let bus = PrivateBus::start();
+        let wait = Duration::from_secs(10);
+        let (heard, hearing) = mpsc::channel();
+        let (ready, readied) = mpsc::channel();
+        fake_service(bus.address.clone(), heard, ready);
+        readied.recv_timeout(wait).unwrap();
+        let (clicked, clicks) = mpsc::channel();
+        let notifier = DesktopNotifications::answering(
+            Some(Arc::new(move |response| {
+                let _ = clicked.send(response);
+            })),
+            Some(bus.address.clone()),
+        );
+
+        let mut earlier = note("earlier");
+        earlier.title = "Wait for click".into();
+        let (posted, posts) = mpsc::channel();
+        notifier.post_rich_reporting(
+            &earlier,
+            Box::new(move |report| posted.send(report).unwrap()),
+        );
+        assert!(matches!(
+            hearing.recv_timeout(wait).unwrap(),
+            Heard::Notify { .. }
+        ));
+        assert!(!posts.recv_timeout(wait).unwrap().failed);
+
+        let mut later = note("later");
+        later.title = "Failed post".into();
+        let (posted, posts) = mpsc::channel();
+        notifier.post_rich_reporting(&later, Box::new(move |report| posted.send(report).unwrap()));
+        assert!(matches!(
+            hearing.recv_timeout(wait).unwrap(),
+            Heard::Notify { .. }
+        ));
+        assert!(posts.recv_timeout(wait).unwrap().failed);
+
+        call_fake_service(&bus.address, "ClickDeferred");
+        assert_eq!(
+            clicks
+                .recv_timeout(wait)
+                .expect("the first click comes back")
+                .id,
+            "earlier"
+        );
+    }
+
+    #[test]
     fn notifications_reach_the_desktop_service_and_clicks_come_back() {
         let bus = PrivateBus::start();
         let (heard, hearing) = mpsc::channel();
@@ -881,20 +1014,32 @@ mod tests {
             })),
             Some(bus.address.clone()),
         );
-        notifier.post_rich(&note("meeting"));
+        let icon_file = tempfile::NamedTempFile::new().unwrap();
+        let mut meeting = note("meeting");
+        meeting.icon = Some(icon_file.path().to_owned());
+        let (posted, posts) = mpsc::channel();
+        notifier.post_rich_reporting(
+            &meeting,
+            Box::new(move |report| posted.send(report).unwrap()),
+        );
         let wait = std::time::Duration::from_secs(10);
         match hearing.recv_timeout(wait).unwrap() {
             Heard::Notify {
                 summary,
                 body,
                 replaces,
+                icon,
             } => {
                 assert_eq!(summary, "Standup");
                 assert_eq!(body, "Calendar\nIn 5 minutes");
                 assert_eq!(replaces, 0);
+                assert_eq!(icon, icon_file.path().to_str().unwrap());
             }
             other => panic!("expected a notification, got {other:?}"),
         }
+        let report = posts.recv_timeout(wait).expect("the post reports its icon");
+        assert!(!report.failed);
+        assert_eq!(report.icon, IconPosted::Attached);
         let click = clicks.recv_timeout(wait).expect("the click comes back");
         assert_eq!(click.id, "meeting");
         assert_eq!(click.action, "click");
