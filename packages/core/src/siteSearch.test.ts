@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BUILT_IN_ENGINES } from "./engines.ts";
-import { asksForBackspace, findScope, keywordBySpace, offeredSiteSearch, scopedSearchUrl, siteSearchKey, type SearchScope, type SiteSearchKeyState } from "./siteSearch.ts";
+import { asksForBackspace, findScope, keywordBySpace, offeredSiteSearch, POPULAR_SITE_SEARCHES, scopedSearchUrl, siteSearchKey, type SearchScope, type SiteSearchKeyState } from "./siteSearch.ts";
 
 const sources = { engines: BUILT_IN_ENGINES };
 
@@ -127,4 +127,38 @@ test("Tab-to-search on claude.ai opens a prompt on Claude instead of falling bac
   const action = siteSearchKey("Tab", {}, bar("cla", "ude.ai"));
   assert.deepEqual(action?.kind === "enter" && [action.scope.kind, action.scope.name, action.from], ["engine", "Claude", "claude.ai"]);
   assert.equal(findScope("claude", sources)?.engineId, "claude");
+});
+
+test("every built-in site search is https with one %s, and no host or keyword is listed twice", () => {
+  const hosts = new Set<string>();
+  const keywords = new Set<string>();
+  for (const site of POPULAR_SITE_SEARCHES) {
+    assert.ok(site.url.startsWith("https://"), site.url);
+    assert.equal(site.url.split("%s").length, 2, site.url);
+    assert.equal(site.host, site.host.toLowerCase(), site.host);
+    assert.ok(!hosts.has(site.host) || site.host === "twitter.com", `${site.host} is listed twice`);
+    hosts.add(site.host);
+    if (site.keyword) {
+      assert.ok(!keywords.has(site.keyword), `${site.keyword} is listed twice`);
+      keywords.add(site.keyword);
+    }
+  }
+  assert.ok(POPULAR_SITE_SEARCHES.length >= 250);
+});
+
+test("a site's keyword never takes over a built-in engine's name", () => {
+  for (const site of POPULAR_SITE_SEARCHES) {
+    if (!site.keyword) continue;
+    const scope = findScope(site.keyword, sources);
+    assert.equal(scope?.kind, "site", site.keyword);
+    assert.equal(scope?.name, site.name, site.keyword);
+  }
+});
+
+test("Tab enters search on the added sites by host, by name and by keyword", () => {
+  for (const [typed, name] of [["crates.io", "crates.io"], ["pypi", "PyPI"], ["steam", "Steam"], ["letterboxd.com", "Letterboxd"], ["archwiki", "ArchWiki"], ["aur", "AUR"], ["amazon.de", "Amazon.de"]]) {
+    const action = siteSearchKey("Tab", {}, bar(typed!));
+    assert.deepEqual(action?.kind === "enter" && [action.scope.kind, action.scope.name], ["site", name], typed);
+  }
+  assert.equal(scopedSearchUrl(findScope("pypi.org", sources)!, "rich text", BUILT_IN_ENGINES[0]!), "https://pypi.org/search/?q=rich%20text");
 });

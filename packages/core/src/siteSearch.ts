@@ -1,9 +1,10 @@
 import { engineHost, searchUrl, type SearchEngine } from "./engines.ts";
 import { hostOf, searchUrlFor } from "./omnibox.ts";
+import { SITE_SEARCH_CATALOG } from "./siteSearchCatalog.ts";
 
 export type SiteSearch = { host: string; name: string; url: string; keyword?: string };
 
-const POPULAR_SITE_SEARCHES: readonly SiteSearch[] = [
+export const POPULAR_SITE_SEARCHES: readonly SiteSearch[] = [
   { host: "youtube.com", name: "YouTube", url: "https://www.youtube.com/results?search_query=%s" },
   { host: "wikipedia.org", name: "Wikipedia", url: "https://en.wikipedia.org/w/index.php?search=%s" },
   { host: "github.com", name: "GitHub", url: "https://github.com/search?q=%s" },
@@ -27,6 +28,7 @@ const POPULAR_SITE_SEARCHES: readonly SiteSearch[] = [
   { host: "notion.so", name: "Notion", url: "https://www.notion.so/search?q=%s" },
   { host: "apps.apple.com", name: "App Store", url: "https://www.apple.com/us/search/%s?src=serp" },
   { host: "translate.google.com", name: "Google Translate", url: "https://translate.google.com/?text=%s", keyword: "translate" },
+  ...SITE_SEARCH_CATALOG,
 ];
 
 export type SearchScope = {
