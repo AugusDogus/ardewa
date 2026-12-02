@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use ardia_state::ntp_extras::{self, NtpExtras, NtpExtrasChange};
 use ardia_state::persistence::DataDir;
@@ -20,6 +20,35 @@ const MAX_SUGGEST_URL: usize = 2048;
 struct Store {
     dir: PathBuf,
     extras: Mutex<NtpExtras>,
+    retired_release_notes: AtomicBool,
+    telemetry_updated: AtomicBool,
+    check_in_dismissed: AtomicBool,
+}
+
+impl Store {
+    fn new(dir: PathBuf, extras: NtpExtras) -> Self {
+        Self {
+            dir,
+            extras: Mutex::new(extras),
+            retired_release_notes: AtomicBool::new(false),
+            telemetry_updated: AtomicBool::new(false),
+            check_in_dismissed: AtomicBool::new(false),
+        }
+    }
+
+    fn refresh_from_preload(&self, fresh: NtpExtras) {
+        let mut extras = self.extras.lock();
+        extras.existing_user |= fresh.existing_user;
+        if !self.check_in_dismissed.load(Ordering::Acquire) {
+            extras.check_in = fresh.check_in;
+        }
+        if !self.telemetry_updated.load(Ordering::Acquire) {
+            extras.telemetry = fresh.telemetry;
+        }
+        if !self.retired_release_notes.load(Ordering::Acquire) {
+            extras.release_notes = fresh.release_notes;
+        }
+    }
 }
 
 static STORE: OnceLock<Store> = OnceLock::new();
@@ -29,13 +58,11 @@ fn store(dir: &Path) -> &'static Store {
     STORE.get_or_init(|| {
         let has_session = dir.join(SESSION_DOC).exists();
         let version = crate::cli::current_app_version();
-        Store {
-            dir: dir.to_path_buf(),
-            extras: Mutex::new(
-                ntp_extras::inspect_ntp_extras(&DataDir::new(dir), &version, has_session, now_ms())
-                    .extras,
-            ),
-        }
+        Store::new(
+            dir.to_path_buf(),
+            ntp_extras::inspect_ntp_extras(&DataDir::new(dir), &version, has_session, now_ms())
+                .extras,
+        )
     })
 }
 
@@ -47,13 +74,26 @@ pub fn inspect_release_notes_for_launch(
     ntp_extras::inspect_release_notes(&DataDir::new(dir), version, has_saved_session, now_ms())
 }
 
+pub fn save_release_notes_for_launch(dir: &Path, doc: &ntp_extras::ReleaseNotesDoc) -> bool {
+    let mut to_save = doc.clone();
+    if STORE
+        .get()
+        .is_some_and(|s| s.dir == dir && s.retired_release_notes.load(Ordering::Acquire))
+    {
+        to_save.pending = None;
+    }
+    ntp_extras::save_release_notes(&DataDir::new(dir), &to_save)
+}
+
 pub fn preload_from_release_notes(dir: &Path, release_notes: &ntp_extras::ReleaseNotesDoc) {
-    let extras =
+    let fresh =
         ntp_extras::ntp_extras_with_release_notes(&DataDir::new(dir), release_notes, now_ms());
-    let _ = STORE.set(Store {
-        dir: dir.to_path_buf(),
-        extras: Mutex::new(extras),
-    });
+    if STORE.set(Store::new(dir.to_path_buf(), fresh)).is_err()
+        && let Some(existing) = STORE.get()
+        && existing.dir == dir
+    {
+        existing.refresh_from_preload(fresh);
+    }
 }
 
 pub fn extras(dir: &Path) -> NtpExtras {
@@ -62,6 +102,19 @@ pub fn extras(dir: &Path) -> NtpExtras {
 
 pub fn change(dir: &Path, change: NtpExtrasChange) {
     let shown = store(dir);
+    match change {
+        NtpExtrasChange::CheckInFeedback | NtpExtrasChange::CheckInDismissed => {
+            shown.check_in_dismissed.store(true, Ordering::Release);
+        }
+        NtpExtrasChange::TelemetryShare
+        | NtpExtrasChange::TelemetryNotNow
+        | NtpExtrasChange::TelemetryAskDismissed => {
+            shown.telemetry_updated.store(true, Ordering::Release);
+        }
+        NtpExtrasChange::ReleaseNotesRetired => {
+            shown.retired_release_notes.store(true, Ordering::Release);
+        }
+    }
     shown.extras.lock().apply(change);
     let handled = match change {
         NtpExtrasChange::TelemetryShare => {
@@ -91,6 +144,7 @@ pub fn sharing(dir: &Path) -> bool {
 
 pub fn set_sharing(dir: &Path, on: bool, source: SharingSource, placement: Option<AskPlacement>) {
     let shown = store(dir);
+    shown.telemetry_updated.store(true, Ordering::Release);
     {
         let mut extras = shown.extras.lock();
         extras.telemetry = TelemetryChoice {
@@ -299,5 +353,39 @@ mod tests {
             STORE.get().is_none_or(|store| store.dir != dir.path()),
             "isolated test inspection never binds the process-wide store to a temporary folder"
         );
+    }
+
+    #[test]
+    fn store_preload_refreshes_existing_user_without_clobbering_retired_release_notes() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = Store::new(
+            dir.path().to_path_buf(),
+            NtpExtras {
+                check_in: false,
+                telemetry: TelemetryChoice::default(),
+                existing_user: false,
+                release_notes: ntp_extras::notes_for("1.0"),
+            },
+        );
+        store.retired_release_notes.store(true, Ordering::Release);
+        store
+            .extras
+            .lock()
+            .apply(NtpExtrasChange::ReleaseNotesRetired);
+        store.refresh_from_preload(NtpExtras {
+            check_in: true,
+            telemetry: TelemetryChoice {
+                sharing: true,
+                decided: true,
+                ask_done: true,
+            },
+            existing_user: true,
+            release_notes: ntp_extras::notes_for("1.0"),
+        });
+        let updated = *store.extras.lock();
+        assert!(updated.existing_user);
+        assert!(updated.check_in);
+        assert!(updated.telemetry.sharing);
+        assert!(updated.release_notes.is_none());
     }
 }

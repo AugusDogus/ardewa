@@ -360,7 +360,7 @@ pub struct AppCoordinator {
     touched: Mutex<HashSet<WindowId>>,
     dirty: AtomicBool,
     pub(crate) windows_waiting_to_show: AtomicBool,
-    launch_tail: Mutex<Vec<Job>>,
+    launch_tail: Mutex<Vec<crate::counted::Counted<Job>>>,
     pub(crate) shows_windows_before_tabs: AtomicBool,
     pub(crate) shutting_down: Arc<AtomicBool>,
     pub(crate) quit_attempt: Mutex<Option<QuitAttempt>>,
@@ -372,7 +372,8 @@ pub struct AppCoordinator {
     pub(crate) launch_actions_ran: AtomicBool,
     pub(crate) launch_window_up: AtomicBool,
     pub(crate) launch_config_pending: AtomicBool,
-    release_notes_launch: Mutex<Option<ardia_state::ntp_extras::InspectedReleaseNotes>>,
+    release_notes_launch:
+        Mutex<Option<crate::counted::Counted<ardia_state::ntp_extras::InspectedReleaseNotes>>>,
     release_notes_io_pending: std::sync::atomic::AtomicUsize,
     pending_urls: Mutex<Vec<crate::counted::Counted<(String, Batch)>>>,
     link_batches: Mutex<crate::links::LinkBatches>,
@@ -425,7 +426,10 @@ impl AppCoordinator {
         let feed = EngineFeed::attach(engine.as_ref(), store.clone(), shutting_down.clone());
         let backend = engine.backend();
         let reads_config_at_launch = config.reads_config_at_launch;
-        let release_notes_launch = config.release_notes_launch.clone();
+        let release_notes_launch = config
+            .release_notes_launch
+            .clone()
+            .map(crate::counted::Counted::new);
         let coordinator = Arc::new_cyclic(|me: &Weak<AppCoordinator>| AppCoordinator {
             icon_disk: config.favicon_dir.clone().and_then(|dir| {
                 let me = me.clone();
@@ -529,12 +533,12 @@ impl AppCoordinator {
         &self,
         plan: ardia_state::ntp_extras::InspectedReleaseNotes,
     ) {
-        *self.release_notes_launch.lock() = Some(plan);
+        *self.release_notes_launch.lock() = Some(crate::counted::Counted::new(plan));
     }
 
     pub(crate) fn take_release_notes_launch(
         &self,
-    ) -> Option<ardia_state::ntp_extras::InspectedReleaseNotes> {
+    ) -> Option<crate::counted::Counted<ardia_state::ntp_extras::InspectedReleaseNotes>> {
         self.release_notes_launch.lock().take()
     }
 
@@ -882,13 +886,15 @@ impl AppCoordinator {
     }
 
     pub(crate) fn after_first_windows(&self, job: impl FnOnce(&AppCoordinator) + Send + 'static) {
-        self.launch_tail.lock().push(Box::new(job));
+        self.launch_tail
+            .lock()
+            .push(crate::counted::Counted::new(Box::new(job)));
     }
 
     fn run_launch_tail(&self) {
         let jobs = std::mem::take(&mut *self.launch_tail.lock());
         for job in jobs {
-            job(self);
+            job.run(|job| job(self));
         }
     }
 

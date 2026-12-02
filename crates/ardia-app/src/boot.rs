@@ -637,7 +637,11 @@ pub fn hosted_coordinator(
         let config = config.clone();
         Box::new(move || {
             let store = coordinator.store().clone();
-            crate::telemetry::start(&config.data_dir, config.scratch);
+            crate::telemetry::start(
+                &config.data_dir,
+                config.scratch,
+                owner_writes.has_saved_session,
+            );
             let mut kept: Vec<Box<dyn std::any::Any>> = vec![
                 Box::new(crate::telemetry::watch_store(&store)),
                 Box::new(crate::telemetry_snapshot::start(&store, &config.data_dir)),
@@ -676,7 +680,11 @@ fn run_standalone(
     }
     crate::telemetry_events::mark_engine_started();
     let (store, onboarding, owner_writes) = open_store(&config)?;
-    crate::telemetry::start(&config.data_dir, config.scratch);
+    crate::telemetry::start(
+        &config.data_dir,
+        config.scratch,
+        owner_writes.has_saved_session,
+    );
     let _usage = crate::telemetry::watch_store(&store);
     let _snapshot = crate::telemetry_snapshot::start(&store, &config.data_dir);
     note_session_counts(&store);

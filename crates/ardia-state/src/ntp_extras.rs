@@ -1,3 +1,4 @@
+use parking_lot::Mutex;
 use serde_json::{Value, json};
 
 use crate::json::Fields;
@@ -6,6 +7,8 @@ use crate::persistence::DataDir;
 use crate::persistence::documents::{
     DocRead, load_onboarding, read_versioned, save_onboarding, write_versioned,
 };
+
+static RELEASE_NOTES_IO: Mutex<()> = Mutex::new(());
 
 pub const CHECK_IN_AFTER_MS: Millis = 7 * 24 * 60 * 60 * 1000;
 pub const POSTCARD_MS: Millis = 86_400 * 1000;
@@ -128,7 +131,7 @@ pub fn release_notes_from(doc: &Fields) -> Option<ReleaseNotesDoc> {
     })
 }
 
-pub fn load_release_notes(dir: &DataDir) -> Option<ReleaseNotesDoc> {
+fn load_release_notes_locked(dir: &DataDir) -> Option<ReleaseNotesDoc> {
     usable(read_versioned(
         dir,
         RELEASE_NOTES_DOC,
@@ -138,7 +141,12 @@ pub fn load_release_notes(dir: &DataDir) -> Option<ReleaseNotesDoc> {
     .and_then(|doc| release_notes_from(&doc))
 }
 
-pub fn save_release_notes(dir: &DataDir, doc: &ReleaseNotesDoc) -> bool {
+pub fn load_release_notes(dir: &DataDir) -> Option<ReleaseNotesDoc> {
+    let _guard = RELEASE_NOTES_IO.lock();
+    load_release_notes_locked(dir)
+}
+
+fn save_release_notes_locked(dir: &DataDir, doc: &ReleaseNotesDoc) -> bool {
     let pending = doc.pending.as_ref().map_or(
         Value::Null,
         |p| json!({ "version": p.version, "since": p.since }),
@@ -160,6 +168,41 @@ pub fn save_release_notes(dir: &DataDir, doc: &ReleaseNotesDoc) -> bool {
         body,
     )
     .unwrap_or(false)
+}
+
+pub fn save_release_notes(dir: &DataDir, doc: &ReleaseNotesDoc) -> bool {
+    let _guard = RELEASE_NOTES_IO.lock();
+    save_release_notes_locked(dir, doc)
+}
+
+pub fn restore_release_notes_if_unchanged(
+    dir: &DataDir,
+    expected: &ReleaseNotesDoc,
+    previous: Option<&ReleaseNotesDoc>,
+) -> bool {
+    let _guard = RELEASE_NOTES_IO.lock();
+    let current = load_release_notes_locked(dir);
+    let matches_written = current.as_ref().is_some_and(|doc| {
+        doc.last_version == expected.last_version
+            && doc.version_tracked == expected.version_tracked
+            && (doc.pending == expected.pending || doc.pending.is_none())
+    });
+    if !matches_written {
+        return false;
+    }
+    match previous {
+        Some(prev) => save_release_notes_locked(dir, prev),
+        None => {
+            let Ok(path) = dir.path(RELEASE_NOTES_DOC) else {
+                return false;
+            };
+            match std::fs::remove_file(path) {
+                Ok(()) => true,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+                Err(_) => false,
+            }
+        }
+    }
 }
 
 fn parse_release_version(raw: &str) -> Option<(Vec<u64>, Option<&str>)> {
@@ -498,6 +541,7 @@ impl NtpExtras {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InspectedReleaseNotes {
+    pub previous: Option<ReleaseNotesDoc>,
     pub doc: ReleaseNotesDoc,
     pub updated: bool,
     pub needs_save: bool,
@@ -509,9 +553,13 @@ pub fn inspect_release_notes(
     has_saved_session: bool,
     now: Millis,
 ) -> InspectedReleaseNotes {
-    let read = read_versioned(dir, RELEASE_NOTES_DOC, "version", RELEASE_NOTES_VERSION);
+    let read = {
+        let _guard = RELEASE_NOTES_IO.lock();
+        read_versioned(dir, RELEASE_NOTES_DOC, "version", RELEASE_NOTES_VERSION)
+    };
     if matches!(read, DocRead::Newer) {
         return InspectedReleaseNotes {
+            previous: None,
             doc: ReleaseNotesDoc {
                 last_version: String::new(),
                 pending: None,
@@ -525,6 +573,7 @@ pub fn inspect_release_notes(
     let tracked = track_release_notes(saved.clone(), app_version, has_saved_session, now);
     let needs_save = !tracked.doc.last_version.is_empty() && saved.as_ref() != Some(&tracked.doc);
     InspectedReleaseNotes {
+        previous: saved,
         doc: tracked.doc,
         updated: tracked.updated,
         needs_save,
@@ -622,9 +671,10 @@ pub fn persist_change(
             apply_telemetry_patch(dir, ask_dismissed_patch(now));
         }
         NtpExtrasChange::ReleaseNotesRetired => {
-            if let Some(mut doc) = load_release_notes(dir) {
+            let _guard = RELEASE_NOTES_IO.lock();
+            if let Some(mut doc) = load_release_notes_locked(dir) {
                 doc.pending = None;
-                save_release_notes(dir, &doc);
+                save_release_notes_locked(dir, &doc);
             }
         }
     }
@@ -872,5 +922,47 @@ mod tests {
         assert!(!downgraded.updated);
         assert_eq!(downgraded.doc.last_version, "0.9.0");
         assert_eq!(downgraded.doc.pending, None);
+    }
+
+    #[test]
+    fn restore_release_notes_if_unchanged_restores_previous_or_removes_missing_without_clobbering_newer()
+     {
+        let (root, dir) = temp();
+        let prev = ReleaseNotesDoc {
+            last_version: "0.2.50-nightly.2".into(),
+            pending: None,
+            version_tracked: true,
+        };
+        let written = ReleaseNotesDoc {
+            last_version: "0.2.50-nightly.3".into(),
+            pending: None,
+            version_tracked: true,
+        };
+        assert!(save_release_notes(&dir, &written));
+        assert!(restore_release_notes_if_unchanged(
+            &dir,
+            &written,
+            Some(&prev)
+        ));
+        assert_eq!(load_release_notes(&dir), Some(prev.clone()));
+
+        assert!(save_release_notes(&dir, &written));
+        let newer = ReleaseNotesDoc {
+            last_version: "0.2.50-nightly.4".into(),
+            pending: None,
+            version_tracked: true,
+        };
+        assert!(save_release_notes(&dir, &newer));
+        assert!(!restore_release_notes_if_unchanged(
+            &dir,
+            &written,
+            Some(&prev)
+        ));
+        assert_eq!(load_release_notes(&dir), Some(newer));
+
+        assert!(save_release_notes(&dir, &written));
+        assert!(restore_release_notes_if_unchanged(&dir, &written, None));
+        assert_eq!(load_release_notes(&dir), None);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

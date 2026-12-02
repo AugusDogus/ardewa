@@ -173,7 +173,11 @@ pub fn app_info(scratch: bool) -> AppInfo {
     }
 }
 
-pub fn start(data_dir: &Path, scratch: bool) {
+pub(crate) fn existing_install_for_daily(data_dir: &Path, has_saved_session: bool) -> bool {
+    has_saved_session || crate::onboarding_doc::read(data_dir).is_some_and(|o| o.completed)
+}
+
+pub fn start(data_dir: &Path, scratch: bool, has_saved_session: bool) {
     let info = app_info(scratch);
     let url = ardia_telemetry::test_endpoint(
         scratch,
@@ -222,7 +226,7 @@ pub fn start(data_dir: &Path, scratch: bool) {
     share_native_consent();
     ardia_telemetry::crash::install_panic_hook();
     if let Some(client) = ardia_telemetry::client() {
-        let existing = crate::onboarding_doc::read(data_dir).is_some_and(|o| o.completed);
+        let existing = existing_install_for_daily(data_dir, has_saved_session);
         ardia_telemetry::daily::start_daily(client, existing, None);
     }
     if let Some(client) = ardia_telemetry::client() {
@@ -759,5 +763,19 @@ pub(crate) mod test_client {
             _serial: serial,
             _scope: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod existing_install_tests {
+    use super::existing_install_for_daily;
+
+    #[test]
+    fn saved_session_without_onboarding_doc_counts_as_existing_install() {
+        let dir = tempfile::tempdir().expect("dir");
+        assert!(!existing_install_for_daily(dir.path(), false));
+        assert!(existing_install_for_daily(dir.path(), true));
+        crate::onboarding_doc::mark_completed_for_existing_session(dir.path());
+        assert!(existing_install_for_daily(dir.path(), false));
     }
 }
