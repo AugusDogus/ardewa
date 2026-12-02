@@ -117,6 +117,9 @@ struct MockState {
     soft_keeps: BTreeMap<EngineTabId, Vec<i32>>,
     lacks_sleep_if_unused: bool,
     redirects: HashMap<String, String>,
+    profile_info_errors: HashMap<EngineProfileId, EngineError>,
+    defer_tab_opens: bool,
+    opening_tabs: HashMap<EngineTabId, Vec<EngineEvent>>,
 }
 
 impl MockState {
@@ -612,6 +615,29 @@ impl MockBrowserEngine {
             state.unlistable_windows.insert(window);
         } else {
             state.unlistable_windows.remove(&window);
+        }
+    }
+
+    pub fn fail_profile_info(&self, profile: EngineProfileId, error: Option<EngineError>) {
+        let mut state = self.state.lock();
+        match error {
+            Some(error) => {
+                state.profile_info_errors.insert(profile, error);
+            }
+            None => {
+                state.profile_info_errors.remove(&profile);
+            }
+        }
+    }
+
+    pub fn defer_tab_opens(&self, deferred: bool) {
+        self.state.lock().defer_tab_opens = deferred;
+    }
+
+    pub fn finish_tab_open(&self, tab: EngineTabId) {
+        let events = self.state.lock().opening_tabs.remove(&tab);
+        if let Some(events) = events {
+            self.publish_all(events);
         }
     }
 
@@ -1194,7 +1220,11 @@ impl BrowserEngine for MockBrowserEngine {
     }
 
     fn profile_info(&self, profile: EngineProfileId) -> EngineResult<ProfileInfo> {
-        Ok(self.state.lock().profile(profile)?.info.clone())
+        let state = self.state.lock();
+        if let Some(error) = state.profile_info_errors.get(&profile) {
+            return Err(error.clone());
+        }
+        Ok(state.profile(profile)?.info.clone())
     }
 
     fn profile_command(
@@ -1449,13 +1479,17 @@ impl BrowserEngine for MockBrowserEngine {
             state.require_started()?;
             state.window(window)?;
             state.profile(request.profile)?;
-            state.add_tab(
+            let tab = state.add_tab(
                 window,
                 &request.url,
                 request.profile,
                 request.foreground,
                 &mut events,
-            )
+            );
+            if state.defer_tab_opens {
+                state.opening_tabs.insert(tab, std::mem::take(&mut events));
+            }
+            tab
         };
         self.publish_all(events);
         Ok(tab)
@@ -1719,6 +1753,14 @@ impl BrowserEngine for MockBrowserEngine {
         {
             let mut state = self.state.lock();
             let window = state.tab(tab)?.window;
+            if state.opening_tabs.contains_key(&tab)
+                && !matches!(
+                    command,
+                    TabCommand::Close | TabCommand::CloseNow | TabCommand::NoteShown { .. }
+                )
+            {
+                return Err(EngineError::failed("that tab is still opening"));
+            }
             match &command {
                 TabCommand::LoadUrl { url, .. } => {
                     let entry = state.tab(tab)?;
@@ -1771,7 +1813,10 @@ impl BrowserEngine for MockBrowserEngine {
                 }
                 TabCommand::Focus => events.push(EngineEvent::FocusGained { tab }),
                 TabCommand::Close if state.held_closes.contains(&tab) => {}
-                TabCommand::Close | TabCommand::CloseNow => state.remove_tab(tab, &mut events),
+                TabCommand::Close | TabCommand::CloseNow => {
+                    state.opening_tabs.remove(&tab);
+                    state.remove_tab(tab, &mut events);
+                }
                 TabCommand::Find { text, .. } => {
                     let entry = state.tab(tab)?;
                     let haystack =

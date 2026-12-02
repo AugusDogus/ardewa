@@ -2001,10 +2001,15 @@ mod tests {
         })
         .unwrap();
         world.pump();
+        let side_folder =
+            crate::reconcile::canonical_profile_folder(&app.store().snapshot(), &side);
         for _ in 0..5 {
-            let current = app
-                .engine_profile(&side)
-                .unwrap_or_else(|| world.engine.default_profile().unwrap());
+            let current = app.engine_profile(&side).unwrap_or_else(|| {
+                let loaded = futures::executor::block_on(world.engine.load_profile(&side_folder))
+                    .expect("reload side");
+                app.bridge.lock().profiles.insert(side.clone(), loaded);
+                loaded
+            });
             app.recover_stale_engine_profile(current, &side);
         }
         assert!(

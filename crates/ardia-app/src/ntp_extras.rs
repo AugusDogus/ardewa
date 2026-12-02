@@ -177,15 +177,13 @@ impl AppCoordinator {
                 Ok(reply) => Some(reply),
                 Err(problem) => {
                     if let (Some(me), Some(engine_profile)) = (me.upgrade(), engine_profile)
-                        && (problem.is_gone()
-                            || problem
-                                .to_string()
-                                .to_ascii_lowercase()
-                                .contains("not loaded")
-                            || crate::reconcile::engine_profile_gone(
-                                engine.as_ref(),
-                                engine_profile,
-                            ))
+                        && (matches!(
+                            problem,
+                            ardia_engine::EngineError::UnknownProfile(id) if id == engine_profile
+                        ) || crate::reconcile::engine_profile_gone(
+                            engine.as_ref(),
+                            engine_profile,
+                        ))
                     {
                         me.recover_stale_engine_profile(engine_profile, &profile);
                         let _ = me.resolve_profile(&profile);
@@ -259,5 +257,38 @@ mod tests {
         );
         assert!(suggest_url_allowed("https://suggest.example/?q=a"));
         assert!(!suggest_url_allowed("file:///etc/passwd"));
+    }
+
+    #[test]
+    fn search_suggestions_service_error_does_not_evict_live_profile() {
+        use ardia_engine::EngineError;
+        let world = crate::tab_lifecycle::tests::World::new(1);
+        let profile = ProfileId::default_profile();
+        let engine_profile = world
+            .app
+            .engine_profile(&profile)
+            .expect("default profile loaded");
+        world
+            .engine
+            .set_service_handler("ac_search_suggest", |_, _| {
+                Err(EngineError::failed("suggestion service not loaded"))
+            });
+
+        let reply = world
+            .app
+            .fetch_search_suggestions(&profile, "https://suggest.example/?q=ardia".into());
+        world.pump();
+        let answer = futures::executor::block_on(reply);
+
+        assert_eq!(answer, Ok(None));
+        assert_eq!(world.app.engine_profile(&profile), Some(engine_profile));
+        assert!(
+            !world
+                .app
+                .bridge
+                .lock()
+                .stale_profile_recoveries
+                .contains_key(&profile)
+        );
     }
 }

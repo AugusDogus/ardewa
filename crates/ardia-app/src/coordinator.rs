@@ -925,6 +925,7 @@ impl AppCoordinator {
         };
         match self.store.dispatch(action) {
             Ok(outcome) => {
+                self.prune_hard_reloads();
                 self.cancel_ended_downloads(&outcome);
                 self.retire_unloaded(&closing.unloaded);
                 self.follow_through(intent, &outcome);
@@ -1034,6 +1035,7 @@ impl AppCoordinator {
         let retry_hint = self.profile_retried_by(&action);
         let counted = dispatched_counts(&action);
         let outcome = self.store.dispatch(action)?;
+        self.prune_hard_reloads();
         let retry_profile = self.resolved_retry_profile(retry_hint, &outcome);
         if let Some(profile) = retry_profile {
             self.clear_profile_failures(&profile);
@@ -1576,6 +1578,22 @@ impl AppCoordinator {
             "closing the rest would take a page that stayed with it, so nothing more closes"
         );
         None
+    }
+
+    fn prune_hard_reloads(&self) {
+        if self.bridge.lock().hard_reload_on_bind.is_empty() {
+            return;
+        }
+        let state = self.store.snapshot();
+        self.bridge.lock().hard_reload_on_bind.retain(|tab| {
+            state.tab(tab.as_str()).is_some_and(|listed| {
+                !listed.page.is_asleep()
+                    && !matches!(
+                        listed.page.kind,
+                        ardia_state::model::PageKind::Frozen { .. }
+                    )
+            })
+        });
     }
 
     fn retire_unloaded(&self, tabs: &[TabId]) {
