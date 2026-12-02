@@ -49,7 +49,7 @@ function harness({ kind, phase = "idle", windowId = "main", docs = new Map(), ve
         return true;
       }
       assert.equal(method, "ArdiaUpdates.releases");
-      return { status: 200, body: JSON.stringify([{ tag_name: `v${state.version}`, html_url: `https://github.com/ardia-browser/ardia/releases/tag/v${state.version}`, assets: [{ name: `Ardia-${state.version}-linux-x64.tar.xz` }] }]) };
+      return { status: 200, body: JSON.stringify([{ tag_name: `v${state.version}`, html_url: `https://github.com/ardia-browser/ardia/releases/tag/v${state.version}`, assets: [{ name: `Ardewa-${state.version}-linux-x64.tar.xz` }] }]) };
     },
   };
   return { ...state, state, updater: linuxUpdaterFor(host) };

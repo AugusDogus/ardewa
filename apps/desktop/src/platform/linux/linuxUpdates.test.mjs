@@ -33,7 +33,7 @@ const { linuxUpdaterFor } = await import("./linuxUpdates.ts");
 setConsentPeriod(true, "linux-updates-test");
 
 const RELEASE_PAGE = "https://github.com/ardia-browser/ardia/releases/tag/v0.2.46";
-const RELEASES = JSON.stringify([{ tag_name: "v0.2.46", html_url: RELEASE_PAGE, prerelease: false, draft: false, assets: [{ name: "Ardia-0.2.46-linux-x64.tar.xz" }] }]);
+const RELEASES = JSON.stringify([{ tag_name: "v0.2.46", html_url: RELEASE_PAGE, prerelease: false, draft: false, assets: [{ name: "Ardewa-0.2.46-linux-x64.tar.xz" }] }]);
 const FLATPAK_DATA = "/home/u/.var/app/dev.ardia.Ardia/config/ardia/config";
 const PACKAGE_DATA = "/home/u/.config/ardia/config";
 

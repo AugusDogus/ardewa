@@ -9,13 +9,13 @@ import { setConsentPeriod } from "../../../../browser/src/state/telemetry/consen
 setConsentPeriod(true, "host-updates-test");
 
 const page = (tag) => `https://github.com/ardia-browser/ardia/releases/tag/${tag}`;
-const release = (tag, { prerelease = false, draft = false, assets = [`Ardia-${tag.replace(/^v/, "")}-linux-x64.tar.xz`] } = {}) =>
+const release = (tag, { prerelease = false, draft = false, assets = [`Ardewa-${tag.replace(/^v/, "")}-linux-x64.tar.xz`] } = {}) =>
   ({ tag_name: tag, html_url: page(tag), prerelease, draft, assets: assets.map((name) => ({ name })) });
 const LIST = [
   release("engine-0be922b5d707", { prerelease: true, assets: ["ArdiaCore-0be922b5d707-linux-x64.tar.xz"] }),
   release("v0.2.47-nightly.3", { prerelease: true }),
   release("v0.2.47-nightly.2", { prerelease: true }),
-  release("v0.2.46", { assets: ["Ardia-0.2.46.dmg", "Ardia-0.2.46-linux-x64.tar.xz", "Ardia-0.2.46-linux-x64.deb"] }),
+  release("v0.2.46", { assets: ["Ardia-0.2.46.dmg", "Ardewa-0.2.46-linux-x64.tar.xz", "Ardewa-0.2.46-linux-x64.deb"] }),
   release("v0.2.48", { assets: ["Ardia-0.2.48.dmg"] }),
   release("v0.2.49", { draft: true }),
   { ...release("v0.2.50"), html_url: "https://evil.example/ardia" },
@@ -514,4 +514,12 @@ test("two windows changing update preferences at once both keep their change", a
   };
   assert.notDeepEqual(await race(undefined), [false, false], "without the lock one change is lost");
   assert.deepEqual(await race(lockManager()), [false, false]);
+});
+
+test("Ardewa never offers upstream Ardia's Linux packages, which would replace its interface", () => {
+  const upstream = JSON.stringify([
+    { tag_name: "v9.0.0", html_url: "https://github.com/ardia-browser/ardia/releases/tag/v9.0.0", draft: false, prerelease: false, assets: [{ name: "Ardia-9.0.0-linux-x64.tar.xz" }, { name: "Ardia-9.0.0-linux-x64.deb" }] },
+  ]);
+  assert.deepEqual(linuxReleases(upstream), []);
+  assert.equal(newestRelease(linuxReleases(upstream), "nightly"), null);
 });
