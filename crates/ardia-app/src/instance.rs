@@ -668,10 +668,7 @@ pub fn hand_off_with(
             &mut deliveries,
             wait,
         );
-        let opened = deliveries
-            .iter()
-            .filter(|&&delivery| delivery == LinkDelivery::Opened)
-            .count();
+        let accepted = accepted_links(&deliveries);
         #[cfg(windows)]
         {
             let mut deliveries = deliveries.into_iter();
@@ -680,19 +677,21 @@ pub fn hand_off_with(
                 .retain(|_| deliveries.next() == Some(LinkDelivery::Pending));
         }
         match result {
-            Ok(()) if opened == asked => {
-                match opened {
+            Ok(()) if accepted == asked => {
+                match accepted {
                     0 => println!("{who} is already running with {folder}."),
                     1 => println!("{who} is running with {folder}, so it opened the link."),
                     _ => {
-                        println!("{who} is running with {folder}, so it opened the {opened} links.")
+                        println!(
+                            "{who} is running with {folder}, so it opened the {accepted} links."
+                        )
                     }
                 }
                 return 0;
             }
             Ok(()) => {
                 eprintln!(
-                    "{who} is running with {folder}, but it opened only {opened} of {asked} links."
+                    "{who} is running with {folder}, but it accepted only {accepted} of {asked} links."
                 );
                 return 1;
             }
@@ -898,7 +897,6 @@ impl RunningArdia {
             return Err(io::Error::other(message));
         }
         if message == crate::control_protocol::NO_ANSWER_IN_TIME {
-            log::info!("the running Ardia is still starting, so the link opens once it's ready");
             return Ok(Reply::Later);
         }
         let code = error
@@ -936,9 +934,13 @@ pub fn forward_lines(
 ) -> usize {
     let mut deliveries = vec![LinkDelivery::Pending; urls.len()];
     forward_lines_before(reader, writer, urls, &mut deliveries, || true);
+    accepted_links(&deliveries)
+}
+
+fn accepted_links(deliveries: &[LinkDelivery]) -> usize {
     deliveries
         .iter()
-        .filter(|&&delivery| delivery == LinkDelivery::Opened)
+        .filter(|delivery| **delivery == LinkDelivery::Opened)
         .count()
 }
 
@@ -1086,10 +1088,7 @@ fn forward_lines_before(
 pub fn forward(socket: &Path, urls: &[String], wait: Duration) -> io::Result<usize> {
     let mut deliveries = vec![LinkDelivery::Pending; urls.len()];
     forward_recording(socket, urls, &mut deliveries, wait)?;
-    Ok(deliveries
-        .into_iter()
-        .filter(|&delivery| delivery == LinkDelivery::Opened)
-        .count())
+    Ok(accepted_links(&deliveries))
 }
 
 #[cfg(unix)]
@@ -1442,6 +1441,55 @@ mod tests {
             !queue.starts_with(data.path()),
             "the queue lives outside the profile"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_timed_out_unix_link_and_an_opened_link_report_partial_delivery() {
+        use std::io::BufRead;
+        use std::os::unix::net::UnixListener;
+
+        let data = tempfile::tempdir().unwrap();
+        let parsed = crate::cli::parse(
+            [
+                "ardia".into(),
+                "--data-dir".into(),
+                data.path().as_os_str().to_owned(),
+                "https://example.com/a".into(),
+                "https://example.com/b".into(),
+            ],
+            &|_| None,
+        );
+        let crate::cli::CliOutcome::Run(mut config) = parsed else {
+            panic!("no launch config");
+        };
+        let listener = UnixListener::bind(config.socket_path()).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut reader = io::BufReader::new(stream.try_clone().unwrap());
+            let replies = [
+                serde_json::json!({
+                    "id": 0,
+                    "error": { "code": "busy", "message": crate::control_protocol::NO_ANSWER_IN_TIME }
+                }),
+                serde_json::json!({ "id": 1, "result": { "opened": true } }),
+            ];
+            for (index, reply) in replies.into_iter().enumerate() {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(request["id"], index);
+                assert_eq!(request["method"], "open_url");
+                writeln!(stream, "{reply}").unwrap();
+            }
+        });
+
+        let exit = hand_off_with(&mut config, None, Duration::from_secs(3), None);
+        server.join().unwrap();
+        assert_eq!(exit, 1);
     }
 
     #[cfg(unix)]
