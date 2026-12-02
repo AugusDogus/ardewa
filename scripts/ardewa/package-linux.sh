@@ -8,6 +8,7 @@ Builds Ardewa for Linux x86-64: Ardia's last Linux release (0.2.50-nightly.1, wi
 Chromium engine) carrying this checkout's interface, as Ardewa-<commit>-linux-x64.tar.xz.
 Install it like Ardia's own package:
   tar -xJf Ardewa-<commit>-linux-x64.tar.xz && sudo ardia/install.sh
+The AI companion lands beside it as PREFIX/lib/ardia/ardewa-ai (docs/ardewa.md).
 Needs Node 24+ and the workspace installed (pnpm install --frozen-lockfile).
   --out DIR       where the package goes (default dist/ardewa)
   --release FILE  an already downloaded Ardia-0.2.50-nightly.1-linux-x64.tar.xz
@@ -61,6 +62,8 @@ lib="$work/ardia/lib/ardia"
 rm -rf "$lib/ardia-ui"
 cp -R "$ui" "$lib/ardia-ui"
 printf 'commit=%s\nbuilt=%s\nengine=%s\n' "$label" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$release_name" > "$lib/ARDEWA"
+install -m 0755 "$root/scripts/ardewa/ardewa-ai" "$lib/ardewa-ai"
+install -m 0644 "$root/scripts/ardewa/ardewa-ai.service" "$lib/ardewa-ai.service"
 
 mkdir -p "$out"
 package="$out/Ardewa-$label-linux-x64.tar.xz"

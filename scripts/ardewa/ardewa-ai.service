@@ -1,0 +1,11 @@
+[Unit]
+Description=ardewa-ai: Tidy with AI for Ardewa, on your own Claude Code or Codex plan
+After=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/ardewa-ai watch
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

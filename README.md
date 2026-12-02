@@ -1,3 +1,13 @@
+# Ardewa
+
+**Ardia's Linux browser with Dew's features, on the Claude Code and Codex plans you already have.** No credits: your
+coding agents in T3 Code drive the browser, and `ardewa-ai` does Tidy and Tidy Downloads. Every page tints the window,
+agents' tabs glow in the sidebar, Hindsight finds pages by what they said, and Tab-to-search knows 256 sites.
+
+Install, T3 Code setup and the companion: [docs/ardewa.md](docs/ardewa.md). Build: `scripts/ardewa/package-linux.sh`.
+
+---
+
 <p align="center">
   <img src="apps/site/src/assets/app-icon.png" width="128" height="128" alt="Ardia's app icon">
 </p>
