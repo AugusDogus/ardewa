@@ -58,7 +58,9 @@ pub fn profiles(ini: &str) -> Vec<Profile> {
 }
 
 fn unix_micros_ms(micros: i64) -> Option<f64> {
-    (micros > 0).then(|| micros as f64 / 1000.0)
+    (micros > 0)
+        .then(|| micros as f64 / 1000.0)
+        .and_then(super::bounded_timestamp_ms)
 }
 
 const MAX_BOOKMARK_ROWS: usize = 250_000;
@@ -490,7 +492,10 @@ pub fn session(json: &[u8]) -> Result<OpenTabs, String> {
                     .map(str::to_owned),
                 window_index: w,
                 active: position as i64 == selected,
-                last_active: tab.get("lastAccessed").and_then(Value::as_f64),
+                last_active: tab
+                    .get("lastAccessed")
+                    .and_then(Value::as_f64)
+                    .and_then(super::bounded_timestamp_ms),
                 ..ImportedTab::default()
             });
         }

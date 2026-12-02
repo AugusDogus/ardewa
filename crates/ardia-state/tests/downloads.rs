@@ -260,3 +260,234 @@ fn a_profile_folder_names_the_engine_profile_the_old_app_did() {
     let list = DownloadList::from_saved(vec![a, b]);
     assert_eq!(list.len(), 1);
 }
+
+#[test]
+fn prefixed_profile_data_id_still_shows_its_downloads() {
+    use ardia_state::ids::IdGen;
+    use ardia_state::profiles::Profile;
+    use ardia_state::{BrowserState, BrowserStore};
+    use ardia_theme::ProfileColor;
+
+    let mut state = BrowserState::default();
+    let prefixed = ProfileId::new("Profile work");
+    std::sync::Arc::make_mut(&mut state.profiles).insert(
+        prefixed.clone(),
+        std::sync::Arc::new(Profile::new(
+            prefixed.clone(),
+            "Work",
+            ProfileColor::Blue,
+            0,
+        )),
+    );
+    std::sync::Arc::make_mut(&mut state.profile_order).push(prefixed.clone());
+    let store = BrowserStore::in_memory(state, IdGen::with_launch("prefixed-dl"));
+    let window = store
+        .dispatch(Action::OpenWindow {
+            kind: WindowKind::Main,
+            profile: Some(prefixed),
+            url: None,
+            frame: None,
+        })
+        .unwrap()
+        .window
+        .expect("window");
+    let item = download(
+        "work-dl",
+        Some("/data/Chromium/Profile work"),
+        None,
+        "finished",
+    );
+    assert!(download_visible_in(&store.snapshot(), &item, &window));
+
+    let malformed = ProfileId::new("malformed");
+    let mut bad_profile = Profile::new(malformed.clone(), "Malformed", ProfileColor::Green, 0);
+    bad_profile.data_id = Some("legacy/work".into());
+    let mut bad_state = BrowserState::default();
+    std::sync::Arc::make_mut(&mut bad_state.profiles)
+        .insert(malformed.clone(), std::sync::Arc::new(bad_profile));
+    std::sync::Arc::make_mut(&mut bad_state.profile_order).push(malformed.clone());
+    let bad_store = BrowserStore::in_memory(bad_state, IdGen::with_launch("bad-dl"));
+    let bad_window = bad_store
+        .dispatch(Action::OpenWindow {
+            kind: WindowKind::Main,
+            profile: Some(malformed),
+            url: None,
+            frame: None,
+        })
+        .unwrap()
+        .window
+        .expect("bad window");
+    assert!(
+        !download_visible_in(&bad_store.snapshot(), &item, &bad_window),
+        "a malformed saved data_id containing path separators must not match another space's downloads"
+    );
+
+    let blank_prefix = ProfileId::new("blank-prefix");
+    let mut blank_profile = Profile::new(blank_prefix.clone(), "Blank", ProfileColor::Purple, 0);
+    blank_profile.data_id = Some("Profile ".into());
+    let mut blank_state = BrowserState::default();
+    std::sync::Arc::make_mut(&mut blank_state.profiles)
+        .insert(blank_prefix.clone(), std::sync::Arc::new(blank_profile));
+    std::sync::Arc::make_mut(&mut blank_state.profile_order).push(blank_prefix.clone());
+    let blank_store = BrowserStore::in_memory(blank_state, IdGen::with_launch("blank-dl"));
+    let blank_window = blank_store
+        .dispatch(Action::OpenWindow {
+            kind: WindowKind::Main,
+            profile: Some(blank_prefix),
+            url: None,
+            frame: None,
+        })
+        .unwrap()
+        .window
+        .expect("blank window");
+    let personal_item = download(
+        "personal-dl",
+        Some("/data/Chromium/Default"),
+        None,
+        "finished",
+    );
+    assert!(
+        !download_visible_in(&blank_store.snapshot(), &personal_item, &blank_window),
+        "Profile with a trailing space must not share Personal's download identity"
+    );
+    let blank_item = download(
+        "blank-dl",
+        Some("/data/Chromium/Profile "),
+        None,
+        "finished",
+    );
+    assert!(download_visible_in(
+        &blank_store.snapshot(),
+        &blank_item,
+        &blank_window
+    ));
+
+    let nested_prefix = ProfileId::new("nested-prefix");
+    let mut nested_profile = Profile::new(nested_prefix.clone(), "Nested", ProfileColor::Blue, 0);
+    nested_profile.data_id = Some("Profile Profile ".into());
+    let mut nested_state = BrowserState::default();
+    std::sync::Arc::make_mut(&mut nested_state.profiles)
+        .insert(nested_prefix.clone(), std::sync::Arc::new(nested_profile));
+    std::sync::Arc::make_mut(&mut nested_state.profile_order).push(nested_prefix.clone());
+    let nested_store = BrowserStore::in_memory(nested_state, IdGen::with_launch("nested-dl"));
+    let nested_window = nested_store
+        .dispatch(Action::OpenWindow {
+            kind: WindowKind::Main,
+            profile: Some(nested_prefix),
+            url: None,
+            frame: None,
+        })
+        .unwrap()
+        .window
+        .expect("nested window");
+    let nested_item = download(
+        "nested-dl",
+        Some("/data/Chromium/Profile Profile "),
+        None,
+        "finished",
+    );
+    assert!(
+        !download_visible_in(&blank_store.snapshot(), &nested_item, &blank_window),
+        "Profile  and Profile Profile  must not share a download identity"
+    );
+    assert!(
+        !download_visible_in(&nested_store.snapshot(), &blank_item, &nested_window),
+        "Profile Profile  must not show downloads from Profile "
+    );
+    assert!(download_visible_in(
+        &nested_store.snapshot(),
+        &nested_item,
+        &nested_window
+    ));
+
+    let mut saved_blank = download("saved-a", Some("/data/Chromium/Profile "), None, "finished");
+    let mut saved_nested = download(
+        "saved-b",
+        Some("/data/Chromium/Profile Profile "),
+        None,
+        "finished",
+    );
+    saved_blank.url = "https://dl.example/same".into();
+    saved_nested.url = "https://dl.example/same".into();
+    saved_blank.path = "/tmp/same.bin".into();
+    saved_nested.path = "/tmp/same.bin".into();
+    saved_blank.start_time = Some(42.0);
+    saved_nested.start_time = Some(42.0);
+    let saved = ardia_state::downloads::DownloadList::from_saved(vec![saved_blank, saved_nested]);
+    assert_eq!(
+        saved.len(),
+        2,
+        "saved-row deduplication must keep Profile  and Profile Profile  rows separate"
+    );
+
+    let mut pair_state = BrowserState::default();
+    let p_blank = ProfileId::new("pair-blank");
+    let p_nested = ProfileId::new("pair-nested");
+    let mut prof_blank = Profile::new(p_blank.clone(), "Blank", ProfileColor::Purple, 0);
+    prof_blank.data_id = Some("Profile ".into());
+    let mut prof_nested = Profile::new(p_nested.clone(), "Nested", ProfileColor::Blue, 0);
+    prof_nested.data_id = Some("Profile Profile ".into());
+    std::sync::Arc::make_mut(&mut pair_state.profiles)
+        .insert(p_blank.clone(), std::sync::Arc::new(prof_blank));
+    std::sync::Arc::make_mut(&mut pair_state.profile_order).push(p_blank.clone());
+    std::sync::Arc::make_mut(&mut pair_state.profiles)
+        .insert(p_nested.clone(), std::sync::Arc::new(prof_nested));
+    std::sync::Arc::make_mut(&mut pair_state.profile_order).push(p_nested.clone());
+    let pair_store = BrowserStore::in_memory(pair_state, IdGen::with_launch("pair-priv"));
+    let priv_blank = pair_store
+        .dispatch(Action::OpenWindow {
+            kind: WindowKind::Incognito,
+            profile: Some(p_blank),
+            url: None,
+            frame: None,
+        })
+        .unwrap()
+        .window
+        .expect("private blank");
+    let priv_nested = pair_store
+        .dispatch(Action::OpenWindow {
+            kind: WindowKind::Incognito,
+            profile: Some(p_nested),
+            url: None,
+            frame: None,
+        })
+        .unwrap()
+        .window
+        .expect("private nested");
+    pair_store
+        .dispatch(Action::UpsertDownload {
+            download: Box::new(download(
+                "priv-blank-dl",
+                Some("/data/Chromium/Profile "),
+                Some(true),
+                "finished",
+            )),
+        })
+        .unwrap();
+    pair_store
+        .dispatch(Action::UpsertDownload {
+            download: Box::new(download(
+                "priv-nested-dl",
+                Some("/data/Chromium/Profile Profile "),
+                Some(true),
+                "finished",
+            )),
+        })
+        .unwrap();
+    pair_store
+        .dispatch(Action::CloseWindow { window: priv_blank })
+        .unwrap();
+    let snap = pair_store.snapshot();
+    let remaining: Vec<&str> = snap
+        .downloads
+        .items()
+        .iter()
+        .filter(|d| download_visible_in(&snap, d, &priv_nested))
+        .map(|d| d.id.as_str())
+        .collect();
+    assert_eq!(
+        remaining,
+        vec!["priv-nested-dl"],
+        "closing Profile 's private session must clear only its own downloads and preserve Profile Profile 's private downloads"
+    );
+}

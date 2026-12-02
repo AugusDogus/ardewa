@@ -19,9 +19,10 @@ impl SettingsData {
     pub(crate) fn forget_profile(&mut self, profile: &ProfileId) -> bool {
         let had_downloads = self.downloads.remove(profile).is_some();
         let had_asked = self.asked.remove(profile);
+        let had_waiting = self.waiting.remove(profile);
         let generation = self.generations.entry(profile.clone()).or_default();
         *generation = generation.wrapping_add(1);
-        had_downloads || had_asked
+        had_downloads || had_asked || had_waiting
     }
 
     fn generation(&self, profile: &ProfileId) -> u64 {
@@ -59,11 +60,24 @@ impl AppCoordinator {
     }
 
     fn fetch_download_settings(&self, profile: ProfileId) {
+        let initial_folder =
+            crate::reconcile::canonical_profile_folder(&self.store().snapshot(), &profile);
+        let initial_gen = self.bridge.lock().profile_generation(&profile);
         let me = self.weak();
         self.spawn(async move {
             let Some(me) = me.upgrade() else {
                 return;
             };
+            {
+                let state = me.store().snapshot();
+                if !state.profiles.contains_key(&profile)
+                    || crate::reconcile::canonical_profile_folder(&state, &profile)
+                        != initial_folder
+                    || me.bridge.lock().profile_generation(&profile) != initial_gen
+                {
+                    return;
+                }
+            }
             let generation = me.bridge.lock().settings_data.generation(&profile);
             let (Some(engine), Some(dir)) = (me.engine(), me.service_profile_dir(&profile)) else {
                 me.bridge
@@ -74,6 +88,9 @@ impl AppCoordinator {
                 let _ = me.resolve_profile(&profile);
                 return;
             };
+            let expected_folder =
+                crate::reconcile::canonical_profile_folder(&me.store().snapshot(), &profile);
+            let expected_gen = me.bridge.lock().profile_generation(&profile);
             let reply = ardia_engine::Services::new(engine.as_ref(), &dir)
                 .downloads()
                 .settings()
@@ -86,8 +103,14 @@ impl AppCoordinator {
                 }
             };
             let emit = {
+                let current_state = me.store().snapshot();
                 let mut bridge = me.bridge.lock();
-                if bridge.settings_data.generation(&profile) != generation {
+                if bridge.settings_data.generation(&profile) != generation
+                    || !current_state.profiles.contains_key(&profile)
+                    || crate::reconcile::canonical_profile_folder(&current_state, &profile)
+                        != expected_folder
+                    || bridge.profile_generation(&profile) != expected_gen
+                {
                     false
                 } else if bridge.profile_paths.get(&profile).map(String::as_str)
                     != Some(dir.as_str())
@@ -165,17 +188,20 @@ impl AppCoordinator {
     }
 
     pub(crate) fn note_profile_loaded(&self, profile: &ProfileId) {
-        let waited = {
+        let (waited, waiting_new_tab) = {
             let mut bridge = self.bridge.lock();
-            let data = &mut bridge.settings_data;
-            let waited = data.waiting.remove(profile);
+            let waited = bridge.settings_data.waiting.remove(profile);
             if waited {
-                data.asked.remove(profile);
+                bridge.settings_data.asked.remove(profile);
             }
-            waited
+            let waiting_new_tab = bridge.new_tab_pages.has_waiter(profile);
+            (waited, waiting_new_tab)
         };
         if waited {
             self.fetch_download_settings(profile.clone());
+        }
+        if waiting_new_tab {
+            self.fetch_extensions(profile);
         }
     }
 

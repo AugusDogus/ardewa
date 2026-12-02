@@ -64,46 +64,85 @@ pub fn engine_entries(answer: &Value) -> Vec<HistoryEntry> {
         .collect()
 }
 
-pub fn merged_history(engine: Vec<HistoryEntry>, kept: &[HistoryEntry]) -> Vec<HistoryEntry> {
-    let mut by_url: HashMap<String, HistoryEntry> = engine
-        .into_iter()
-        .map(|entry| (entry.url.clone(), entry))
-        .collect();
-    for entry in kept {
-        let newer = by_url
-            .get(&entry.url)
-            .is_none_or(|known| known.last_visit < entry.last_visit);
-        if newer {
-            let mut entry = entry.clone();
-            if let Some(known) = by_url.get(&entry.url)
-                && entry.favicon.is_none()
-            {
-                entry.favicon = known.favicon.clone();
-            }
-            by_url.insert(entry.url.clone(), entry);
+fn merge_history_entry(existing: &mut HistoryEntry, incoming: HistoryEntry) {
+    let mut visit_times = std::mem::take(&mut existing.visit_times);
+    visit_times.extend(incoming.visit_times);
+    visit_times.sort_unstable();
+    visit_times.dedup();
+    let over = visit_times.len().saturating_sub(MAX_VISIT_TIMES);
+    visit_times.drain(..over);
+    existing.visits = existing
+        .visits
+        .max(incoming.visits)
+        .max(u32::try_from(visit_times.len()).unwrap_or(u32::MAX));
+    existing.visit_times = visit_times;
+    if incoming.last_visit > existing.last_visit {
+        existing.url = incoming.url;
+        existing.last_visit = incoming.last_visit;
+        if !incoming.title.is_empty() {
+            existing.title = incoming.title;
+        }
+        if incoming.favicon.is_some() {
+            existing.favicon = incoming.favicon;
+        }
+    } else {
+        if existing.title.is_empty() && !incoming.title.is_empty() {
+            existing.title = incoming.title;
+        }
+        if existing.favicon.is_none() && incoming.favicon.is_some() {
+            existing.favicon = incoming.favicon;
         }
     }
-    let mut list: Vec<HistoryEntry> = by_url.into_values().collect();
+}
+
+pub fn merged_history(engine: Vec<HistoryEntry>, kept: &[HistoryEntry]) -> Vec<HistoryEntry> {
+    let mut by_page: HashMap<String, HistoryEntry> = HashMap::new();
+    for entry in engine.into_iter().chain(kept.iter().cloned()) {
+        let key = ardia_state::omnibox::suggest::page_key(&entry.url);
+        match by_page.entry(key) {
+            std::collections::hash_map::Entry::Occupied(mut occupied) => {
+                merge_history_entry(occupied.get_mut(), entry);
+            }
+            std::collections::hash_map::Entry::Vacant(vacant) => {
+                vacant.insert(entry);
+            }
+        }
+    }
+    let mut list: Vec<HistoryEntry> = by_page.into_values().collect();
     list.sort_by_key(|entry| std::cmp::Reverse(entry.last_visit));
     list
 }
 
-pub(crate) fn event_engine_profile(event: &ServiceEvent) -> &str {
+pub(crate) fn event_profile_folder(event: &ServiceEvent) -> &str {
     let named = event
         .payload
         .get("profile")
         .and_then(Value::as_str)
         .or(event.profile.as_deref())
         .unwrap_or_default();
-    ardia_state::downloads::engine_profile_of_folder(named)
+    let trimmed = named.trim_end_matches(['/', '\\']);
+    let folder = trimmed
+        .rsplit_once(['/', '\\'])
+        .map_or(trimmed, |(_, folder)| folder);
+    if folder.is_empty() { "Default" } else { folder }
 }
 
-fn owner_of(state: &BrowserState, engine_profile: &str) -> Option<ProfileId> {
+fn owners_of(state: &BrowserState, event_folder: &str) -> Vec<ProfileId> {
+    let canonical = crate::reconcile::chromium_profile_folder(event_folder);
     state
         .profile_order
         .iter()
-        .find(|profile| state.engine_profile(profile) == engine_profile)
+        .filter(|profile| {
+            !profile.is_incognito()
+                && crate::reconcile::canonical_profile_folder(state, profile) == canonical
+        })
         .cloned()
+        .collect()
+}
+
+#[cfg(test)]
+fn owner_of(state: &BrowserState, event_folder: &str) -> Option<ProfileId> {
+    owners_of(state, event_folder).into_iter().next()
 }
 
 impl AppCoordinator {
@@ -123,6 +162,8 @@ impl AppCoordinator {
                 self.bridge.lock().history_loaded.remove(profile);
                 continue;
             };
+            let expected_folder = crate::reconcile::canonical_profile_folder(&state, profile);
+            let expected_gen = self.bridge.lock().profile_generation(profile);
             let watch = Services::new(engine.as_ref(), &profile_dir)
                 .history()
                 .watch();
@@ -137,12 +178,18 @@ impl AppCoordinator {
                 let Some(me) = me.upgrade() else {
                     return;
                 };
+                let current_state = me.store.snapshot();
+                if !current_state.profiles.contains_key(&profile)
+                    || crate::reconcile::canonical_profile_folder(&current_state, &profile)
+                        != expected_folder
+                    || me.bridge.lock().profile_generation(&profile) != expected_gen
+                {
+                    return;
+                }
                 match answer {
                     Ok(answer) => {
                         let engine = engine_entries(&answer);
-                        let kept: Vec<HistoryEntry> = me
-                            .store
-                            .snapshot()
+                        let kept: Vec<HistoryEntry> = current_state
                             .history_of(&profile)
                             .map(|history| history.entries().cloned().collect())
                             .unwrap_or_default();
@@ -161,19 +208,30 @@ impl AppCoordinator {
 
     pub(crate) fn engine_history_changed(&self, event: &ServiceEvent) {
         let state = self.store.snapshot();
-        let engine_profile = event_engine_profile(event);
-        let Some(profile) = owner_of(&state, engine_profile) else {
+        let event_folder = event_profile_folder(event);
+        let owners = owners_of(&state, event_folder);
+        if owners.is_empty() {
             return;
-        };
+        }
         let Some(changes) = event.payload.get("changes").and_then(Value::as_array) else {
             return;
         };
+        let mut distinct_owners: Vec<ProfileId> = Vec::new();
+        let mut seen_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for profile in &owners {
+            if seen_keys.insert(state.engine_profile(profile)) {
+                distinct_owners.push(profile.clone());
+            }
+        }
         for change in changes {
             if change.get("kind").and_then(Value::as_str) != Some("deleted") {
                 continue;
             }
             if change.get("all").and_then(Value::as_bool) == Some(true) {
-                self.bridge.lock().history_loaded.remove(&profile);
+                let mut bridge = self.bridge.lock();
+                for profile in &owners {
+                    bridge.history_loaded.remove(profile);
+                }
                 continue;
             }
             let urls: Vec<String> = change
@@ -187,10 +245,12 @@ impl AppCoordinator {
                 })
                 .unwrap_or_default();
             if !urls.is_empty() {
-                self.dispatch_quietly(Action::RemoveHistoryPages {
-                    profile: profile.clone(),
-                    urls,
-                });
+                for profile in &distinct_owners {
+                    self.dispatch_quietly(Action::RemoveHistoryPages {
+                        profile: profile.clone(),
+                        urls: urls.clone(),
+                    });
+                }
             }
         }
     }
@@ -217,10 +277,21 @@ mod tests {
             off_the_record: false,
             payload: json!({ "profile": folder, "changes": [] }),
         };
-        assert_eq!(event_engine_profile(&event), "");
+        assert_eq!(event_profile_folder(&event), "Default");
         assert_eq!(
-            owner_of(&state, event_engine_profile(&event)),
+            owner_of(&state, event_profile_folder(&event)),
             Some(default)
+        );
+        let prefixed_default = ServiceEvent {
+            topic: "history.changed".into(),
+            profile: Some("/data/Chromium/Profile Default".into()),
+            off_the_record: false,
+            payload: json!({ "profile": "/data/Chromium/Profile Default", "changes": [] }),
+        };
+        assert_eq!(event_profile_folder(&prefixed_default), "Profile Default");
+        assert_eq!(
+            owner_of(&state, event_profile_folder(&prefixed_default)),
+            None
         );
     }
 
@@ -260,5 +331,43 @@ mod tests {
         let merged = merged_history(engine, &kept);
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].title, "New");
+
+        let fragment_newer = vec![HistoryEntry {
+            url: "https://example.com/docs#intro".into(),
+            title: "Intro".into(),
+            favicon: None,
+            visits: 1,
+            last_visit: 30,
+            visit_times: vec![30],
+        }];
+        let base_older = vec![HistoryEntry {
+            url: "https://example.com/docs".into(),
+            title: "Docs".into(),
+            favicon: Some("https://example.com/fav.ico".into()),
+            visits: 1,
+            last_visit: 10,
+            visit_times: vec![10],
+        }];
+        let combined = merged_history(fragment_newer.clone(), &base_older);
+        assert_eq!(combined.len(), 1);
+        assert_eq!(combined[0].url, "https://example.com/docs#intro");
+        assert_eq!(combined[0].title, "Intro");
+        assert_eq!(
+            combined[0].favicon.as_deref(),
+            Some("https://example.com/fav.ico")
+        );
+        assert_eq!(combined[0].visit_times, vec![10, 30]);
+        assert_eq!(combined[0].visits, 2);
+
+        let replaced = merged_history(base_older, &fragment_newer);
+        assert_eq!(replaced.len(), 1);
+        assert_eq!(replaced[0].url, "https://example.com/docs#intro");
+        assert_eq!(replaced[0].title, "Intro");
+        assert_eq!(
+            replaced[0].favicon.as_deref(),
+            Some("https://example.com/fav.ico")
+        );
+        assert_eq!(replaced[0].visit_times, vec![10, 30]);
+        assert_eq!(replaced[0].visits, 2);
     }
 }

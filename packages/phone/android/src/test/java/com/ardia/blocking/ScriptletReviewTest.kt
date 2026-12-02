@@ -49,6 +49,13 @@ class ScriptletReviewTest {
     }
 
     @Test
+    fun aConditionAsLongAsTheLongestAllowedStillHoldsSoItsElseStaysOff() {
+        val list = FilterParser.parse("!#if " + " ".repeat(244) + "env_chromium\n!#else\n$rule\n!#endif\nafter.example##+js(trusted-ra, a.b, 0, x)", "ublock-filters")
+        assertTrue(list.scriptlets.bodies("example.com").isEmpty())
+        assertEquals(1, list.scriptlets.bodies("after.example").size)
+    }
+
+    @Test
     fun blocksNestedPastTheCapStayOffAndTheirEndsStillMatch() {
         val depth = 200
         val text = "!#if ext_ublock\n".repeat(depth) + "inside.example##+js(trusted-ra, a.b, 0, x)\n" + "!#endif\n".repeat(depth) + "after.example##+js(trusted-ra, a.b, 0, x)"
@@ -114,11 +121,13 @@ class ScriptletReviewTest {
             val file = File(directory.file, "ublock-filters.bin")
             CompiledListFile.write(file, FilterParser.parse(rule, "ublock-filters"), 1, 2)
             val bytes = file.readBytes()
-            val payload = bytes.copyOf(bytes.size - 8)
-            java.nio.ByteBuffer.wrap(payload).putInt(4, 5)
-            val crc = java.util.zip.CRC32().apply { update(payload) }.value
-            file.writeBytes(payload + java.nio.ByteBuffer.allocate(8).putLong(crc).array())
-            assertNull("a format-5 cache from before round 1's parser fixes must be parsed again", CompiledListFile.read(file, "ublock-filters", 1, 2))
+            for (earlier in listOf(5, 6)) {
+                val payload = bytes.copyOf(bytes.size - 8)
+                java.nio.ByteBuffer.wrap(payload).putInt(4, earlier)
+                val crc = java.util.zip.CRC32().apply { update(payload) }.value
+                file.writeBytes(payload + java.nio.ByteBuffer.allocate(8).putLong(crc).array())
+                assertNull("a format-$earlier cache from before a parser fix must be parsed again", CompiledListFile.read(file, "ublock-filters", 1, 2))
+            }
         }
     }
 

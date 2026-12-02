@@ -198,15 +198,15 @@ only the fields its `size` covers. The table itself starts with `version` and th
   inline (`DesktopEngine::sync`) must reply before `hostCall` returns; a call it hands a callback (`create`, `fire`)
   may reply later. That isn't the same as the method's return type: `open_tab` returns `EngineResult` but takes its
   answer through a callback.
-  - Inline among the v1 verbs: `tab.show`, `host.info`, `tab.hitTest`, `tabs.list`, `keyboard.page`, `tab.create`
+  - Inline among the v1 verbs: `tab.show`, `host.info`, `tab.hitTest`, `tabs.list`, `keyboard.page`, `profile.release`, `tab.create`
     with `{key}` alone (moving an existing tab, from `adopt_tab`), and the `tab.call` methods `navigationEntries`,
     `getSecurityInfo`, `discard` and `sleepIfHidden`.
   - May reply later: `tab.create` with `{key, url, …}` (`open_tab`) or `{key, adopt}` (`adopt_offer`).
   - Inline among the `op`s: every op whose method returns `EngineResult` (queries, commands, `info`,
     `passwordPrompt`, `nativeView`, …). Those returning `Reply<T>` may reply later: `offTheRecord`, `delete`,
     `fetchIcon`, `clearBrowsingData`, `evaluate`, `askBeforeLeaving`, `enterPip`, `coverPage`, `devToolsCall`,
-    `beginTracing`, `endTracing`. Commands the app sends without waiting (most `tab.call` methods, `app.quit`,
-  `profile.release`) only log a failure, `unsupported` included; callers learn nothing from them.
+    `beginTracing`, `endTracing`. Commands the app sends without waiting (most `tab.call` methods, `app.quit`)
+    only log a failure, `unsupported` included; callers learn nothing from them.
 - **Engine-owned completions.** The engine never hands the app's `reply` pointer straight to a service. Every reply
   goes through an engine trampoline that runs on the UI thread, including completions fired from a destructor
   (`Reply::~Reply` answers `"no reply"`). The trampoline delivers only while the app is live:

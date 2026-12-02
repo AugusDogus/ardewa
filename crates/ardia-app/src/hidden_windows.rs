@@ -606,8 +606,12 @@ impl AppCoordinator {
             Err(_) => return self.hidden(|book| book.defer(window, now)),
             Ok(_) => {}
         }
-        let Ok(tabs) = engine.tabs_for_profile(window, profile) else {
-            return self.hidden(|book| book.defer(window, now));
+        let tabs = match engine.tabs_for_profile(window, profile) {
+            Ok(tabs) => tabs,
+            Err(_) if !crate::reconcile::engine_profile_live(engine.as_ref(), profile) => {
+                Vec::new()
+            }
+            Err(_) => return self.hidden(|book| book.defer(window, now)),
         };
         let departures = self.hidden(|book| book.settle(window, &tabs));
         self.confirm_departures(departures, now);

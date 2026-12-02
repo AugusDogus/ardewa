@@ -1112,7 +1112,10 @@ fn sidebar_ink_opacity(ink: RgbaColor, backdrops: &[RgbaColor], target: f32) -> 
 }
 
 fn shown_contrast(c: RgbaColor, surface: RgbaColor) -> f32 {
-    backdrop_over(c, surface).contrast_ratio(surface)
+    let opaque = surface.opaque();
+    backdrop_over(c, opaque)
+        .contrast_ratio(opaque)
+        .min(c.over(opaque).contrast_ratio(opaque))
 }
 
 pub fn popover_field_surface(roles: &ColorRoles) -> RgbaColor {

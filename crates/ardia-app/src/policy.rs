@@ -365,6 +365,13 @@ impl AppCoordinator {
                     w.kind == WindowKind::Main
                         && (&w.profile_id == owner
                             || bridge.profiles.engine_of(&w.profile_id) == profile
+                            || (!w.profile_id.is_incognito()
+                                && state.profiles.contains_key(owner)
+                                && state.profiles.contains_key(&w.profile_id)
+                                && crate::reconcile::canonical_profile_folder(
+                                    &state,
+                                    &w.profile_id,
+                                ) == crate::reconcile::canonical_profile_folder(&state, owner))
                             || !state.view_tabs(w.id.as_str(), Some(owner)).is_empty())
                 }
             })?;

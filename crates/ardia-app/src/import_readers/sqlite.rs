@@ -182,6 +182,22 @@ thread_local! {
     static PROGRESS_HOOK: std::cell::RefCell<Option<ProgressHook>> = const {
         std::cell::RefCell::new(None)
     };
+    static STAGING_ROOT: std::cell::RefCell<Option<PathBuf>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
+
+#[cfg(test)]
+pub(crate) fn with_staging_root<R>(root: &Path, run: impl FnOnce() -> R) -> R {
+    struct Reset(Option<PathBuf>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            STAGING_ROOT.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let previous = STAGING_ROOT.with(|slot| slot.borrow_mut().replace(root.to_path_buf()));
+    let _reset = Reset(previous);
+    run()
 }
 
 #[cfg(test)]
@@ -321,10 +337,18 @@ fn private_dir(path: &Path) -> std::io::Result<()> {
     if made == 0 { Err(problem) } else { Ok(()) }
 }
 
+fn staging_parent() -> PathBuf {
+    #[cfg(test)]
+    if let Some(root) = STAGING_ROOT.with(|slot| slot.borrow().clone()) {
+        return root;
+    }
+    std::env::temp_dir()
+}
+
 fn unique_dir() -> PathBuf {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    std::env::temp_dir().join(format!(
+    staging_parent().join(format!(
         "ardia-import-{}-{n}-{}",
         std::process::id(),
         uuid::Uuid::new_v4()

@@ -413,9 +413,9 @@ impl DragState {
 
     pub fn live(&self) -> bool {
         self.dragging.is_some()
-            || self
-                .external_at
-                .is_some_and(|at| at.elapsed() < Duration::from_millis(EXTERNAL_HOLD_MS))
+            || self.external_at.is_some_and(|at| {
+                crate::sidebar::motion_clock::since(at) < Duration::from_millis(EXTERNAL_HOLD_MS)
+            })
     }
 }
 
@@ -1486,8 +1486,10 @@ fn aim_edge(
         let _ = cx.update(|window, cx| {
             let fire = with_drag(&key, |s| {
                 let held = s.edge == Some(edge)
-                    && s.edge_since
-                        .is_some_and(|t| t.elapsed() >= Duration::from_millis(EDGE_HOLD_MS));
+                    && s.edge_since.is_some_and(|t| {
+                        crate::sidebar::motion_clock::since(t)
+                            >= Duration::from_millis(EDGE_HOLD_MS)
+                    });
                 if held {
                     s.edge = None;
                     s.edge_since = None;

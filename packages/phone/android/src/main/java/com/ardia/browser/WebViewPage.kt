@@ -662,7 +662,7 @@ internal class WebViewPage(
     }
 
     private fun installScriptlets(web: WebView, url: String) {
-        if (web === webView && engine.supportsDocumentStartScripts) scriptlets.show(url)
+        if (web === webView && engine.supportsDocumentStartScripts) scriptlets.pageStarted(url)
     }
 
     internal fun refreshScriptlets() {

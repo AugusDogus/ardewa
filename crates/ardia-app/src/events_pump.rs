@@ -1189,10 +1189,19 @@ impl AppCoordinator {
             .map(|tab| tab.profile_id.clone())
             .into_iter()
             .chain(state.window(window.as_str()).map(|w| w.profile_id.clone()));
+        let owner_folder = state
+            .profiles
+            .contains_key(&owner)
+            .then(|| crate::reconcile::canonical_profile_folder(&state, &owner));
         let bridge = self.bridge.lock();
         let shares = |profile: &ProfileId| {
             *profile == owner
                 || engine_profile.is_some_and(|id| bridge.profiles.engine_of(profile) == Some(id))
+                || owner_folder.as_deref().is_some_and(|folder| {
+                    !profile.is_incognito()
+                        && state.profiles.contains_key(profile)
+                        && crate::reconcile::canonical_profile_folder(&state, profile) == folder
+                })
         };
         let chosen = candidates.into_iter().find(|profile| shares(profile));
         drop(bridge);
@@ -1221,6 +1230,10 @@ impl AppCoordinator {
                     .first()
                     .and_then(|window| state.window(window.as_str()))
                     .map(|window| window.profile_id.clone());
+                let owner_folder = state
+                    .profiles
+                    .contains_key(owner)
+                    .then(|| crate::reconcile::canonical_profile_folder(&state, owner));
                 let bridge = self.bridge.lock();
                 let front = focused
                     .into_iter()
@@ -1229,6 +1242,12 @@ impl AppCoordinator {
                         profile == owner
                             || (engine_profile.is_some()
                                 && bridge.profiles.engine_of(profile) == engine_profile)
+                            || owner_folder.as_deref().is_some_and(|folder| {
+                                !profile.is_incognito()
+                                    && state.profiles.contains_key(profile)
+                                    && crate::reconcile::canonical_profile_folder(&state, profile)
+                                        == folder
+                            })
                     });
                 drop(bridge);
                 match front {
@@ -1444,6 +1463,12 @@ impl AppCoordinator {
         };
         if let Some(known) = self.state_tab(tab) {
             let state = self.store.snapshot();
+            if let Some(listed) = state.tab(known.as_str()) {
+                self.bridge
+                    .lock()
+                    .stale_profile_recoveries
+                    .remove(&listed.profile_id);
+            }
             let moved = state
                 .tab(known.as_str())
                 .is_some_and(|t| t.window_id != state_window);
@@ -2032,16 +2057,19 @@ impl AppCoordinator {
             }
             return;
         }
-        let (state_tab, ours, window_closing) = {
+        let (state_tab, bound_engine_profile, ours, window_closing) = {
             let mut bridge = self.bridge.lock();
             let ours = bridge.closing_tabs.remove(&tab);
             let state_tab = bridge.tabs.by_right(&tab).cloned();
+            let bound_engine_profile = state_tab
+                .as_ref()
+                .and_then(|t| bridge.tab_engine_profiles.get(t).copied());
             let window_closing = state_tab
                 .as_ref()
                 .and_then(|t| bridge.tab_homes.get(t))
                 .and_then(|w| bridge.windows.by_left(w))
                 .is_some_and(|w| bridge.closing_windows.contains_key(w));
-            (state_tab, ours, window_closing)
+            (state_tab, bound_engine_profile, ours, window_closing)
         };
         let Some(state_tab) = state_tab else {
             return;
@@ -2054,6 +2082,29 @@ impl AppCoordinator {
         let Some(listed) = state.tab(state_tab.as_str()) else {
             return;
         };
+        if let Some((bound_profile, Some(bound_epoch))) = bound_engine_profile
+            && self.bridge.lock().profiles.epoch(bound_profile) != Some(bound_epoch)
+        {
+            self.mark_dirty();
+            return;
+        }
+        if let Some(engine) = self.engine() {
+            let current_profile = self.engine_profile(&listed.profile_id);
+            let check_profile = bound_engine_profile
+                .map(|(engine_profile, _)| engine_profile)
+                .or(current_profile);
+            if let Some(engine_profile) = check_profile
+                && !crate::reconcile::engine_profile_live(engine.as_ref(), engine_profile)
+            {
+                if current_profile == Some(engine_profile) {
+                    self.recover_stale_engine_profile(engine_profile, &listed.profile_id);
+                    let _ = self.resolve_profile(&listed.profile_id);
+                } else {
+                    self.mark_dirty();
+                }
+                return;
+            }
+        }
         let single = state
             .window(listed.window_id.as_str())
             .is_some_and(|w| w.kind == WindowKind::LittleArdia);

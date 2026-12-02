@@ -787,6 +787,24 @@ fn chromium_tab_id(answer: &Value) -> Option<i32> {
         .and_then(|tab| i32::try_from(tab).ok())
 }
 
+fn is_missing_profile_error(error: &EngineError) -> bool {
+    match error {
+        EngineError::UnknownProfile(_) => true,
+        EngineError::Failed(message) | EngineError::Service { message, .. } => {
+            let lower = message.to_ascii_lowercase();
+            lower.contains("profile")
+                && (lower.contains("not load")
+                    || lower.contains("didn't load")
+                    || lower.contains("unknown")
+                    || lower.contains("missing")
+                    || lower.contains("destroyed")
+                    || lower.contains("released")
+                    || lower.contains("closed"))
+        }
+        _ => false,
+    }
+}
+
 fn acknowledged(verb: &str, answer: &Value) -> EngineResult<()> {
     if answer.get("ok").and_then(Value::as_bool) == Some(true) {
         Ok(())
@@ -1359,9 +1377,19 @@ impl DesktopShared {
         let Phase::Opening { close, show } = entry.phase else {
             return Settled::Gone;
         };
+        let window_live = entry
+            .window
+            .is_some_and(|window| state.windows.contains_key(&window));
         let settled = match answer {
             Err(error) => {
                 log::warn!("the desktop host couldn't open {tab}: {error}");
+                if !close
+                    && window_live
+                    && let Some(profile) = entry.info.profile
+                    && is_missing_profile_error(&error)
+                {
+                    state.profiles.remove(&profile);
+                }
                 state.forget_tab(tab, &mut events);
                 Settled::Release
             }
@@ -2103,6 +2131,15 @@ impl<T: DesktopTransport> BrowserEngine for DesktopEngine<T> {
     }
 
     fn load_profile(&self, directory_name: &str) -> Reply<EngineProfileId> {
+        let bad = directory_name.is_empty()
+            || directory_name == "."
+            || directory_name == ".."
+            || directory_name.contains(['/', '\\', '\0']);
+        if bad {
+            return Reply::err(EngineError::bad_argument(
+                "a profile is a folder name inside the data folder",
+            ));
+        }
         let mut state = self.shared.state.lock();
         if !state.started {
             return Reply::err(EngineError::NotStarted);
@@ -2141,7 +2178,20 @@ impl<T: DesktopTransport> BrowserEngine for DesktopEngine<T> {
         match command {
             ProfileCommand::Release => {
                 self.require_host("release profiles")?;
-                self.fire("profile.release", json!({ "profile": name }), 0)
+                match self
+                    .sync("profile.release", json!({ "profile": name }), 0)
+                    .and_then(|answer| acknowledged("profile.release", &answer))
+                {
+                    Ok(()) => {
+                        self.shared.state.lock().profiles.remove(&profile);
+                        Ok(())
+                    }
+                    Err(error) if is_missing_profile_error(&error) => {
+                        self.shared.state.lock().profiles.remove(&profile);
+                        Err(EngineError::UnknownProfile(profile))
+                    }
+                    Err(error) => Err(error),
+                }
             }
             _ => Err(EngineError::Unsupported(
                 "change that profile setting on this platform",
@@ -5481,5 +5531,128 @@ void ac_engine_call(const char *name, const char *profile, const char *args, voi
             None,
         );
         assert_eq!(fresh.drain().len(), 1);
+    }
+
+    #[test]
+    fn missing_profile_service_error_evicts_profile_and_release_checks_host_reply() {
+        let (engine, host, window, profile) = desktop();
+        *host.defer.lock() = true;
+        let tab = engine
+            .open_tab(
+                window,
+                OpenTab {
+                    profile,
+                    url: "https://missing.example/".into(),
+                    foreground: true,
+                },
+            )
+            .unwrap();
+        let finish = host.deferred.lock().remove(0);
+        finish(Err(EngineError::Service {
+            service: "tab.create".into(),
+            message: "the profile did not load".into(),
+        }));
+        assert!(matches!(
+            engine.profile_info(profile),
+            Err(EngineError::UnknownProfile(id)) if id == profile
+        ));
+        assert!(engine.tab_info(tab).is_err());
+
+        let second = block_on(engine.load_profile("Profile work")).unwrap();
+        host.refuse.lock().push("profile.release".into());
+        assert!(engine.release_profile(second).is_err());
+        assert!(
+            engine.profile_info(second).is_ok(),
+            "a rejected profile.release must keep the cached profile handle"
+        );
+
+        host.refuse.lock().clear();
+        engine.release_profile(second).unwrap();
+        assert!(matches!(
+            engine.profile_info(second),
+            Err(EngineError::UnknownProfile(id)) if id == second
+        ));
+    }
+
+    #[test]
+    fn closing_a_window_during_tab_create_keeps_shared_profile_alive() {
+        let (engine, host, first_window, profile) = desktop();
+        let second_window = engine
+            .attach_window(NativeWindowHandle(0x6000 as *mut c_void))
+            .unwrap();
+        *host.defer.lock() = true;
+        let first_tab = engine
+            .open_tab(
+                first_window,
+                OpenTab {
+                    profile,
+                    url: "https://first.example/".into(),
+                    foreground: true,
+                },
+            )
+            .unwrap();
+        let second_tab = engine
+            .open_tab(
+                second_window,
+                OpenTab {
+                    profile,
+                    url: "https://second.example/".into(),
+                    foreground: true,
+                },
+            )
+            .unwrap();
+        engine
+            .window_command(first_window, WindowCommand::Close)
+            .unwrap();
+
+        let finish_first = host.deferred.lock().remove(0);
+        let finish_second = host.deferred.lock().remove(0);
+        finish_second(Ok(json!({ "tab": 11 })));
+        finish_first(Err(EngineError::Service {
+            service: "tab.create".into(),
+            message: "the profile did not load".into(),
+        }));
+
+        assert!(
+            engine.profile_info(profile).is_ok(),
+            "a failed tab.create for a closed parent window must not evict the shared profile"
+        );
+        assert!(engine.tab_info(first_tab).is_err());
+        assert!(engine.tab_info(second_tab).is_ok());
+
+        let third_tab = engine
+            .open_tab(
+                second_window,
+                OpenTab {
+                    profile,
+                    url: "https://third.example/".into(),
+                    foreground: false,
+                },
+            )
+            .unwrap();
+        let finish_third = host.deferred.lock().remove(0);
+        finish_third(Err(EngineError::Service {
+            service: "tab.create".into(),
+            message: "the window closed".into(),
+        }));
+        assert!(
+            engine.profile_info(profile).is_ok(),
+            "a closed-window host error must not evict the shared profile"
+        );
+        assert!(engine.tab_info(third_tab).is_err());
+    }
+
+    #[test]
+    fn load_profile_rejects_invalid_folder_names() {
+        let (engine, _host, _window, _profile) = desktop();
+        for invalid in ["", ".", "..", "Profile team/a", r"Profile team\a", "a\0b"] {
+            assert!(
+                matches!(
+                    block_on(engine.load_profile(invalid)),
+                    Err(EngineError::BadArgument(_))
+                ),
+                "expected BadArgument for {invalid:?}"
+            );
+        }
     }
 }

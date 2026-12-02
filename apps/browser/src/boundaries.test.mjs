@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import inventory from "./boundaries.json" with { type: "json" };
-import { evaluateCalls, listenerCalls as parsedListenerCalls, messageCalls } from "../../../scripts/security/boundary-detectors.mjs";
+import { evaluateCalls, listenerCalls as parsedListenerCalls, messageCalls, rustTestOnlyFiles } from "../../../scripts/security/boundary-detectors.mjs";
 
 const ROOT = fileURLToPath(new URL("../../../", import.meta.url));
 const onDisk = new Map();
@@ -87,7 +87,11 @@ function rustAdapterImpls(text) {
 const RUST_SOCKET_AREA = /^\s*area: "([^"\n]*)",/gm;
 const RUST_TABLE_METHOD = /^\s*name: "([^".\n]*)\.[^"\n]*",/gm;
 const RUST_TABLE_DIR = "crates/ardia-app/src/control_ops/";
-const rustSources = () => walk(CRATES, (n) => n.endsWith(".rs") && n !== "tests.rs").filter((f) => !f.includes("/tests/"));
+const ALL_RUST_FILES = walk(CRATES, (n) => n.endsWith(".rs"));
+const rustSources = (read) => {
+  const testOnly = rustTestOnlyFiles(ALL_RUST_FILES, read);
+  return ALL_RUST_FILES.filter((f) => !testOnly.has(f));
+};
 
 const listenedEvents = (text) => matches(text, listenerPatterns(text).named);
 
@@ -135,7 +139,8 @@ function detectedEntries(read = readFromDisk) {
     if (n) add("raw-settings-write", f.slice("apps/browser/src/".length), { count: n });
   }
 
-  for (const f of rustSources()) {
+  const rustFiles = rustSources(read);
+  for (const f of rustFiles) {
     const text = read(f);
     const file = f.slice(CRATES.length + 1);
     const handlers = count(text, RUST_SCRIPT_HANDLER);
@@ -146,7 +151,7 @@ function detectedEntries(read = readFromDisk) {
     if (drops) add("rust-external-drop", file, { count: drops });
     for (const name of rustAdapterImpls(text)) add("rust-sync-adapter", `${file}#${name}`);
   }
-  const tables = rustSources().filter((f) => f.startsWith(RUST_TABLE_DIR) && read(f).includes("SocketMethod {"));
+  const tables = rustFiles.filter((f) => f.startsWith(RUST_TABLE_DIR) && read(f).includes("SocketMethod {"));
   const areas = [...matches(read(`${CRATES}/ardia-app/src/control_protocol.rs`), RUST_SOCKET_AREA), ...tables.flatMap((f) => matches(read(f), RUST_TABLE_METHOD))];
   for (const area of unique(areas)) {
     if (KIND.test(area)) add("rust-socket-area", area, { count: areas.filter((a) => a === area).length });
@@ -267,6 +272,8 @@ const PROMISED_FORMS = {
     { form: "generics over several lines", file: "crates/ardia-app/src/sync_engine/adapters/tabs.rs", code: "impl<\n    A: Adapter,\n    B: Clone,\n> Adapter\n    for MultilineAdapter<A, B>\n{}", missing: "rust-sync-adapter:ardia-app/src/sync_engine/adapters/tabs.rs#MultilineAdapter" },
     { form: "an absolute trait path", file: "crates/ardia-app/src/sync_engine/adapters/tabs.rs", code: "impl ::ardia_state::sync_engine::scope::Adapter for AbsoluteAdapter {}", missing: "rust-sync-adapter:ardia-app/src/sync_engine/adapters/tabs.rs#AbsoluteAdapter" },
     { form: "an impl of another trait named like Adapter doesn't count", file: "crates/ardia-app/src/sync_engine/adapters/tabs.rs", code: "impl FixtureAdapterLike for Thing {}\nimpl Adapters for Other {}", unchanged: "rust-sync-adapter:ardia-app/src/sync_engine/adapters/tabs.rs" },
+    { form: "an Adapter impl in a #[cfg(test)] module doesn't count", file: "crates/ardia-app/src/sync_engine/adapters/tests_support.rs", code: "impl Adapter for TestOnlySupportAdapter {}", unchanged: "rust-sync-adapter:ardia-app/src/sync_engine/adapters/tests_support.rs" },
+    { form: "an Adapter impl in a #[cfg(all(test, unix))] module doesn't count", file: "crates/ardia-app/src/sync_engine/growth_invariants.rs", code: "impl Adapter for TestOnlyGrowthAdapter {}", unchanged: "rust-sync-adapter:ardia-app/src/sync_engine/growth_invariants.rs" },
     { form: "a socket method in an area with a row", file: "crates/ardia-app/src/control_protocol.rs", code: '    area: "tabs",', changed: "rust-socket-area:tabs" },
     { form: "a socket method in a new area", file: "crates/ardia-app/src/control_protocol.rs", code: '    area: "fixture",', missing: "rust-socket-area:fixture" },
     { form: "a socket area outside the grammar fails", file: "crates/ardia-app/src/control_protocol.rs", code: '    area: "has space",', outside: '"has space"' },
@@ -294,4 +301,51 @@ const customEventsIn = (path, text) => (path.endsWith(".js") ? parsedListenerCal
 test("no page script listens for a DOM event a page can name itself", () => {
   for (const f of [PAGE_SCRIPT]) assert.deepEqual(customEventsIn(f, readFromDisk(f)), [], `${f}: a custom DOM event any page can dispatch needs a row in customEvents and a trusted-sender check`);
   assert.deepEqual(customEventsIn("fixture.js", 'const { addEventListener: hear } = EventTarget.prototype; document.addEventListener("ardia-hide-element", f); apply(hear, document, ["ardia-pick", f]);'), ["ardia-hide-element", "ardia-pick"]);
+});
+
+test("Rust test-only modules are skipped without hiding production modules", () => {
+  const files = {
+    "crates/demo/src/lib.rs": [
+      "#[cfg(test)] mod unit_only;",
+      "#[cfg(all(test, unix))] pub(crate) mod unix_only;",
+      "#[cfg(test)] #[path = \"custom_cases.rs\"] mod cases;",
+      "#[cfg(test)] mod dir_suite;",
+      "#[cfg(any(test, windows))] pub mod prod_or_test;",
+      "#[cfg(not(test))] mod prod_only;",
+      "#[cfg(test)] pub fn helper() {}",
+      "mod after_test_fn;",
+      "const LITERAL: &str = \"#[cfg(test)] mod fake_skip;\";",
+      "mod fake_skip;",
+      "#[cfg(test)] mod shared_both;",
+      "#[path = \"shared_both.rs\"] mod prod_shared_both;",
+      "mod inner_cfg_file;",
+    ].join("\n"),
+    "crates/demo/src/unit_only.rs": "impl Adapter for UnitOnlyAdapter {}",
+    "crates/demo/src/unix_only.rs": "impl Adapter for UnixOnlyAdapter {}",
+    "crates/demo/src/custom_cases.rs": "impl Adapter for CasesAdapter {}",
+    "crates/demo/src/dir_suite/mod.rs": "pub mod child;",
+    "crates/demo/src/dir_suite/child.rs": "impl Adapter for ChildAdapter {}",
+    "crates/demo/src/prod_or_test.rs": "impl Adapter for ProdOrTestAdapter {}",
+    "crates/demo/src/prod_only.rs": "impl Adapter for ProdOnlyAdapter {}",
+    "crates/demo/src/after_test_fn.rs": "impl Adapter for AfterTestFnAdapter {}",
+    "crates/demo/src/fake_skip.rs": "impl Adapter for FakeSkipAdapter {}",
+    "crates/demo/src/shared_both.rs": "impl Adapter for SharedBothAdapter {}",
+    "crates/demo/src/inner_cfg_file.rs": "#![cfg(all(test, unix))]\nmod inner_child;",
+    "crates/demo/src/inner_cfg_file/inner_child.rs": "impl Adapter for InnerChildAdapter {}",
+  };
+  const skipped = [...rustTestOnlyFiles(Object.keys(files), (p) => files[p])].sort();
+  assert.deepEqual(skipped, [
+    "crates/demo/src/custom_cases.rs",
+    "crates/demo/src/dir_suite/child.rs",
+    "crates/demo/src/dir_suite/mod.rs",
+    "crates/demo/src/inner_cfg_file.rs",
+    "crates/demo/src/inner_cfg_file/inner_child.rs",
+    "crates/demo/src/unit_only.rs",
+    "crates/demo/src/unix_only.rs",
+  ]);
+  const added = withAdded({
+    "crates/ardia-app/src/sync_engine/adapters/tests_support.rs": "impl Adapter for FixtureOnlyAdapter {}",
+    "crates/ardia-app/src/sync_engine/store/harness/crash.rs": "impl Adapter for HarnessOnlyAdapter {}",
+  });
+  assert.deepEqual(unlisted(detectedEntries(added)).missing, []);
 });

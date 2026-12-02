@@ -3320,7 +3320,8 @@ pub(crate) mod tests {
         };
         let t0: Millis = 1_000 * UNUSED_SWEEP_MS + 10_000;
         world.app.lifecycle_tick_at(steady, None, t0);
-        let work_folder = world.app.store().snapshot().engine_profile(&work);
+        let work_folder =
+            crate::reconcile::canonical_profile_folder(&world.app.store().snapshot(), &work);
         {
             let mut bridge = world.app.bridge.lock();
             let mut loaded = HashSet::new();

@@ -108,6 +108,19 @@ class PageScriptletsTest {
     }
 
     @Test
+    fun aPageStartWhileAnOlderRequestWorksOutItsPolicyIsNotUndoneByThatRequest() {
+        val page = Page()
+        page.scriptlets.navigate("https://first.example/")
+        assertEquals(listOf("scriptlets"), page.registered)
+        page.duringPolicy = { page.scriptlets.pageStarted("https://trusted.example/") }
+        request(page, "https://posted.example/")
+        page.main.runAll()
+        assertEquals(emptyList<String>(), page.registered)
+        page.scriptlets.refresh()
+        assertEquals(emptyList<String>(), page.registered)
+    }
+
+    @Test
     fun aTeardownWhileTheRequestWorksOutItsPolicyRegistersNothingOnTheNextWebView() {
         val page = Page()
         page.scriptlets.navigate("https://trusted.example/")

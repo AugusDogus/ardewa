@@ -31,8 +31,21 @@ pub struct NewTabPages {
 }
 
 impl NewTabPages {
+    pub fn has_waiter(&self, profile: &ProfileId) -> bool {
+        self.book.has_waiter(profile)
+    }
+
+    pub fn forget_profile(&mut self, profile: &ProfileId) {
+        self.book.forget_profile(profile);
+    }
+
     pub(crate) fn forget_extension_list(&mut self, profile: &ProfileId) {
         self.book.forget_list(profile);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_list(&mut self, profile: ProfileId, list: Vec<NewTabCandidate>, now: i64) {
+        let _ = self.book.set_list(profile, list, now);
     }
 }
 
@@ -242,13 +255,25 @@ impl AppCoordinator {
         profile_dir: String,
         request: Arc<()>,
     ) {
+        let expected_folder =
+            crate::reconcile::canonical_profile_folder(&self.store().snapshot(), profile);
+        let expected_gen = self.bridge.lock().profile_generation(profile);
         let me = self.weak();
         let profile = profile.clone();
         self.spawn(async move {
             let list = read_new_tab_candidates(listed, profile_dir).await;
-            if let Some(me) = me.upgrade() {
-                me.new_tab_list_arrived(profile, list, &request);
+            let Some(me) = me.upgrade() else {
+                return;
+            };
+            let current_state = me.store().snapshot();
+            if !current_state.profiles.contains_key(&profile)
+                || crate::reconcile::canonical_profile_folder(&current_state, &profile)
+                    != expected_folder
+                || me.bridge.lock().profile_generation(&profile) != expected_gen
+            {
+                return;
             }
+            me.new_tab_list_arrived(profile, list, &request);
         });
     }
 

@@ -178,6 +178,7 @@ pub struct SettingsWindowView {
     pub(crate) sync: sync_sheets::SyncUi,
     pub(crate) scale_menu: bool,
     pub(crate) system: rows::System,
+    app_icons: std::cell::OnceCell<Vec<crate::host::AppIconChoice>>,
     pub(crate) login: Option<crate::host::LoginItemState>,
     pub(crate) menu: Option<SharedString>,
     pub(crate) profile: Option<ardia_state::ProfileId>,
@@ -342,6 +343,7 @@ impl SettingsWindowView {
             sync: sync_sheets::SyncUi::default(),
             scale_menu: false,
             system: rows::System::default(),
+            app_icons: std::cell::OnceCell::new(),
             login: None,
             menu: None,
             profile: requested.as_ref().and_then(|d| d.profile.clone()),
@@ -624,6 +626,10 @@ impl SettingsWindowView {
             self.scroll.set_offset(gpui::point(px(0.), px(0.)));
             cx.notify();
         }
+    }
+
+    pub(crate) fn app_icons(&self) -> &[crate::host::AppIconChoice] {
+        self.app_icons.get_or_init(|| self.host.app_icons())
     }
 
     pub fn detail(&self) -> Option<&subpages::Detail> {

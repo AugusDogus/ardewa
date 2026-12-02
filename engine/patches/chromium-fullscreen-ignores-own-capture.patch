@@ -1,0 +1,54 @@
+diff --git a/chrome/browser/ui/exclusive_access/fullscreen_controller.cc b/chrome/browser/ui/exclusive_access/fullscreen_controller.cc
+--- a/chrome/browser/ui/exclusive_access/fullscreen_controller.cc
++++ b/chrome/browser/ui/exclusive_access/fullscreen_controller.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "chrome/browser/ui/exclusive_access/fullscreen_controller.h"
+ 
++#include "ardia/core/ac_content_hooks.h"  // nogncheck
+ #include "base/auto_reset.h"
+ #include "base/check.h"
+ #include "base/command_line.h"
+@@ -712,7 +713,9 @@
+   }
+ 
+   if (enter_fullscreen) {
+-    if (web_contents->IsBeingVisiblyCaptured()) {
++    if (exclusive_access_tab() != web_contents &&
++        (content::ArdiaIsVisiblyCapturedByOthers(web_contents) ||
++         IsFullscreenWithinTab(web_contents))) {
+       FullscreenWithinTabHelper::CreateForWebContents(web_contents);
+       FullscreenWithinTabHelper::FromWebContents(web_contents)
+           ->SetIsFullscreenWithinTab(true);
+diff --git a/content/browser/web_contents/web_contents_impl.cc b/content/browser/web_contents/web_contents_impl.cc
+--- a/content/browser/web_contents/web_contents_impl.cc
++++ b/content/browser/web_contents/web_contents_impl.cc
+@@ -2882,10 +2882,27 @@
+   return visible_capturer_count_ + hidden_capturer_count_ > 0;
+ }
+ 
++namespace {
++thread_local int g_ardia_own_visible_capture_offset = 0;
++}
++
+ bool WebContentsImpl::IsBeingVisiblyCaptured() {
+-  return visible_capturer_count_ > 0;
++  return visible_capturer_count_ > g_ardia_own_visible_capture_offset;
+ }
+ 
++int (*g_ardia_own_visible_capture_count)(WebContents* contents) = nullptr;
++
++bool ArdiaIsVisiblyCapturedByOthers(WebContents* contents) {
++  if (!contents) {
++    return false;
++  }
++  const int own = std::max(0, g_ardia_own_visible_capture_count
++                                  ? g_ardia_own_visible_capture_count(contents)
++                                  : 0);
++  base::AutoReset<int> offset(&g_ardia_own_visible_capture_offset, own);
++  return contents->IsBeingVisiblyCaptured();
++}
++
+ void WebContentsImpl::OnCapturerCountChanged() {
+   view_->OnCapturerCountChanged();
+   if (surface_embed_connector_) {

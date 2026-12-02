@@ -108,12 +108,79 @@ top=$(git rev-parse --show-toplevel 2>/dev/null) || { say "CI needs a git checko
 cd "$top" || exit 75
 say "$blocked; sending it to CI"
 
+validate_crates_list() {
+  local raw="$1"
+  local parts=()
+  local token
+  case "$raw" in
+    *$'\n'* | *$'\r'* | "") return 1 ;;
+    all | none) return 0 ;;
+    ,* | *, | *,,*) return 1 ;;
+  esac
+  IFS=, read -r -a parts <<<"$raw"
+  ((${#parts[@]} > 0)) || return 1
+  for token in "${parts[@]}"; do
+    if [[ "$token" == all || "$token" == none || ! "$token" =~ ^[A-Za-z0-9_][A-Za-z0-9_-]*$ ]]; then
+      return 1
+    fi
+  done
+  return 0
+}
+
 [[ "$1" == "$top/"* ]] && set -- "${1#"$top/"}" "${@:2}"
 if [[ "$(basename "$1")" == gpui-checks.sh ]]; then
   args=()
-  for arg in "$@"; do
-    if [[ $arg == --touched ]]; then
-      args+=(--crates "$("$top/scripts/gpui-checks.sh" --print-touched)")
+  skip_next=0
+  for ((i = 1; i <= $#; i++)); do
+    arg="${!i}"
+    if ((skip_next == 1)); then
+      skip_next=0
+      continue
+    fi
+    if [[ "$arg" == --touched ]]; then
+      touched_status=0
+      touched_raw=$("$top/scripts/gpui-checks.sh" --print-touched; rc=$?; printf x; exit "$rc") || touched_status=$?
+      if ((touched_status != 0)); then
+        say "couldn't resolve --touched crates via scripts/gpui-checks.sh --print-touched"
+        exit 1
+      fi
+      touched="${touched_raw%x}"
+      touched="${touched%$'\n'}"
+      if ! validate_crates_list "$touched"; then
+        say "scripts/gpui-checks.sh --print-touched returned an invalid crate list: '$touched'"
+        exit 1
+      fi
+      if [[ "$touched" == none ]]; then
+        if ! dirty_crates=$(git -C "$top" status --porcelain -- crates); then
+          say "couldn't check crates/ status to verify --touched result 'none'"
+          exit 1
+        fi
+        if [[ -n "$dirty_crates" ]]; then
+          say "scripts/gpui-checks.sh --print-touched returned 'none' while crates/ has local changes"
+          exit 1
+        fi
+      fi
+      args+=(--crates "$touched")
+    elif [[ "$arg" == --crates ]]; then
+      next_i=$((i + 1))
+      if ((next_i > $#)); then
+        say "scripts/gpui-checks.sh --crates needs a crate list"
+        exit 64
+      fi
+      next_val="${!next_i}"
+      if ! validate_crates_list "$next_val"; then
+        say "scripts/gpui-checks.sh --crates has an invalid crate list: '$next_val'"
+        exit 64
+      fi
+      args+=(--crates "$next_val")
+      skip_next=1
+    elif [[ "$arg" == --crates=* ]]; then
+      next_val="${arg#--crates=}"
+      if ! validate_crates_list "$next_val"; then
+        say "scripts/gpui-checks.sh --crates has an invalid crate list: '$next_val'"
+        exit 64
+      fi
+      args+=("$arg")
     else
       args+=("$arg")
     fi

@@ -83,6 +83,23 @@ impl BlockerBook {
     pub fn session_filters(&self, profile: &ProfileId) -> &[String] {
         self.session.get(profile).map_or(&[], Vec::as_slice)
     }
+
+    pub(crate) fn is_busy(&self, profile: EngineProfileId) -> bool {
+        self.locks
+            .get(&profile)
+            .is_some_and(|lock| lock.try_lock().is_none())
+    }
+
+    pub(crate) fn forget_profile(&mut self, profile: EngineProfileId) {
+        self.loaded.remove(&profile);
+        self.pages.remove(&profile);
+        self.locks.remove(&profile);
+        self.uses.remove(&profile);
+        self.waiting.retain(|id| *id != profile);
+        if self.default_profile == Some(profile) {
+            self.default_profile = None;
+        }
+    }
 }
 
 pub fn is_blocked_page(url: &str) -> bool {
@@ -493,6 +510,12 @@ impl AppCoordinator {
             .pages
             .insert(profile, (window, tab));
         Ok(tab)
+    }
+
+    pub(crate) fn close_blocker_for_profile(&self, profile: EngineProfileId) {
+        self.close_blocker_page(profile);
+        self.close_blocker_window(profile);
+        self.bridge.lock().blocker.forget_profile(profile);
     }
 
     fn close_blocker_page(&self, profile: EngineProfileId) {

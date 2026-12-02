@@ -27,7 +27,12 @@ internal class PageScriptlets(
         show(url)
     }
 
-    fun show(url: String) {
+    fun pageStarted(url: String) {
+        generation++
+        show(url)
+    }
+
+    private fun show(url: String) {
         this.url = url
         install(policyFor(url))
     }

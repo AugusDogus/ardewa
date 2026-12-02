@@ -535,7 +535,11 @@ enum ExtensionLoadStage {
 }
 
 impl crate::coordinator::Bridge {
-    fn begin_extension_load(&mut self, profile: &ProfileId, refresh: bool) -> Option<Arc<()>> {
+    pub(crate) fn begin_extension_load(
+        &mut self,
+        profile: &ProfileId,
+        refresh: bool,
+    ) -> Option<Arc<()>> {
         if let Some(load) = self.extension_loads.get_mut(profile) {
             match &mut load.stage {
                 ExtensionLoadStage::Listing { refresh: again } => {
@@ -804,6 +808,9 @@ impl AppCoordinator {
         let default_profile =
             self.store().snapshot().settings.default_profile_id == profile.as_str();
         let consent = crate::counted::token();
+        let expected_folder =
+            crate::reconcile::canonical_profile_folder(&self.store().snapshot(), profile);
+        let expected_gen = self.bridge.lock().profile_generation(profile);
         let reply = services.extensions().list();
         let me = self.weak();
         let profile = profile.clone();
@@ -830,10 +837,15 @@ impl AppCoordinator {
             let Some(me) = me.upgrade() else {
                 return;
             };
-            if !me
-                .bridge
-                .lock()
-                .is_latest_extension_load(&profile, &request)
+            let current_state = me.store().snapshot();
+            if !current_state.profiles.contains_key(&profile)
+                || crate::reconcile::canonical_profile_folder(&current_state, &profile)
+                    != expected_folder
+                || me.bridge.lock().profile_generation(&profile) != expected_gen
+                || !me
+                    .bridge
+                    .lock()
+                    .is_latest_extension_load(&profile, &request)
             {
                 return;
             }

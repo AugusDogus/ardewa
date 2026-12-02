@@ -77,17 +77,58 @@ own_changes() {
 }
 
 touched_crates() {
-  local changes line path name names=""
+  local changes line path name names="" saw_change=0
   changes="$(own_changes "$(change_base)" "$(working_tree)")" || { echo all; return; }
   while IFS= read -r line; do
     [ -n "$line" ] || continue
+    saw_change=1
     path="${line#change * }"
     case "$path" in
       crates/*/*) name="${path#crates/}"; names="$names${name%%/*}"$'\n' ;;
       *) echo all; return ;;
     esac
   done <<<"$changes"
+  if [ "$saw_change" = 1 ] && [ -z "$names" ]; then
+    echo all
+    return
+  fi
   printf '%s' "$names" | sort -u
+}
+
+require_crates_arg() {
+  local raw="$1"
+  local parts=()
+  local token
+  case "$raw" in
+    *$'\n'* | *$'\r'*)
+      echo "gpui-checks: --crates must be a single line (got multiline value)" >&2
+      exit 64
+      ;;
+    "")
+      echo "gpui-checks: --crates needs a crate list, 'all', or 'none' (got empty)" >&2
+      exit 64
+      ;;
+    all | none)
+      printf '%s' "$raw"
+      return
+      ;;
+    ,* | *, | *,,*)
+      echo "gpui-checks: --crates has an empty entry in '$raw'" >&2
+      exit 64
+      ;;
+  esac
+  IFS=, read -r -a parts <<<"$raw"
+  if [ ${#parts[@]} -eq 0 ]; then
+    echo "gpui-checks: --crates needs a crate list, 'all', or 'none' (got empty)" >&2
+    exit 64
+  fi
+  for token in "${parts[@]}"; do
+    if [ "$token" = all ] || [ "$token" = none ] || [[ ! "$token" =~ ^[A-Za-z0-9_][A-Za-z0-9_-]*$ ]]; then
+      echo "gpui-checks: invalid crate name '$token' in --crates" >&2
+      exit 64
+    fi
+  done
+  printf '%s' "${parts[*]}"
 }
 
 checked_inputs() {
@@ -135,8 +176,8 @@ while [ $# -gt 0 ]; do
     --touched) scope=touched; shift ;;
     --crates)
       [ $# -ge 2 ] || { echo "gpui-checks: --crates needs a list" >&2; exit 64; }
-      scope="$(printf '%s' "$2" | tr ',' ' ')"; shift 2 ;;
-    --crates=*) scope="$(printf '%s' "${1#--crates=}" | tr ',' ' ')"; shift ;;
+      scope="$(require_crates_arg "$2")"; shift 2 ;;
+    --crates=*) scope="$(require_crates_arg "${1#--crates=}")"; shift ;;
     -*) echo "gpui-checks: no option '$1'" >&2; exit 64 ;;
     *) break ;;
   esac

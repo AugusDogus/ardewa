@@ -1,4 +1,5 @@
 import { createRequire } from "node:module";
+import { posix } from "node:path";
 
 const ts = createRequire(import.meta.url)("typescript");
 
@@ -155,3 +156,337 @@ export const messageCalls = (path, text) =>
     const file = parse(path, text);
     return [...calls(file, "send", { seedNames: ["send"], members: false }), ...calls(file, "post", { seedNames: ["post"], members: false })];
   });
+
+function rustTokens(text) {
+  const tokens = [];
+  let i = 0;
+  const n = text.length;
+  while (i < n) {
+    const ch = text[i];
+    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
+      i++;
+      continue;
+    }
+    if (ch === "/" && text[i + 1] === "/") {
+      i += 2;
+      while (i < n && text[i] !== "\n") i++;
+      continue;
+    }
+    if (ch === "/" && text[i + 1] === "*") {
+      i += 2;
+      let depth = 1;
+      while (i < n && depth > 0) {
+        if (text[i] === "/" && text[i + 1] === "*") {
+          depth++;
+          i += 2;
+        } else if (text[i] === "*" && text[i + 1] === "/") {
+          depth--;
+          i += 2;
+        } else i++;
+      }
+      continue;
+    }
+    const rawStart = ch === "r" ? i + 1 : (ch === "b" || ch === "c") && text[i + 1] === "r" ? i + 2 : -1;
+    if (rawStart !== -1 && (text[rawStart] === '"' || text[rawStart] === "#")) {
+      let hashes = 0;
+      while (text[rawStart + hashes] === "#") hashes++;
+      if (text[rawStart + hashes] === '"') {
+        const bodyStart = rawStart + hashes + 1;
+        const endSeq = `"${"#".repeat(hashes)}`;
+        const endIdx = text.indexOf(endSeq, bodyStart);
+        if (endIdx === -1) break;
+        tokens.push({ kind: "str", value: text.slice(bodyStart, endIdx) });
+        i = endIdx + endSeq.length;
+        continue;
+      }
+    }
+    if (ch === '"' || ((ch === "b" || ch === "c") && text[i + 1] === '"')) {
+      i += ch === '"' ? 1 : 2;
+      let value = "";
+      while (i < n && text[i] !== '"') {
+        if (text[i] === "\\") {
+          const esc = text[i + 1];
+          if (esc === "\r" || esc === "\n") {
+            i += esc === "\r" && text[i + 2] === "\n" ? 3 : 2;
+            while (i < n && (text[i] === " " || text[i] === "\t" || text[i] === "\r" || text[i] === "\n")) i++;
+            continue;
+          }
+          if (esc === "n") value += "\n";
+          else if (esc === "r") value += "\r";
+          else if (esc === "t") value += "\t";
+          else if (esc === "0") value += "\0";
+          else value += esc ?? "";
+          i += 2;
+        } else value += text[i++];
+      }
+      if (i < n) i++;
+      tokens.push({ kind: "str", value });
+      continue;
+    }
+    if (ch === "b" && text[i + 1] === "'") {
+      i += 2;
+      if (text[i] === "\\") i += 2;
+      while (i < n && text[i] !== "'" && text[i] !== "\n") i++;
+      if (text[i] === "'") i++;
+      continue;
+    }
+    if (ch === "'") {
+      if (text[i + 1] === "\\") {
+        i += 3;
+        while (i < n && text[i] !== "'" && text[i] !== "\n") i++;
+        if (text[i] === "'") i++;
+        continue;
+      }
+      const cp = text.codePointAt(i + 1);
+      const step = cp !== undefined && cp > 0xffff ? 2 : 1;
+      if (i + 1 + step < n && text[i + 1] !== "\n" && text[i + 1 + step] === "'") {
+        i += 2 + step;
+        continue;
+      }
+      i++;
+      while (i < n && /[A-Za-z0-9_]/.test(text[i])) i++;
+      tokens.push({ kind: "punct", value: "'" });
+      continue;
+    }
+    if (ch === "r" && text[i + 1] === "#" && /[A-Za-z_]/.test(text[i + 2] ?? "")) {
+      let end = i + 3;
+      while (end < n && /[A-Za-z0-9_]/.test(text[end])) end++;
+      tokens.push({ kind: "raw_ident", value: text.slice(i + 2, end) });
+      i = end;
+      continue;
+    }
+    if (/[A-Za-z_]/.test(ch)) {
+      let end = i + 1;
+      while (end < n && /[A-Za-z0-9_]/.test(text[end])) end++;
+      tokens.push({ kind: "ident", value: text.slice(i, end) });
+      i = end;
+      continue;
+    }
+    tokens.push({ kind: "punct", value: ch });
+    i++;
+  }
+  return tokens;
+}
+
+function evalCfgExpr(tokens, pos, end) {
+  if (pos >= end || tokens[pos].kind !== "ident") return { value: "U", next: end };
+  const name = tokens[pos].value;
+  let i = pos + 1;
+  if (i < end && tokens[i].kind === "punct" && tokens[i].value === "(") {
+    i++;
+    const args = [];
+    while (i < end && !(tokens[i].kind === "punct" && tokens[i].value === ")")) {
+      const sub = evalCfgExpr(tokens, i, end);
+      args.push(sub.value);
+      i = sub.next;
+      if (i < end && tokens[i].kind === "punct" && tokens[i].value === ",") i++;
+      else if (i < end && !(tokens[i].kind === "punct" && tokens[i].value === ")")) {
+        let depth = 1;
+        while (i < end && depth > 0) {
+          if (tokens[i].kind === "punct" && tokens[i].value === "(") depth++;
+          else if (tokens[i].kind === "punct" && tokens[i].value === ")") depth--;
+          i++;
+        }
+        return { value: "U", next: i };
+      }
+    }
+    if (i >= end || tokens[i].value !== ")") return { value: "U", next: end };
+    i++;
+    if (name === "not") {
+      if (args.length !== 1) return { value: "U", next: i };
+      return { value: args[0] === "F" ? "T" : args[0] === "T" ? "F" : "U", next: i };
+    }
+    if (name === "all") {
+      if (args.includes("F")) return { value: "F", next: i };
+      if (args.every((v) => v === "T")) return { value: "T", next: i };
+      return { value: "U", next: i };
+    }
+    if (name === "any") {
+      if (args.includes("T")) return { value: "T", next: i };
+      if (args.length > 0 && args.every((v) => v === "F")) return { value: "F", next: i };
+      return { value: "U", next: i };
+    }
+    return { value: "U", next: i };
+  }
+  if (i < end && tokens[i].kind === "punct" && tokens[i].value === "=") {
+    i++;
+    if (i < end) i++;
+    return { value: "U", next: i };
+  }
+  return { value: name === "test" ? "F" : "U", next: i };
+}
+
+function skipBalanced(tokens, open, close, start) {
+  let depth = 0;
+  for (let i = start; i < tokens.length; i++) {
+    if (tokens[i].kind === "punct" && tokens[i].value === open) depth++;
+    else if (tokens[i].kind === "punct" && tokens[i].value === close && --depth === 0) return i + 1;
+  }
+  return tokens.length;
+}
+
+function parseRustAttribute(tokens, start, end) {
+  if (start >= end || tokens[start].kind !== "ident") return null;
+  const name = tokens[start].value;
+  if (name === "cfg" && start + 2 < end && tokens[start + 1].kind === "punct" && tokens[start + 1].value === "(") {
+    const afterParen = skipBalanced(tokens, "(", ")", start + 1);
+    if (afterParen !== end) return null;
+    const res = evalCfgExpr(tokens, start + 2, end - 1);
+    return { kind: "cfg", testOnly: res.next === end - 1 && res.value === "F" };
+  }
+  if (name === "path" && end - start === 3 && tokens[start + 1].kind === "punct" && tokens[start + 1].value === "=" && tokens[start + 2].kind === "str") {
+    return { kind: "path", value: tokens[start + 2].value };
+  }
+  return null;
+}
+
+function parseRustModules(text) {
+  const tokens = rustTokens(text);
+  const blocks = [];
+  const mods = [];
+  let fileTestOnly = false;
+  let pending = { testOnly: false, path: null };
+  const inModScope = () => blocks.every((b) => b.kind === "mod");
+  const enclosingTestOnly = () => fileTestOnly || blocks.some((b) => b.kind === "mod" && b.testOnly);
+  let i = 0;
+  while (i < tokens.length) {
+    const tok = tokens[i];
+    if (!inModScope()) {
+      if (tok.kind === "punct" && tok.value === "{") blocks.push({ kind: "other" });
+      else if (tok.kind === "punct" && tok.value === "}") blocks.pop();
+      i++;
+      continue;
+    }
+    if (tok.kind === "punct" && tok.value === "#" && tokens[i + 1]?.kind === "punct" && tokens[i + 1].value === "!" && tokens[i + 2]?.kind === "punct" && tokens[i + 2].value === "[") {
+      const after = skipBalanced(tokens, "[", "]", i + 2);
+      const attr = parseRustAttribute(tokens, i + 3, after - 1);
+      if (attr?.kind === "cfg" && attr.testOnly) {
+        if (blocks.length === 0) fileTestOnly = true;
+        else blocks[blocks.length - 1].testOnly = true;
+      }
+      i = after;
+      continue;
+    }
+    if (tok.kind === "punct" && tok.value === "#" && tokens[i + 1]?.kind === "punct" && tokens[i + 1].value === "[") {
+      const after = skipBalanced(tokens, "[", "]", i + 1);
+      const attr = parseRustAttribute(tokens, i + 2, after - 1);
+      if (attr?.kind === "cfg" && attr.testOnly) pending.testOnly = true;
+      if (attr?.kind === "path") pending.path = attr.value;
+      i = after;
+      continue;
+    }
+    let k = i;
+    if (tokens[k]?.kind === "ident" && tokens[k].value === "pub") {
+      k++;
+      if (tokens[k]?.kind === "punct" && tokens[k].value === "(") k = skipBalanced(tokens, "(", ")", k);
+    }
+    if (tokens[k]?.kind === "ident" && tokens[k].value === "mod" && (tokens[k + 1]?.kind === "ident" || tokens[k + 1]?.kind === "raw_ident")) {
+      const modName = tokens[k + 1].value;
+      const after = tokens[k + 2];
+      if (after?.kind === "punct" && after.value === ";") {
+        mods.push({
+          name: modName,
+          pathAttr: pending.path,
+          inlineChain: blocks.map((b) => ({ name: b.name, pathAttr: b.pathAttr })),
+          testOnly: enclosingTestOnly() || pending.testOnly,
+        });
+        pending = { testOnly: false, path: null };
+        i = k + 3;
+        continue;
+      }
+      if (after?.kind === "punct" && after.value === "{") {
+        blocks.push({ kind: "mod", name: modName, pathAttr: pending.path, testOnly: enclosingTestOnly() || pending.testOnly });
+        pending = { testOnly: false, path: null };
+        i = k + 3;
+        continue;
+      }
+    }
+    pending = { testOnly: false, path: null };
+    if (tok.kind === "punct" && tok.value === "{") {
+      blocks.push({ kind: "other" });
+      i++;
+    } else if (tok.kind === "punct" && tok.value === "}") {
+      blocks.pop();
+      i++;
+    } else if (tok.kind === "punct" && tok.value === "(") {
+      i = skipBalanced(tokens, "(", ")", i);
+    } else if (tok.kind === "punct" && tok.value === "[") {
+      i = skipBalanced(tokens, "[", "]", i);
+    } else i++;
+  }
+  return { fileTestOnly, mods };
+}
+
+function resolveRustMod(parentFile, decl, fileSet) {
+  const dir = posix.dirname(parentFile);
+  const base = posix.basename(parentFile);
+  const isDirRoot = base === "mod.rs" || base === "lib.rs" || base === "main.rs" || dir.endsWith("/src/bin");
+  if (decl.pathAttr && decl.inlineChain.length === 0) {
+    const candidate = posix.normalize(posix.join(dir, decl.pathAttr));
+    return fileSet.has(candidate) ? candidate : null;
+  }
+  let searchDir = isDirRoot ? dir : `${dir}/${base.slice(0, -3)}`;
+  for (let idx = 0; idx < decl.inlineChain.length; idx++) {
+    const mod = decl.inlineChain[idx];
+    const baseDir = idx === 0 && mod.pathAttr ? dir : searchDir;
+    searchDir = mod.pathAttr ? posix.normalize(posix.join(baseDir, mod.pathAttr)) : `${searchDir}/${mod.name}`;
+  }
+  if (decl.pathAttr) {
+    const candidate = posix.normalize(posix.join(searchDir, decl.pathAttr));
+    return fileSet.has(candidate) ? candidate : null;
+  }
+  const fileCandidate = `${searchDir}/${decl.name}.rs`;
+  if (fileSet.has(fileCandidate)) return fileCandidate;
+  const dirCandidate = `${searchDir}/${decl.name}/mod.rs`;
+  if (fileSet.has(dirCandidate)) return dirCandidate;
+  return null;
+}
+
+const rustModuleCache = new Map();
+const rustModuleInfo = (path, text) => {
+  const cached = rustModuleCache.get(path);
+  if (cached && cached.text === text) return cached.info;
+  const info = parseRustModules(text);
+  rustModuleCache.set(path, { text, info });
+  return info;
+};
+
+export function rustTestOnlyFiles(files, read) {
+  const fileSet = new Set(files);
+  const infos = new Map();
+  const testOnly = new Set();
+  for (const file of files) {
+    const isNamedTest = posix.basename(file) === "tests.rs" || file.includes("/tests/");
+    const info = rustModuleInfo(file, read(file));
+    infos.set(file, info);
+    if (isNamedTest || info.fileTestOnly) testOnly.add(file);
+  }
+  const resolved = new Map();
+  for (const [file, info] of infos) {
+    resolved.set(
+      file,
+      info.mods
+        .map((decl) => ({ target: resolveRustMod(file, decl, fileSet), testOnly: decl.testOnly }))
+        .filter((edge) => edge.target !== null),
+    );
+  }
+  for (let changed = true; changed; ) {
+    changed = false;
+    const prodTargets = new Set();
+    const testTargets = new Set();
+    for (const [file, edges] of resolved) {
+      const parentTestOnly = testOnly.has(file);
+      for (const edge of edges) {
+        if (parentTestOnly || edge.testOnly) testTargets.add(edge.target);
+        else prodTargets.add(edge.target);
+      }
+    }
+    for (const target of testTargets) {
+      if (!prodTargets.has(target) && !testOnly.has(target)) {
+        testOnly.add(target);
+        changed = true;
+      }
+    }
+  }
+  return testOnly;
+}

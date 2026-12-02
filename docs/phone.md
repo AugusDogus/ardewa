@@ -75,7 +75,7 @@ iPhone, as a Safari-like uBlock (`ext_ublock`, `env_safari`, `env_mobile`, `cap_
 hook like dobreprogramy.pl's `RegExp.prototype.test` one never runs there. Android's WebView is Chromium, so its
 `Preparser` reads them as uBlock on Chromium (`env_chromium` in place of `env_safari`), and only for scriptlet rules;
 its network and hiding rules still ignore `!#if`. On Android the table is part of each list's compiled cache
-(`CompiledListFile` format 6, checked again on read), merged by the category switches in `FilterEngine.scriptlets`,
+(`CompiledListFile` format 7, checked again on read), merged by the category switches in `FilterEngine.scriptlets`,
 and registered with `addDocumentStartJavaScript` for all frames before each navigation (`PageScriptlets`, from
 `WebViewPage.prepareNavigation`, before a popup's WebView is handed over, and from the main-frame request for
 navigations that skip `shouldOverrideUrlLoading`, such as a form POST or a redirect). That request waits at most 500 ms
@@ -84,8 +84,9 @@ navigation; when the main thread is busier than that, the page starts under the 
 reaches the frames and navigations that follow (logged as "main thread busy"). The request path is best effort:
 WebView gives a request no navigation identity, so a request from a navigation that was just replaced can arrive after
 the newer one was prepared and can't be told apart from it; the newer page can then start under the older request's
-registration, and `onPageStarted` registers again for the page's own address, so frames and navigations after that are
-right. Every live page registers again
+registration, and `onPageStarted` registers again for the page's own address and retires every request asked before
+it, so frames and navigations after that are right. A request asked just before a page start is retired with the
+rest, and its own page is put right by its own `onPageStarted`. Every live page registers again
 when a switch, a trusted site (Incognito's own included) or the compiled lists change, so frames created after that
 follow the new setting. A page bound for a trusted site gets it removed, a WebView without document-start scripts runs
 none, and only a page that had it installed is counted. The first is `trusted-replace-argument`: allrecipes.com and the other People Inc sites

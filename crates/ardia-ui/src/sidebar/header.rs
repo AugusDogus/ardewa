@@ -297,6 +297,7 @@ pub fn profile_indicator(c: &Chrome, room: f32) -> AnyElement {
         )
         .into_any_element();
     let glyph = indicator_plate(c, "profile-indicator-icon", incognito)
+        .debug_selector(|| "profile-indicator-icon".into())
         .w(px(INDICATOR_ICON_WIDTH))
         .child(icon(Icon::Person, 14., color))
         .into_any_element();
@@ -448,6 +449,7 @@ fn header_tools(c: &Chrome) -> Vec<AnyElement> {
         let toggle_place = place(at);
         out.push(
             div()
+                .debug_selector(|| "arc-sidebar-toggle".into())
                 .absolute()
                 .left(px(toggle_place.left))
                 .top(px(toggle_place.top))

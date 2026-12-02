@@ -73,6 +73,14 @@ impl SettingsServices {
             self.asked.remove(query);
         }
     }
+
+    pub fn forget_profile(&mut self, profile: &ProfileId) {
+        self.values
+            .entries
+            .retain(|query, _| query.profile() != Some(profile));
+        self.asked.retain(|query| query.profile() != Some(profile));
+        self.unlocked.remove(profile);
+    }
 }
 
 pub fn origin_of_login(url: &str) -> String {
@@ -193,6 +201,9 @@ impl AppCoordinator {
                 let _ = me.resolve_profile(&profile);
                 return;
             };
+            let expected_folder =
+                crate::reconcile::canonical_profile_folder(&me.store().snapshot(), &profile);
+            let expected_gen = me.bridge.lock().profile_generation(&profile);
             let services = ardia_engine::Services::new(engine.as_ref(), &dir);
             let asked_at = Instant::now();
             let reply = match &query {
@@ -211,7 +222,15 @@ impl AppCoordinator {
             };
             ardia_profile::record_latency_since(ardia_profile::Span::SettingsQuery, asked);
             {
+                let current_state = me.store().snapshot();
                 let mut bridge = me.bridge.lock();
+                if !current_state.profiles.contains_key(&profile)
+                    || crate::reconcile::canonical_profile_folder(&current_state, &profile)
+                        != expected_folder
+                    || bridge.profile_generation(&profile) != expected_gen
+                {
+                    return;
+                }
                 let services = &mut bridge.settings_services;
                 match reply {
                     Ok(value) => {
@@ -321,12 +340,23 @@ impl AppCoordinator {
             let _ = self.resolve_profile(&profile);
             return;
         };
+        let expected_folder =
+            crate::reconcile::canonical_profile_folder(&self.store().snapshot(), &profile);
+        let expected_gen = self.bridge.lock().profile_generation(&profile);
         let me = self.weak();
         self.spawn(async move {
             let found = read.await;
             let Some(me) = me.upgrade() else {
                 return;
             };
+            let current_state = me.store().snapshot();
+            if !current_state.profiles.contains_key(&profile)
+                || crate::reconcile::canonical_profile_folder(&current_state, &profile)
+                    != expected_folder
+                || me.bridge.lock().profile_generation(&profile) != expected_gen
+            {
+                return;
+            }
             let filters = match found {
                 Ok(filters) => filters,
                 Err(problem) => {

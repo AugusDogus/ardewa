@@ -3294,7 +3294,7 @@ fn a_plugin_page_tab_keeps_its_address_and_never_reaches_the_engine() {
 
 #[test]
 fn config_json_themes_from_files_and_plugins_become_the_base_palette() {
-    let _base_theme_lock = crate::config_theme::lock_base_theme();
+    let _base_theme_lock = crate::config_theme::isolated_base_theme();
     use ardia_theme::theme_file::base_roles;
     use ardia_theme::{RgbaColor, tokens};
     let dir = tempfile::tempdir().unwrap();

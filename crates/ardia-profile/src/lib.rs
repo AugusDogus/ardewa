@@ -626,11 +626,17 @@ pub(crate) mod tests {
     fn pending_input_belongs_to_the_window_it_happened_in() {
         let _guard = lock();
         record::reset_for_tests();
-        let at = Instant::now();
+        let clock = record::freeze_clock(1_000_000);
+        let at = clock.now();
         frame(FrameSlot::Main, 1, at, [1, 1, 1]);
         frame(FrameSlot::Main, 2, at, [1, 1, 1]);
         note_window_input(1);
-        frame(FrameSlot::Main, 2, Instant::now(), [1, 1, 1]);
+        frame(
+            FrameSlot::Main,
+            2,
+            clock.advance(Duration::from_millis(2)),
+            [1, 1, 1],
+        );
         let input = |totals: &report::Totals| {
             totals.frames[FrameSlot::Main as usize][FrameMetric::InputToFrame as usize].count
         };
@@ -639,7 +645,12 @@ pub(crate) mod tests {
             0,
             "another window's frame doesn't answer this window's input"
         );
-        frame(FrameSlot::Main, 1, Instant::now(), [1, 1, 1]);
+        frame(
+            FrameSlot::Main,
+            1,
+            clock.advance(Duration::from_millis(2)),
+            [1, 1, 1],
+        );
         assert_eq!(input(&report::totals()), 1);
     }
 
@@ -647,16 +658,27 @@ pub(crate) mod tests {
     fn windows_whose_ids_share_a_slot_keep_their_own_pending_input() {
         let _guard = lock();
         record::reset_for_tests();
-        let at = Instant::now();
+        let clock = record::freeze_clock(1_000_000);
+        let at = clock.now();
         frame(FrameSlot::Main, 1, at, [1, 1, 1]);
         frame(FrameSlot::Main, 17, at, [1, 1, 1]);
         note_window_input(1);
-        frame(FrameSlot::Main, 17, Instant::now(), [1, 1, 1]);
+        frame(
+            FrameSlot::Main,
+            17,
+            clock.advance(Duration::from_millis(2)),
+            [1, 1, 1],
+        );
         let input = |totals: &report::Totals| {
             totals.frames[FrameSlot::Main as usize][FrameMetric::InputToFrame as usize].count
         };
         assert_eq!(input(&report::totals()), 0);
-        frame(FrameSlot::Main, 1, Instant::now(), [1, 1, 1]);
+        frame(
+            FrameSlot::Main,
+            1,
+            clock.advance(Duration::from_millis(2)),
+            [1, 1, 1],
+        );
         assert_eq!(
             input(&report::totals()),
             1,
@@ -704,6 +726,7 @@ pub(crate) mod tests {
     fn a_span_begun_on_the_clock_reading_a_period_starts_at_stays_out_of_it() {
         let _guard = lock();
         record::reset_for_tests();
+        let _clock = record::freeze_clock(1_000_000);
         mark_main_thread();
         let crossing = span(Span::SessionSave);
         record::period_began_at(crossing.began_ns());
@@ -721,6 +744,7 @@ pub(crate) mod tests {
     fn a_keystroke_begun_on_the_clock_reading_a_period_starts_at_stays_out_of_it() {
         let _guard = lock();
         record::reset_for_tests();
+        let _clock = record::freeze_clock(1_000_000);
         keystroke_began();
         record::period_began_at(record::keystroke_began_ns());
         keystroke_handled(Some("workspace::NewTab"));
@@ -734,10 +758,11 @@ pub(crate) mod tests {
     fn a_window_open_begun_on_the_clock_reading_a_period_starts_at_stays_out_of_it() {
         let _guard = lock();
         record::reset_for_tests();
+        let clock = record::freeze_clock(1_000_000);
         let opening = window_opening(FrameSlot::Settings);
         record::period_began_at(opening.began_ns());
         opening.opened(77);
-        frame(FrameSlot::Settings, 77, Instant::now(), [1, 1, 1]);
+        frame(FrameSlot::Settings, 77, clock.now(), [1, 1, 1]);
         assert_eq!(span_count(Span::OpenSettingsWindow), 0, "window open");
         assert_eq!(span_count(Span::FirstFrameSettings), 0, "first frame");
     }
@@ -746,21 +771,24 @@ pub(crate) mod tests {
     fn input_noted_on_the_clock_reading_a_period_starts_at_stays_out_of_it() {
         let _guard = lock();
         record::reset_for_tests();
+        let clock = record::freeze_clock(1_000_000);
         let input_to_frame = || {
             report::totals().frames[FrameSlot::Main as usize][FrameMetric::InputToFrame as usize]
                 .count
         };
         note_input(FrameSlot::Main, 5);
         record::period_began_at(record::pending_input_ns(5));
-        frame(FrameSlot::Main, 5, Instant::now(), [1, 1, 1]);
+        frame(FrameSlot::Main, 5, clock.now(), [1, 1, 1]);
         assert_eq!(input_to_frame(), 0);
+        let at = clock.advance(Duration::from_millis(5));
         note_input(FrameSlot::Main, 5);
-        frame(FrameSlot::Main, 5, Instant::now(), [1, 1, 1]);
+        frame(FrameSlot::Main, 5, at, [1, 1, 1]);
         assert_eq!(input_to_frame(), 1);
+        let at = clock.advance(Duration::from_millis(5));
         note_input(FrameSlot::Main, 5);
         record::period_began_at(now_ns());
         note_input(FrameSlot::Main, 5);
-        frame(FrameSlot::Main, 5, Instant::now(), [1, 1, 1]);
+        frame(FrameSlot::Main, 5, at, [1, 1, 1]);
         assert_eq!(
             input_to_frame(),
             2,
@@ -823,7 +851,8 @@ pub(crate) mod tests {
     fn native_input_first_frames_and_stalls_that_began_before_a_period_change_stay_out_of_it() {
         let _guard = lock();
         record::reset_for_tests();
-        let started = Instant::now();
+        let clock = record::freeze_clock(1_000_000);
+        let started = clock.now();
         let mut telemetry = report::Telemetry::new(started);
         assert!(
             telemetry
@@ -831,13 +860,14 @@ pub(crate) mod tests {
                 .is_empty()
         );
         let opening = window_opening(FrameSlot::Main);
-        let before = Instant::now();
+        let before = clock.now();
         let changed = started + TELEMETRY_INTERVAL;
         assert!(
             telemetry
                 .tick(Some("b"), changed, TELEMETRY_INTERVAL)
                 .is_empty()
         );
+        let after = clock.advance(Duration::from_millis(1));
         record::period_began_at(record::ns_at(before) + 1);
         opening.opened(41);
         record_input_latency(
@@ -845,11 +875,11 @@ pub(crate) mod tests {
             &InputLatency {
                 kind: InputKind::Scroll,
                 event_time: before,
-                presented_time: Instant::now(),
+                presented_time: after,
                 late: Some(true),
             },
         );
-        record::record_frame(FrameSlot::Main, 41, &drawn(Instant::now(), [1, 1, 1], 1), 0);
+        record::record_frame(FrameSlot::Main, 41, &drawn(after, [1, 1, 1], 1), 0);
         record::note_stall(record::ns_at(before), 900_000, "sync.cycle");
         record::main_busy_began(record::ns_at(before));
         record::main_busy_ended(now_ns());
@@ -873,20 +903,22 @@ pub(crate) mod tests {
     fn a_frame_drawn_before_a_period_change_and_presented_after_stays_out_of_it() {
         let _guard = lock();
         record::reset_for_tests();
-        let started = Instant::now();
+        let clock = record::freeze_clock(1_000_000);
+        let started = clock.now();
         let mut telemetry = report::Telemetry::new(started);
         assert!(
             telemetry
                 .tick(Some("a"), started, TELEMETRY_INTERVAL)
                 .is_empty()
         );
-        let before = Instant::now();
+        let before = clock.now();
         let changed = started + TELEMETRY_INTERVAL;
         assert!(
             telemetry
                 .tick(Some("b"), changed, TELEMETRY_INTERVAL)
                 .is_empty()
         );
+        clock.advance(Duration::from_millis(1));
         record::period_began_at(record::ns_at(before) + 1);
         let mut window = WindowFrames::new(FrameSlot::Main, 43);
         window.presented(&drawn(before, [30, 1, 1], 40));

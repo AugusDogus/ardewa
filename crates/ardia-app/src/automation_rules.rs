@@ -600,6 +600,7 @@ pub(crate) mod tests {
 
     #[test]
     fn each_data_folder_keeps_its_own_rules() {
+        let _scope = crate::control_scope::ControlScope::isolated();
         let hook = r#"{"hooks": [{"name": "Ask", "on": "tab.opening", "match": ["*://ask.test/*"], "run": ["/bin/cat"]}]}"#;
         let (_a_dir, a) = coordinator_with_hooks(hook);
         let (_b_dir, b) = coordinator_with_hooks(r#"{"hooks": []}"#);
@@ -623,6 +624,7 @@ pub(crate) mod tests {
 
     #[test]
     fn hooks_reload_when_the_file_changes_and_keep_the_last_good_set() {
+        let _scope = crate::control_scope::ControlScope::isolated();
         let dir = tempfile::tempdir().expect("dir");
         let config = dir.path().join("config");
         std::fs::create_dir_all(&config).expect("config");
@@ -645,6 +647,7 @@ pub(crate) mod tests {
 
     #[test]
     fn hot_reads_use_the_snapshot_and_a_detached_refresh_picks_up_edits() {
+        let _scope = crate::control_scope::ControlScope::isolated();
         let dir = tempfile::tempdir().expect("dir");
         let config = dir.path().join("config");
         std::fs::create_dir_all(&config).expect("config");
@@ -678,6 +681,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_detached_refresh_never_overwrites_an_approval_saved_meanwhile() {
+        let _scope = crate::control_scope::ControlScope::isolated();
         let dir = tempfile::tempdir().expect("dir");
         let config = dir.path().join("config");
         std::fs::create_dir_all(&config).expect("config");
@@ -698,6 +702,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_detached_refresh_never_overwrites_a_newer_read() {
+        let _scope = crate::control_scope::ControlScope::isolated();
         let dir = tempfile::tempdir().expect("dir");
         let config = dir.path().join("config");
         std::fs::create_dir_all(&config).expect("config");
