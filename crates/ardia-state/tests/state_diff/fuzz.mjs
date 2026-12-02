@@ -12,7 +12,7 @@ const HELP = `Differential state fuzzer: the old TypeScript app (the spec) again
        [--tree <cargo workspace>] [--target-dir <dir>] [--out /tmp/state-diff]
        [--batch 100] [--without op,op] [--cross-window 0] [--replay <file.json> [--dump]]
 
---old defaults to a snapshot of main's apps/browser made with git archive from --main-repo.
+--old defaults to a snapshot of the legacy desktop snapshot made with git archive from --main-repo.
 --rust-bin defaults to building the state_diff test target in --tree.
 --without leaves those ops out of generated sequences.
 --cross-window is the share of multi-tab ops that pick tabs from any window (the UI selects inside one).
@@ -39,7 +39,7 @@ function snapshotOldApp() {
   if (existsSync(join(oldDir, "src/test-loader.mjs"))) return;
   const root = resolve(oldDir, "../..");
   mkdirSync(root, { recursive: true });
-  const archive = spawnSync("sh", ["-c", `git -C "${mainRepo}" archive HEAD apps/browser packages package.json | tar -x -C "${root}"`], { stdio: "inherit" });
+  const archive = spawnSync("sh", ["-c", `git -C "${mainRepo}" archive 74d73a9c2a6bd77466b49c2bb2dcdaf2653caee6 apps/browser packages package.json | tar -x -C "${root}"`], { stdio: "inherit" });
   if (archive.status !== 0) throw new Error("could not snapshot the old app");
   for (const [from, to] of [
     [join(mainRepo, "node_modules"), join(root, "node_modules")],

@@ -13,7 +13,7 @@
   ],
   "files": [
     "engine/patches/series.py",
-    "apps/browser/windows/Ardia/EngineApi.h",
+    "scripts/windows/engine/inputs/EngineApi.h",
     "engine/ardiacore/src/ardia/core/ac_hooks.h",
     "engine/ardiacore/src/ardia/core/ac_content_hooks.h",
     "engine/ardiacore/src/ardia/core/ac_host_visibility.h",

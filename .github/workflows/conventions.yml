@@ -24,7 +24,7 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version: 24
-      - name: Conventions, comments, sleeps and dated skips in every file the repository owns
+      - name: Repository conventions and dated skips
         run: node apps/browser/src/conventions.test.mjs
       - name: GPUI route parity, layout, timer and smoke invariants
         run: node --test scripts/gpui-invariants.test.mjs scripts/gpui-ux-invariants.test.mjs

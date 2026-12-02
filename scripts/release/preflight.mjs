@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { releaseNote } from "../lib/release-note.mjs";
@@ -16,7 +15,6 @@ network request (the published appcast):
   and its frontmatter reads; ARDIA_VERSION, ARDIA_BUILD and ARDIA_MIN_MACOS each
   have exactly one value in version.env and ARDIA_VERSION is <version>; the GPUI
   app's Info.plist template takes both from the build;
-  the Arch package update-pkgbuild.sh writes for <version> has the right pkgver
   and tarball, and the committed .SRCINFO matches its PKGBUILD; the build number
   is above every build in the feed, stable and nightly.
 
@@ -159,25 +157,6 @@ async function readFeed(source, { fetchImpl, allowNoFeed }) {
   }
 }
 
-function archFacts(root, version) {
-  const tool = join(root, "scripts/linux/arch/update-pkgbuild.sh");
-  if (!existsSync(tool)) return { error: "no scripts/linux/arch/update-pkgbuild.sh" };
-  const check = spawnSync("bash", [tool, "--check"], { encoding: "utf8" });
-  if (check.status !== 0) return { error: (check.stderr || check.stdout).trim().split("\n").pop() };
-  const out = mkdtempSync(join(tmpdir(), "ac-preflight-arch-"));
-  try {
-    const run = spawnSync("bash", [tool, version, "--sha256", "0".repeat(64), "--out", out], { encoding: "utf8" });
-    if (run.status !== 0) return { error: (run.stderr || run.stdout).trim() };
-    const srcinfo = readFileSync(join(out, ".SRCINFO"), "utf8");
-    return {
-      pkgver: /^\tpkgver = (.*)$/m.exec(srcinfo)?.[1] ?? "",
-      source: /^\tsource = (.*)$/m.exec(srcinfo)?.[1] ?? "",
-    };
-  } finally {
-    rmSync(out, { recursive: true, force: true });
-  }
-}
-
 export async function preflight({ version, mode = "release", feed, feedOut, valuesOut, allowNoFeed = false, root = ROOT, fetchImpl = globalThis.fetch }) {
   const results = [];
   const soft = mode !== "release";
@@ -245,14 +224,6 @@ export async function preflight({ version, mode = "release", feed, feedOut, valu
   if (shortVersion !== "@VERSION@") fail(`the GPUI app's Info.plist has CFBundleShortVersionString ${shortVersion}, not @VERSION@`);
   if (bundleVersion !== "@BUILD@") fail(`the GPUI app's Info.plist has CFBundleVersion ${bundleVersion}, not @BUILD@`);
   if (shortVersion === "@VERSION@" && bundleVersion === "@BUILD@") pass("the GPUI app's Info.plist takes its version and build from the build");
-
-  const arch = archFacts(root, version);
-  const pkgver = version.replace("-nightly", "nightly");
-  const tarball = `https://github.com/${REPO}/releases/download/v${version}/Ardia-${version}-linux-x64.tar.xz`;
-  if (arch.error) fail(`Arch package: ${arch.error}`);
-  else if (arch.pkgver !== pkgver) fail(`Arch package: update-pkgbuild.sh writes pkgver ${arch.pkgver} for ${version}, not ${pkgver}`);
-  else if (arch.source !== `ardia-bin-${pkgver}.tar.xz::${tarball}`) fail(`Arch package: its source is ${arch.source}, not ${tarball}`);
-  else pass(`Arch package: pkgver ${pkgver}, from v${version}'s tarball`);
 
   let alreadyReleased = "none";
   const source = feed ?? process.env.APPCAST_BASE ?? DEFAULT_FEED;

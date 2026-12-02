@@ -4,7 +4,7 @@ use crate::json::Fields;
 use crate::model::Millis;
 use crate::persistence::DataDir;
 use crate::persistence::documents::{
-    DocRead, load_onboarding, read_versioned, save_onboarding, write_versioned,
+    DocRead, load_onboarding, read_versioned, update_onboarding, write_versioned,
 };
 
 pub const CHECK_IN_AFTER_MS: Millis = 7 * 24 * 60 * 60 * 1000;
@@ -197,9 +197,10 @@ pub fn load_check_in(dir: &DataDir) -> CheckIn {
 }
 
 pub fn record_check_in_done(dir: &DataDir, now: Millis) -> bool {
-    let mut doc = load_onboarding(dir).unwrap_or_default();
-    doc.extra.insert(CHECK_IN_DONE_FIELD.to_owned(), json!(now));
-    save_onboarding(dir, &doc).unwrap_or(false)
+    update_onboarding(dir, |doc| {
+        doc.extra.insert(CHECK_IN_DONE_FIELD.to_owned(), json!(now));
+    })
+    .unwrap_or(false)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

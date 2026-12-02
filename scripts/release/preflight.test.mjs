@@ -50,8 +50,6 @@ function fixture({ version = "1.2.3", builds = [42], versions, minMacos = "15.0"
   );
   mkdirSync(join(dir, "docs/release-notes"), { recursive: true });
   if (notes !== null) writeFileSync(join(dir, `docs/release-notes/${version}.md`), notes);
-  mkdirSync(join(dir, "scripts/linux/arch"), { recursive: true });
-  for (const name of ["update-pkgbuild.sh", "PKGBUILD", ".SRCINFO"]) copyFileSync(join(root, "scripts/linux/arch", name), join(dir, "scripts/linux/arch", name));
   return dir;
 }
 
@@ -108,14 +106,6 @@ test("a clean release passes with one fetch of the feed, and the feed is handed 
   assert.equal(result.releaseBuild, 42);
   assert.deepEqual(result.calls, [FEED_URL]);
   assert.equal(readFileSync(feedOut, "utf8"), LIVE);
-  assert.ok(result.passes.some((m) => m.includes("pkgver 1.2.3")));
-});
-
-test("a nightly gets the pacman pkgver that sorts before its stable", async () => {
-  const root = fixture({ version: "1.2.4-nightly.1" });
-  const result = await run({ version: "1.2.4-nightly.1", root });
-  assert.deepEqual(result.fails, []);
-  assert.ok(result.passes.some((m) => m.includes("pkgver 1.2.4nightly.1, from v1.2.4-nightly.1's tarball")));
 });
 
 test("a build number at or below the feed's newest fails in every mode, a nightly's build included", async () => {
@@ -162,14 +152,6 @@ test("an Info.plist with a hard-coded version fails", async () => {
   const result = await run({ version: "1.2.3", root: fixture({ plistVersion: "1.2.3", plistBuild: "42" }), mode: "dry-run" });
   assert.match(result.fails.join("\n"), /CFBundleShortVersionString 1.2.3, not @VERSION@/);
   assert.match(result.fails.join("\n"), /CFBundleVersion 42, not @BUILD@/);
-});
-
-test("a .SRCINFO that drifted from its PKGBUILD fails", async () => {
-  const root = fixture();
-  const srcinfo = join(root, "scripts/linux/arch/.SRCINFO");
-  writeFileSync(srcinfo, readFileSync(srcinfo, "utf8").replace(/\tpkgrel = \d+/, "\tpkgrel = 9"));
-  const result = await run({ version: "1.2.3", root, mode: "dry-run" });
-  assert.match(result.fails.join("\n"), /Arch package: .*\.SRCINFO doesn't match its PKGBUILD/);
 });
 
 test("an already released nightly that is still the newest build only warns in a dry run, and stops a real release", async () => {

@@ -42,11 +42,11 @@ class NotificationTests(unittest.TestCase):
         self.run_case('limit')
 
     def test_the_reply_and_event_shapes_are_the_macs(self):
-        shared = (REPO / 'packages/shell/src/notifications.ts').read_text()
+        shared = (REPO / 'packages/demo-shell/src/notifications.ts').read_text()
         for field in ('id: string;', 'action: "click" | "close";', 'tabId: string | null;', 'windowId: string | null;', 'data: unknown;'):
             self.assertIn(field, shared)
         self.assertIn('export type { NotificationsNative };', shared)
-        self.assertIn('addListener(name: "onNotificationResponse"', (REPO / 'packages/shell/src/generated/native.ts').read_text())
+        self.assertIn('addListener(name: "onNotificationResponse"', (REPO / 'packages/demo-shell/src/generated/native.ts').read_text())
         glue = (LINUX / 'ac_linux_notifications.cc').read_text()
         report = glue[glue.index('void Report('):glue.index('class Handler')]
         for key in ('"id"', '"action"', '"tabId"', '"windowId"', '"data"'):

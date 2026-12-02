@@ -2,7 +2,7 @@ import { defineModuleDomain } from "../define.ts";
 
 export const shell = defineModuleDomain({
   kind: "module",
-  package: "packages/shell",
+  package: "packages/demo-shell",
   imports: {
     "../app": ["AppIcon", "CleanedTitle", "CleanedUrl", "CrashReport", "DiagnosticsSample", "HardwareInfo", "IntroMusicCues", "LaunchConfig", "ShareAnchor", "SystemInfo"],
     "../automation": ["ControlApprovals", "ControlPeerAnswer", "ControlPeerAsk", "ControlPeerOutcome", "ControlRequest", "ControlSocketStatus", "FileArmClaim", "FileArmResult", "FileArmRow", "FileArmSpec", "NativeDevtoolsEndpoint", "PlacedDownload"],

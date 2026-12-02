@@ -15,8 +15,7 @@ pub fn read(dir: &Path) -> Option<OnboardingRecord> {
     })
 }
 
-pub fn merged(previous: Option<Onboarding>, record: &OnboardingRecord, now: i64) -> Onboarding {
-    let mut doc = previous.unwrap_or_default();
+fn merge_record(doc: &mut Onboarding, record: &OnboardingRecord, now: i64) {
     if doc.started_at.is_none() {
         doc.started_at = Some(now);
     }
@@ -30,13 +29,13 @@ pub fn merged(previous: Option<Onboarding>, record: &OnboardingRecord, now: i64)
     if record.preset.is_some() {
         doc.preset.clone_from(&record.preset);
     }
-    doc
 }
 
 pub fn write(dir: &Path, record: &OnboardingRecord) {
     let data = DataDir::new(dir);
-    let doc = merged(documents::load_onboarding(&data), record, now_ms());
-    if let Err(problem) = documents::save_onboarding(&data, &doc) {
+    if let Err(problem) = documents::update_onboarding(&data, |doc| {
+        merge_record(doc, record, now_ms());
+    }) {
         log::warn!("couldn't save onboarding progress: {problem}");
     }
 }
@@ -53,22 +52,22 @@ pub fn intro_music_muted(dir: &Path) -> bool {
 
 pub fn save_intro_music_muted(dir: &Path, muted: bool) {
     let data = DataDir::new(dir);
-    let mut doc = documents::load_onboarding(&data).unwrap_or_default();
-    doc.extra
-        .insert("introMusicMuted".into(), serde_json::json!(muted));
-    if let Err(problem) = documents::save_onboarding(&data, &doc) {
+    if let Err(problem) = documents::update_onboarding(&data, |doc| {
+        doc.extra
+            .insert("introMusicMuted".into(), serde_json::json!(muted));
+    }) {
         log::warn!("couldn't save the intro music choice: {problem}");
     }
 }
 
 pub fn record_trial(dir: &Path, now: i64) {
     let data = DataDir::new(dir);
-    let mut doc = documents::load_onboarding(&data).unwrap_or_default();
-    doc.extra.insert(
-        "defaultBrowserTrialStartedAt".into(),
-        serde_json::json!(now),
-    );
-    if let Err(problem) = documents::save_onboarding(&data, &doc) {
+    if let Err(problem) = documents::update_onboarding(&data, |doc| {
+        doc.extra.insert(
+            ardia_state::ntp_extras::TRIAL_FIELD.into(),
+            serde_json::json!(now),
+        );
+    }) {
         log::warn!("couldn't record the default browser trial: {problem}");
     }
 }
@@ -86,6 +85,51 @@ pub fn mark_completed_for_existing_session(dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progress_and_check_in_writes_wait_for_a_trial_and_preserve_all_fields() {
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let wait = Duration::from_secs(5);
+        let (reached, resume) = ardia_state::persistence::pause_next_rename_in(&root);
+        let trial = std::thread::spawn({
+            let root = root.clone();
+            move || record_trial(&root, 42)
+        });
+        reached
+            .recv_timeout(wait)
+            .expect("trial loaded the document");
+        let (starting, started) = std::sync::mpsc::channel();
+        let (finished, done) = std::sync::mpsc::channel();
+        let onboarding = std::thread::spawn({
+            let root = root.clone();
+            move || {
+                starting.send(()).unwrap();
+                mark_completed_for_existing_session(&root);
+                assert!(ardia_state::ntp_extras::record_check_in_done(
+                    &DataDir::new(root),
+                    70,
+                ));
+                finished.send(()).unwrap();
+            }
+        });
+        started.recv_timeout(wait).unwrap();
+        let completed_while_trial_was_pending = done.recv_timeout(Duration::from_millis(250));
+        resume.send(()).unwrap();
+        trial.join().unwrap();
+        onboarding.join().unwrap();
+
+        assert_eq!(
+            completed_while_trial_was_pending,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        );
+        let check_in = ardia_state::ntp_extras::load_check_in(&DataDir::new(root));
+        assert!(check_in.onboarding_completed);
+        assert_eq!(check_in.trial_started, Some(42));
+        assert_eq!(check_in.done, Some(70));
+    }
 
     #[test]
     fn the_trial_keeps_the_old_key_beside_progress() {
@@ -108,8 +152,9 @@ mod tests {
 
     #[test]
     fn progress_keeps_the_start_and_completion_sets_the_time() {
-        let started = merged(
-            None,
+        let mut saved = Onboarding::default();
+        merge_record(
+            &mut saved,
             &OnboardingRecord {
                 step: Some("layout".into()),
                 source: Some("arc".into()),
@@ -118,11 +163,11 @@ mod tests {
             },
             10,
         );
-        assert_eq!(started.started_at, Some(10));
-        assert_eq!(started.completed_at, None);
-        assert_eq!(started.step.as_deref(), Some("layout"));
-        let done = merged(
-            Some(started),
+        assert_eq!(saved.started_at, Some(10));
+        assert_eq!(saved.completed_at, None);
+        assert_eq!(saved.step.as_deref(), Some("layout"));
+        merge_record(
+            &mut saved,
             &OnboardingRecord {
                 completed: true,
                 source: Some("arc".into()),
@@ -130,10 +175,10 @@ mod tests {
             },
             20,
         );
-        assert_eq!(done.started_at, Some(10));
-        assert_eq!(done.completed_at, Some(20));
-        assert_eq!(done.step.as_deref(), Some("layout"));
-        assert_eq!(done.preset.as_deref(), Some("arc"));
+        assert_eq!(saved.started_at, Some(10));
+        assert_eq!(saved.completed_at, Some(20));
+        assert_eq!(saved.step.as_deref(), Some("layout"));
+        assert_eq!(saved.preset.as_deref(), Some("arc"));
     }
 
     #[test]

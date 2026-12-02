@@ -41,7 +41,6 @@ on:
       - "apps/browser/official-plugins.json"
       - "apps/browser/src/state/settings/configAllowlist.ts"
       - "apps/browser/src/state/**"
-      - "scripts/telemetry/old-app-fields.mjs"
       - ".github/workflows/gpui.yml"
   push:
     branches: [main]
@@ -295,7 +294,7 @@ jobs:
           key: ${{ steps.cache.outputs.cache-primary-key }}
 
   portable-checks:
-    name: GPUI format and schema
+    name: GPUI format and pattern lint
     needs: gate
     if: ${{ !cancelled() && (needs.gate.result == 'skipped' || (needs.gate.result == 'success' && needs.gate.outputs.run == 'true')) }}
     runs-on: blacksmith-2vcpu-ubuntu-2404
@@ -311,10 +310,6 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version: 24
-      - name: Old app telemetry schema
-        run: |
-          npm install --no-save --no-package-lock --prefix "$RUNNER_TEMP/typescript" typescript@5.9.3
-          TYPESCRIPT_DIR="$RUNNER_TEMP/typescript/node_modules/typescript" scripts/gpui-checks.sh schema
       - name: Pattern lint
         run: |
           npm install --no-save --no-package-lock --prefix "$RUNNER_TEMP/ast-grep" @ast-grep/cli@0.51.3

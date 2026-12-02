@@ -13,6 +13,6 @@
   },
   "scripts": {
     "typecheck": "tsrs --noEmit",
-    "test": "node --no-warnings --import ../../apps/browser/src/test-loader.mjs --test src/*.test.mjs"
+    "test": "node --no-warnings --import ../../scripts/ci/tsx-test-loader.mjs --test src/*.test.mjs"
   }
 }

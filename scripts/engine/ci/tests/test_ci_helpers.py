@@ -747,7 +747,7 @@ class PlanTest(Scratch):
                                 ("engine/patches/build/domsub-keep-store.txt", {"linux-x64", "mac-arm64", "win-x64", "win-arm64"}),
                                 ("engine/patches/build/ardia_namesub.py", {"linux-x64", "mac-arm64", "win-x64", "win-arm64"}),
                                 ("scripts/windows/engine/03-helium.py", {"win-x64", "win-arm64"}),
-                                ("apps/browser/windows/Ardia/Ardia.ico", {"win-x64", "win-arm64"})]:
+                                ("scripts/windows/engine/inputs/Ardia.ico", {"win-x64", "win-arm64"})]:
                 with open(repo / path, "ab") as f:
                     f.write(b"\n")
                 after = {name: plan.generation(name) for name in plan.SEED_INPUTS}

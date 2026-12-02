@@ -244,13 +244,11 @@ For the architecture and the test tooling, read `docs/agent-brief.md`.
   the user's connected ChatGPT plan when they choose it in Pinch to Summarize settings.
 
 ## Platforms
-Only the Mac ships an app (GPUI in `crates/`). Linux and Windows ship nothing until they run on the GPUI app (#5416): their web UI
-(`apps/desktop`, served from `chrome://ardia/`) is gone, and their engines still build on CI so the GPUI port can use
-them. Copy that names Mac things (⌘, "macOS", the menu bar) still gets Linux and Windows wording once their GPUI app
+GPUI in `crates/` is the desktop app on `main`. Public Linux and Windows GPUI builds are tracked in #5416. Their engines still build on CI. Copy that names Mac things (⌘, "macOS", the menu bar) still gets Linux and Windows wording once their GPUI app
 exists. **`mini`** does ARM64 Windows engine cross-builds. Don't spin up Boat VMs.
 - **macOS** is the main app: the GPUI app in `crates/` (`ardia-app` the binary, `ardia-ui` the views, `ardia-state`
   the store, `ardia-engine` the bridge to `engine/ardiacore` and the Mac engine; `docs/gpui-checks.md`). The React
-  Native Mac app was deleted after the GPUI nightly shipped; git history keeps it. The rest of this file is written
+  Native Mac app shipped from the legacy desktop release line. The rest of this file is written
   for the Mac.
 - **Linux** (`docs/linux-port.md`): no app until the GPUI port. `engine/ardiacore-linux` plus
   `engine/patches/chromium-linux-*.patch` are Linux's native layer. The x64 engine is built from source on CI by the
@@ -396,9 +394,8 @@ exists. **`mini`** does ARM64 Windows engine cross-builds. Don't spin up Boat VM
     prerelease and never reaches stable users.
   - **Stable** gets the full run (about 1.5 h): smoke, update test, perf ratchet and perf gate. Its perf is
     compared against the previous stable release, never against a nightly.
-- **Releases are Mac-only until Linux and Windows run on GPUI** (#5416). The Release workflow's `linux` input stays
-  off (its job has no UI to package until the GPUI app replaces `apps/desktop` in `scripts/linux/release.sh`), and it
-  has no Windows job. Turn Linux on, and add Windows back, once their GPUI app builds and passes its smoke test.
+- **Desktop release branches.** The Release workflow on `main` packages GPUI on macOS. Cut legacy 0.2.49.x releases
+  from `release/legacy-desktop`. Linux and Windows GPUI packaging is tracked in #5416.
 - **Use the `release` skill** (`.claude/skills/release/SKILL.md`). The stable flow is:
   - write the notes in `docs/release-notes/<version>.md` (style guide in that folder);
   - bump the version, commit and push;
@@ -437,11 +434,11 @@ exists. **`mini`** does ARM64 Windows engine cross-builds. Don't spin up Boat VM
 - Write simple, concise English. Pinned attention items are goals: show progress and the next step, not the original issue again.
 
 ## Repo map
-`crates/` is the Mac app (GPUI, with `third_party/gpui` its UI framework). `apps/browser/src` and `packages/*/src`
-hold the remaining shared web UI and tests (`apps/browser/windows/Ardia` keeps only the icon and `EngineApi.h`, which
-the Windows engine reads, and `SyncWordlist.h`, which the sync vectors check). `scripts/linux` holds the Linux engine
+`crates/` holds the GPUI desktop app, with its UI framework in `third_party/gpui`. The site demo uses
+`apps/browser/src` and `packages/demo-shell`. The Windows engine reads its icon and `EngineApi.h` from
+`scripts/windows/engine/inputs`. The sync vectors keep the legacy Windows wordlist as a test fixture. `scripts/linux` holds the Linux engine
 build and the packaging the GPUI app will ship through; `scripts/windows` holds the Windows engine build and the
-update-signing tool. `packages/{ardiacore,shell,shaders,import,sync}` hold the shared UI's host interfaces (`src/`), the engine tables
+update-signing tool. `packages/{ardiacore,demo-shell,shaders,import,sync}` hold the shared UI's host interfaces (`src/`), the engine tables
 (`packages/ardiacore/prebuilt-engines*.tsv`), the page script Linux copies (`packages/ardiacore/ios/page_script.js`)
 and the sync core the phone links (`packages/sync/ios/Core`); `packages/core-rs` holds the Rust cores GPUI and the
 phone link. `version.env` is the app version every platform releases; `engine/chromium` is our Chrome-services code (the `ac_*` C calls) and `engine/ardiacore` ArdiaCore's window and tab layer

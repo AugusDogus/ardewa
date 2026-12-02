@@ -15,7 +15,7 @@ on:
       - GPUI
       - iOS
       - Linked issue
-      - Linux
+      - Linux engine fixtures
       - Rust
       - Stale pull requests
       - Vouch

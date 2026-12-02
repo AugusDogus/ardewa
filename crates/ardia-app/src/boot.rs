@@ -473,7 +473,7 @@ fn start_ipc(
     }
     match crate::ipc::socket::ControlServer::start(config.socket_path(), coordinator) {
         Ok(server) => {
-            crate::instance::deliver_queued(&config.data_dir, coordinator);
+            crate::instance::deliver_queued(&config.data_dir, None, coordinator);
             Some(server)
         }
         Err(problem) => {

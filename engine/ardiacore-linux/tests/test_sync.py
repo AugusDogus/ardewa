@@ -67,7 +67,7 @@ class SyncHelperTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='ardia-sync-tool-') as directory:
             tool = build(self, directory, 'sync_device_tool', 'sync_device_tool.cc')
             output = run(self, ['node', '--experimental-strip-types', '--no-warnings', '--import',
-                                REPO / 'apps/browser/src/test-loader.mjs', '--test', '--test-reporter=tap',
+                                REPO / 'scripts/ci/tsx-test-loader.mjs', '--test', '--test-reporter=tap',
                                 ROOT / 'tests/sync_devices.test.mjs'],
                          env={'SYNC_DEVICE_TOOL': str(tool)}, timeout=300)
             self.assertIn("# pass 1", output)

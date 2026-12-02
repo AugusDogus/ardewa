@@ -328,7 +328,14 @@ pub fn load_onboarding(dir: &DataDir) -> Option<Onboarding> {
     })
 }
 
-pub fn save_onboarding(dir: &DataDir, onboarding: &Onboarding) -> Result<bool, PersistError> {
+pub fn update_onboarding(
+    dir: &DataDir,
+    update: impl FnOnce(&mut Onboarding),
+) -> Result<bool, PersistError> {
+    static UPDATE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    let _updating = UPDATE.lock();
+    let mut onboarding = load_onboarding(dir).unwrap_or_default();
+    update(&mut onboarding);
     write_versioned(
         dir,
         ONBOARDING,

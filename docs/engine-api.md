@@ -191,7 +191,7 @@ only the fields its `size` covers. The table itself starts with `version` and th
   reads each later field only when `size` covers it whole; an uncovered field is treated as `NULL`
   (`ArdiaEngineApi::read`). A v1 Windows engine keeps working with a v2 app; a v3 engine works with this app.
 - New fields are only ever appended. A field is never removed, reordered or retyped, and the v1 prefix is
-  byte-identical to `apps/browser/windows/Ardia/EngineApi.h`.
+  byte-identical to `scripts/windows/engine/inputs/EngineApi.h`.
 - An app built before v2 refuses any table whose `version` isn't exactly 1. A v2 engine finds such an app by its
   missing `ArdiaAppAbiVersion` export and hands it a v1 view instead: the same functions with `version` 1 and `size`
   40. That app then works as it does today.

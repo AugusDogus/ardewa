@@ -40,7 +40,7 @@ class SmallWindowTests(unittest.TestCase):
         self.assertIn('kSmallWindowWidth = 900;', core)
         self.assertIn('kSmallWindowHeight = 640;', core)
         self.assertIn('kSmallWindowLargestShare = 0.8;', core)
-        self.assertIn('size?: [number, number];', (REPO / 'packages/shell/src/windows.ts').read_text())
+        self.assertIn('size?: [number, number];', (REPO / 'packages/demo-shell/src/windows.ts').read_text())
 
     def test_a_small_window_without_a_frame_opens_at_its_size_on_the_openers_display(self):
         frame = self.open.index('requested = linux_window::RequestedFrame(numbers, PrimaryScreenRect(), GlobalScreenCoordinates());')

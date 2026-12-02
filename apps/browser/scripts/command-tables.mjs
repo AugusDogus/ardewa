@@ -2,11 +2,11 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
-await import("../src/test-loader.mjs");
+await import("../../../scripts/ci/tsx-test-loader.mjs");
 const { COMMANDS } = await import("../src/state/commands/commandCatalog.ts");
 
 export const TABLE_FILES = {
-  union: new URL("../../../packages/shell/src/browserCommand.ts", import.meta.url),
+  union: new URL("../../../packages/demo-shell/src/browserCommand.ts", import.meta.url),
 };
 
 export function renderUnion() {
@@ -16,8 +16,7 @@ export function renderUnion() {
 }
 
 const HELP = `Writes the table generated from apps/browser/src/state/commands/commandCatalog.ts:
-packages/shell/src/browserCommand.ts (the BrowserCommand union). commandCatalog.test.mjs fails when it drifts
-from the catalog.
+packages/demo-shell/src/browserCommand.ts (the BrowserCommand union).
 
   node apps/browser/scripts/command-tables.mjs`;
 

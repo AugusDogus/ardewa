@@ -35,7 +35,7 @@ class SwitcherKeysTests(unittest.TestCase):
 
     def test_the_close_key_is_the_one_the_shared_switcher_handles(self):
         self.assertIn('"close"', (DESKTOP / 'ac_desktop_switcher_keys.h').read_text())
-        self.assertIn('key: "escape" | "next" | "previous" | "close"', (REPO / 'packages/shell/src/lifecycle.ts').read_text())
+        self.assertIn('key: "escape" | "next" | "previous" | "close"', (REPO / 'packages/demo-shell/src/lifecycle.ts').read_text())
         self.assertIn('if (e.type === "switcherKey" && e.key === "close") void closeSwitcherRow();',
                       (REPO / 'apps/browser/src/state/sidebar/effects.ts').read_text())
         self.assertIn('"ac_desktop_switcher_keys.h",', (DESKTOP / 'BUILD.gn').read_text())

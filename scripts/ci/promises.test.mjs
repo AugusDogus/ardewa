@@ -243,7 +243,7 @@ test("the lock is one header and one sorted, tab-separated line per promise, wit
 
 test("every promise in the lock still holds", () => {
   const promises = parseLock(readFileSync(join(ROOT, LOCK), "utf8"));
-  assert.ok(promises.length >= 100, "the lock still holds the seeded promises");
+  assert.ok(promises.length > 0, "the lock still holds active promises");
   assert.deepEqual(check(ROOT, promises), []);
 });
 

@@ -1161,6 +1161,7 @@ fn hostile_params_never_reach_a_handler_unchecked() {
         "devtools.perfTrace",
         "devtools.perfInsight",
         "offscreen",
+        "open_queued",
     ];
     let hostile = vec![
         json!({ "window": { "toString": 1 } }),
@@ -1172,18 +1173,27 @@ fn hostile_params_never_reach_a_handler_unchecked() {
         json!({ "commands": [[], {}, null], "session": 1 }),
         json!({ "action": "text", "text": "\u{0}", "tab": "t" }),
         json!({ "url": "file:///etc/passwd\u{0}" }),
+        json!({ "record": "../../ardia.lock" }),
+        json!({ "record": 1 }),
     ];
     let answers = r.talk(move |c| {
         let mut out = Vec::new();
         for name in &names {
             for params in &hostile {
-                out.push((name.to_string(), c.call(name, params.clone())));
+                out.push((
+                    name.to_string(),
+                    params.clone(),
+                    c.call(name, params.clone()),
+                ));
             }
         }
         out
     });
-    for (name, reply) in answers {
+    for (name, params, reply) in answers {
         let code = reply["error"]["code"].as_str().unwrap_or("ok");
+        if name == "open_queued" {
+            assert_eq!(code, "bad_request", "{name} {params}: {reply}");
+        }
         assert!(
             ["bad_request", "no_window", "refused", "failed", "ok"].contains(&code),
             "{name}: {reply}"

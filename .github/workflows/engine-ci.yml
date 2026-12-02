@@ -10,8 +10,6 @@ on:
       - "packages/ardiacore/ios/page_script.js"
       - "apps/browser/assets/offline-game/**"
       - "apps/browser/assets/offline-game-pipeline/**"
-      - "apps/browser/windows/Ardia/EngineApi.h"
-      - "apps/browser/windows/Ardia/Ardia.ico"
       - "scripts/windows/engine/**"
       - "scripts/engine/ci/**"
       - "scripts/ci/metal-toolchain.sh"

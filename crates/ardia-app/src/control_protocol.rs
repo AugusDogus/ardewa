@@ -7,6 +7,8 @@ pub const PROTOCOL: u64 = 4;
 pub const MIN_CLIENT_PROTOCOL: u64 = 4;
 pub const MAX_ID_BYTES: usize = 256;
 pub const CONTROL_OFF: &str = "Control is off.";
+pub const OPEN_QUEUED: &str = "open_queued";
+pub const QUITTING: &str = "Ardia is quitting.";
 pub const NO_ANSWER_IN_TIME: &str = "Ardia didn't answer in time; the request may still run.";
 
 #[derive(Clone, Debug, PartialEq)]
@@ -394,6 +396,14 @@ pub const CATALOG: &[MethodSpec] = &[
         mutates: true,
         description: "Open a link as if another app had opened it.",
         params: || json!({ "type": "object", "properties": { "url": { "type": "string" } }, "required": ["url"], "additionalProperties": false }),
+        result: "{ opened }",
+    },
+    MethodSpec {
+        name: OPEN_QUEUED,
+        area: "tabs",
+        mutates: true,
+        description: "Open the links another launch left in the launch queue, its own record first.",
+        params: || json!({ "type": "object", "properties": { "record": { "type": "string" } }, "additionalProperties": false }),
         result: "{ opened }",
     },
     MethodSpec {
