@@ -7,9 +7,11 @@ let duplicateCloses = 0;
 let duplicatesClosed = 0;
 let duplicateUndos = 0;
 
-export function noteTidyTabsRun(tabsMoved: number) {
-  runs++;
-  moved += tabsMoved;
+export function noteTidyTabsRun(tabsMoved: number, consent?: ConsentToken | null) {
+  countFor(consentOrNow(consent), () => {
+    runs++;
+    moved += tabsMoved;
+  });
 }
 
 export const noteTidyTabsUndo = () => undos++;

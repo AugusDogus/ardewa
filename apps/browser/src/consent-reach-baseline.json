@@ -30,7 +30,6 @@
     "apps/browser/src/state/sidebar/actions.ts": 2,
     "apps/browser/src/state/sidebar/switcher.ts": 2,
     "apps/browser/src/state/sidebar/tabMenu.ts": 2,
-    "apps/browser/src/state/sidebar/tidyUi.ts": 1,
     "apps/browser/src/state/site/hiddenElements.ts": 1,
     "apps/browser/src/state/site/permissions.ts": 1,
     "apps/browser/src/state/site/selection.ts": 2,

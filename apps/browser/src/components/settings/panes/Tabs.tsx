@@ -301,6 +301,7 @@ function CleanUpSection() {
         </Row>
         <SettingToggle anchor="tabs.suggestCleanUp" />
         <SettingToggle anchor="tabs.tidyTabs" />
+        <SettingToggle anchor="tabs.aiTidy" />
       </Group>
     </>
   );
