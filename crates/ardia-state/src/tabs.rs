@@ -93,6 +93,8 @@ pub struct Tab {
     pub id: TabId,
     pub window_id: WindowId,
     pub profile_id: ProfileId,
+    #[serde(skip)]
+    pub profile_generation: u64,
     pub url: String,
     #[serde(default, deserialize_with = "json::lenient")]
     pub title: String,
@@ -255,6 +257,7 @@ impl Tab {
             id,
             window_id,
             profile_id,
+            profile_generation: 0,
             url,
             title: String::new(),
             favicon: None,

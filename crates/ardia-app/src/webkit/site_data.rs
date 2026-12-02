@@ -2901,6 +2901,7 @@ impl AppCoordinator {
             return futures::future::ready(0).boxed_local();
         };
         let owner = listed.profile_id.clone();
+        let profile_generation = listed.profile_generation;
         let profile = state.engine_profile(&owner);
         let binding = WebKitStoreBinding::new(self, profile, Some(owner.clone()));
         let tab = tab.clone();
@@ -2908,29 +2909,51 @@ impl AppCoordinator {
         let tab_is_current: StillWanted = Rc::new(move || {
             weak.upgrade().is_some_and(|app| {
                 app.store().read(|state| {
-                    state
-                        .tab(tab.as_str())
-                        .is_some_and(|tab| tab.profile_id == owner)
+                    state.tab(tab.as_str()).is_some_and(|tab| {
+                        tab.profile_id == owner && tab.profile_generation == profile_generation
+                    })
                 })
             }) && still.as_ref().is_none_or(|still| still())
         });
-        let host = host_of_origin(&origin);
-        let learn = self.learn_domains(vec![host.clone()]);
+        self.carry_origin_while(binding, origin, to, tab_is_current)
+    }
+
+    fn carry_origin_while(
+        self: &Arc<Self>,
+        binding: WebKitStoreBinding,
+        origin: String,
+        to: PageEngine,
+        still: StillWanted,
+    ) -> LocalBoxFuture<'static, u64> {
         let me = Arc::clone(self);
         async move {
-            learn.await;
-            if !binding.is_current(&me) || !tab_is_current() {
+            if !binding.is_current(&me) || !still() {
+                return 0;
+            }
+            let host = host_of_origin(&origin);
+            me.learn_domains(vec![host.clone()]).await;
+            if !binding.is_current(&me) || !still() {
                 return 0;
             }
             let site = site_of_host(&host);
             if site.is_empty() {
                 return 0;
             }
-            me.carry_site_while(binding, site, to, Some(origin), Some(tab_is_current))
+            me.carry_site_while(binding, site, to, Some(origin), Some(still))
                 .await
                 .cookies
         }
         .boxed_local()
+    }
+
+    pub(super) fn carry_sign_in_for_origin(
+        self: &Arc<Self>,
+        binding: WebKitStoreBinding,
+        origin: String,
+        to: PageEngine,
+        still: StillWanted,
+    ) -> LocalBoxFuture<'static, u64> {
+        finish_sign_in_carry(self.carry_origin_while(binding, origin, to, still), to)
     }
 
     pub fn carry_sign_in(
@@ -2940,13 +2963,7 @@ impl AppCoordinator {
         to: PageEngine,
         still: Option<StillWanted>,
     ) -> LocalBoxFuture<'static, u64> {
-        let work = self.carry_for_tab(tab, url, to, still);
-        async move {
-            let count = with_deadline(work, CARRY_DEADLINE, 0).await;
-            telemetry::note_cookies_carried(to, count);
-            count
-        }
-        .boxed_local()
+        finish_sign_in_carry(self.carry_for_tab(tab, url, to, still), to)
     }
 
     pub fn carry_recent_sites(self: &Arc<Self>, to: PageEngine) -> LocalBoxFuture<'static, ()> {
@@ -2974,6 +2991,18 @@ impl AppCoordinator {
         };
         with_deadline(work, CARRY_DEADLINE, ()).boxed_local()
     }
+}
+
+fn finish_sign_in_carry(
+    work: LocalBoxFuture<'static, u64>,
+    to: PageEngine,
+) -> LocalBoxFuture<'static, u64> {
+    async move {
+        let count = with_deadline(work, CARRY_DEADLINE, 0).await;
+        telemetry::note_cookies_carried(to, count);
+        count
+    }
+    .boxed_local()
 }
 
 #[cfg(test)]
@@ -3161,6 +3190,18 @@ mod tests {
         String,
         EngineTabId,
     ) {
+        carry_app_at(launch, "https://app.test/home")
+    }
+
+    fn carry_app_at(
+        launch: &str,
+        url: &str,
+    ) -> (
+        Arc<AppCoordinator>,
+        Arc<ardia_engine::MockBrowserEngine>,
+        String,
+        EngineTabId,
+    ) {
         let store = Arc::new(ardia_state::BrowserStore::in_memory(
             ardia_state::BrowserState::from_session(
                 ardia_state::persistence::session::SessionData::fresh(
@@ -3197,7 +3238,7 @@ mod tests {
             .dispatch_action(ardia_state::Action::NewTab {
                 window,
                 tab: ardia_state::actions::NewTab {
-                    url: Some("https://app.test/home".into()),
+                    url: Some(url.into()),
                     ..ardia_state::actions::NewTab::default()
                 },
             })
@@ -3635,6 +3676,232 @@ mod tests {
                 .now_or_never()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn site_data_carry_bulk_switch_carries_once_for_a_surviving_tab() {
+        use ardia_state::Action;
+        use ardia_state::settings::{EngineMode, SettingsPatch};
+
+        let host = "bulk-switch-survivor.test";
+        let origin = format!("https://{host}");
+        let (app, mock, profile, page) = carry_app_at("bulk-switch-survivor", &origin);
+        let original = app.bridge.lock().tabs.by_right(&page).cloned().unwrap();
+        let window = app
+            .store()
+            .read(|state| state.tabs[&original].window_id.clone());
+        app.dispatch_action(Action::NewTab {
+            window,
+            tab: ardia_state::actions::NewTab {
+                url: Some(format!("{origin}/second")),
+                ..ardia_state::actions::NewTab::default()
+            },
+        })
+        .unwrap();
+        app.dispatch_quietly(Action::UpdateSettings {
+            patch: SettingsPatch::new()
+                .set("engineMode", "webkit")
+                .set("engineSwitchAsksAboutUnsavedWork", false),
+            from_sync: false,
+        })
+        .unwrap();
+        let [first, survivor] = app.store().read(|state| {
+            state
+                .tabs
+                .values()
+                .filter(|tab| {
+                    tab.profile_id.as_str() == profile
+                        && web_origin(&tab.url).as_deref() == Some(origin.as_str())
+                })
+                .map(|tab| {
+                    assert_eq!(tab_engine(state, tab.id.as_str()), PageEngine::Webkit);
+                    tab.id.clone()
+                })
+                .collect::<Vec<_>>()
+                .try_into()
+                .expect("two tabs on the same site")
+        });
+        mock.set_service_handler("ac_registrable_domains", move |_, _| {
+            Ok(json!({"domains": [host]}))
+        });
+        mock.set_service_handler("ac_cookies_import", |_, data| {
+            assert_eq!(data["cookies"].as_array().unwrap().len(), 1);
+            Ok(json!({"imported": 1}))
+        });
+        mock.gate().hold_services(&["ac_registrable_domains"]);
+        WEBKIT_READ_FIXTURE.with(|fixture| {
+            fixture.replace(Some(Box::new(move |completed, _| {
+                completed();
+                futures::future::ready(Some(WebKitRead {
+                    cookies: vec![PageCookie {
+                        domain: host.into(),
+                        ..signed_in("login", "fake-session", None, true)
+                    }],
+                    ..WebKitRead::default()
+                }))
+                .boxed_local()
+            })));
+        });
+        app.change_engine_mode(EngineMode::Automatic);
+        let [lookup] = mock
+            .gate()
+            .held()
+            .try_into()
+            .unwrap_or_else(|held: Vec<_>| {
+                panic!("expected a deduplicated site lookup, got {held:?}")
+            });
+        app.dispatch_quietly(Action::CloseTabs {
+            tabs: vec![first],
+            last_closes_window: false,
+        })
+        .unwrap();
+        assert!(mock.gate().release(lookup.id));
+        app.poll_parked();
+        WEBKIT_READ_FIXTURE.with(|fixture| fixture.borrow_mut().take());
+        app.store().read(|state| {
+            assert_eq!(state.settings.engine_mode, EngineMode::Automatic);
+            assert!(state.tabs.contains_key(&survivor));
+            assert_eq!(tab_engine(state, survivor.as_str()), PageEngine::Chromium);
+        });
+        let imports = mock.calls().iter().filter(|call| {
+            matches!(call, ardia_engine::mock::MockCall::Service { name, .. } if name == "ac_cookies_import")
+        }).count();
+        assert_eq!(imports, 1, "the surviving tab still gets a single carry");
+    }
+
+    #[test]
+    fn site_data_carry_bulk_switch_skips_a_page_moved_during_unsaved_check() {
+        use ardia_state::Action;
+        use ardia_state::settings::{EngineMode, SettingsPatch};
+
+        let host = "bulk-switch-old-site.test";
+        let (app, mock, profile, page) =
+            carry_app_at("bulk-switch-moved", &format!("https://{host}/"));
+        let tab = app.bridge.lock().tabs.by_right(&page).cloned().unwrap();
+        let target = app
+            .dispatch_quietly(Action::CreateProfile {
+                name: "Bulk switch destination".into(),
+                color: None,
+                icon: None,
+            })
+            .unwrap()
+            .profile
+            .unwrap();
+        app.dispatch_quietly(Action::UpdateSettings {
+            patch: SettingsPatch::new().set("engineMode", "webkit"),
+            from_sync: false,
+        })
+        .unwrap();
+        mock.set_evaluator(|_, _| Ok(Some(Value::Bool(false))));
+        mock.gate().hold(|kind| matches!(kind, ardia_engine::mock_gate::HeldKind::Evaluate { code, .. } if code.contains("defaultValue")));
+        app.change_engine_mode(EngineMode::Automatic);
+        let [check] = mock
+            .gate()
+            .held()
+            .try_into()
+            .unwrap_or_else(|held: Vec<_>| {
+                panic!("expected a held unsaved-work check, got {held:?}")
+            });
+        app.dispatch_quietly(Action::MoveTabsToProfile {
+            tabs: vec![tab.clone()],
+            profile: target.clone(),
+            before: None,
+            background: true,
+        })
+        .unwrap();
+        let new_url = "https://bulk-switch-new-site.test/";
+        app.dispatch_quietly(Action::UpdatePage {
+            tab: tab.clone(),
+            update: ardia_state::actions::PageUpdate {
+                url: Some(new_url.into()),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+        app.store().read(|state| {
+            assert_eq!(state.tabs[&tab].profile_id, target);
+            assert_eq!(state.tabs[&tab].url, new_url);
+        });
+        mock.set_service_handler("ac_registrable_domains", move |_, _| {
+            Ok(json!({"domains": [host]}))
+        });
+        mock.gate().hold_services(&["ac_registrable_domains"]);
+        assert!(mock.gate().release(check.id));
+        app.poll_parked();
+        assert!(
+            mock.gate().held().is_empty(),
+            "the original site must never be looked up for the new profile"
+        );
+        assert_eq!(
+            app.store().snapshot().settings.engine_mode,
+            EngineMode::Automatic
+        );
+        with_ledger(None, |ledger| {
+            for key in [&profile, target.as_str()] {
+                assert!(
+                    !ledger
+                        .get(key)
+                        .is_some_and(|entry| entry.sites.contains_key(host))
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn site_data_carry_rejects_a_tab_that_returns_to_its_original_profile() {
+        use ardia_state::Action;
+
+        let (app, mock, profile, page) = carry_app("carry-profile-round-trip");
+        let tab = app.bridge.lock().tabs.by_right(&page).cloned().unwrap();
+        let original = ProfileId::new(&profile);
+        let other = app
+            .dispatch_quietly(Action::CreateProfile {
+                name: "Carry round trip".into(),
+                color: None,
+                icon: None,
+            })
+            .unwrap()
+            .profile
+            .unwrap();
+        let host = "carry-profile-round-trip.test";
+        let url = format!("https://{host}/");
+        mock.set_service_handler("ac_registrable_domains", move |_, _| {
+            Ok(json!({"domains": [host]}))
+        });
+        mock.gate().hold_services(&["ac_registrable_domains"]);
+        let mut carry = app.carry_sign_in(&tab, &url, PageEngine::Webkit, None);
+        assert!((&mut carry).now_or_never().is_none());
+        let [lookup] = mock
+            .gate()
+            .held()
+            .try_into()
+            .unwrap_or_else(|held: Vec<_>| panic!("expected one suspended lookup, got {held:?}"));
+        for profile in [other, original.clone()] {
+            app.dispatch_quietly(Action::MoveTabsToProfile {
+                tabs: vec![tab.clone()],
+                profile,
+                before: None,
+                background: true,
+            })
+            .unwrap();
+        }
+        assert_eq!(app.store().snapshot().tabs[&tab].profile_id, original);
+        WEBKIT_READ_FIXTURE.with(|fixture| {
+            fixture.replace(Some(Box::new(|_, _| {
+                futures::future::ready(None).boxed_local()
+            })));
+        });
+        assert!(mock.gate().release(lookup.id));
+        assert_eq!(futures::executor::block_on(carry), 0);
+        WEBKIT_READ_FIXTURE.with(|fixture| fixture.borrow_mut().take());
+        assert!(knows_host(host));
+        with_ledger(None, |ledger| {
+            assert!(
+                !ledger
+                    .get(&profile)
+                    .is_some_and(|entry| entry.sites.contains_key(host))
+            );
+        });
     }
 
     #[test]

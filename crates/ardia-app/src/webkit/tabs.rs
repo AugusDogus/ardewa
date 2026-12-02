@@ -22,6 +22,7 @@ use futures::channel::oneshot;
 use futures::future::LocalBoxFuture;
 
 use super::page::{self, PageSpec};
+use super::site_sync::WebKitStoreBinding;
 use super::telemetry::{self, SiteMoveOutcome};
 use super::{WebKitEvent, WebKitSink};
 use crate::control_tabs::held_by_cli;
@@ -161,6 +162,18 @@ pub struct WebKitBook {
     pub(crate) committed_sites: super::site_sync::WebKitVisits,
     policies_loaded: bool,
     private_sessions: HashSet<String>,
+}
+
+struct ModeCarryPage {
+    tab: TabId,
+    url: String,
+    identity: PageIdentity,
+    profile_generation: u64,
+}
+
+struct ModeCarry {
+    binding: WebKitStoreBinding,
+    pages: Vec<ModeCarryPage>,
 }
 
 fn mode_moves(state: &BrowserState, mode: EngineMode) -> Vec<(TabId, PageEngine, String)> {
@@ -1987,6 +2000,39 @@ impl AppCoordinator {
         self.bridge.lock().webkit.mode_pending
     }
 
+    fn mode_carries(
+        &self,
+        state: &BrowserState,
+        moving: &[(TabId, PageEngine, String)],
+        identities: &HashMap<TabId, PageIdentity>,
+    ) -> HashMap<(ProfileId, String, PageEngine), ModeCarry> {
+        let mut groups = HashMap::new();
+        for (id, to, url) in moving {
+            let tab = &state.tabs[id];
+            let Some(origin) = site_of(url).filter(|_| !tab.is_incognito()) else {
+                continue;
+            };
+            groups
+                .entry((tab.profile_id.clone(), origin, *to))
+                .or_insert_with(|| ModeCarry {
+                    binding: WebKitStoreBinding::new(
+                        self,
+                        state.engine_profile(&tab.profile_id),
+                        Some(tab.profile_id.clone()),
+                    ),
+                    pages: Vec::new(),
+                })
+                .pages
+                .push(ModeCarryPage {
+                    tab: id.clone(),
+                    url: url.clone(),
+                    identity: identities[id],
+                    profile_generation: tab.profile_generation,
+                });
+        }
+        groups
+    }
+
     pub fn change_engine_mode(&self, mode: EngineMode) {
         let before = self.store().snapshot();
         if self.bridge.lock().webkit.mode_pending.is_some() || before.settings.engine_mode == mode {
@@ -1999,6 +2045,11 @@ impl AppCoordinator {
         self.mark_dirty();
         let moving = mode_moves(&before, mode);
         let asks = before.settings.engine_switch_asks_about_unsaved_work;
+        let first_checked: HashMap<TabId, PageIdentity> = moving
+            .iter()
+            .map(|(tab, _, _)| (tab.clone(), self.page_identity(tab)))
+            .collect();
+        let carry_groups = self.mode_carries(&before, &moving, &first_checked);
         let checks: Vec<_> = if asks {
             moving
                 .iter()
@@ -2007,10 +2058,6 @@ impl AppCoordinator {
         } else {
             Vec::new()
         };
-        let first_checked: HashMap<TabId, PageIdentity> = moving
-            .iter()
-            .map(|(tab, _, _)| (tab.clone(), self.page_identity(tab)))
-            .collect();
         let window = self.command_window(&before);
         let consent = ardia_telemetry::counts::consent_in_scope();
         let started_in = before.settings.engine_mode;
@@ -2032,19 +2079,29 @@ impl AppCoordinator {
                 }
             }
             if me.carries_site_data() {
-                let mut carried = HashSet::new();
-                let carries: Vec<_> = moving
-                    .iter()
-                    .filter(|(tab, to, url)| {
-                        let state = me.store().snapshot();
-                        let profile = state
-                            .tab(tab.as_str())
-                            .map(|t| t.profile_id.to_string())
-                            .unwrap_or_default();
-                        carried.insert(format!("{profile}|{:?}|{to:?}", site_of(url)))
-                    })
-                    .map(|(tab, to, url)| me.carry_sign_in(tab, url, *to, None))
-                    .collect();
+                let carries = carry_groups
+                    .into_iter()
+                    .map(|((profile, origin, to), group)| {
+                        let weak = me.weak();
+                        let pages = group.pages;
+                        let still = Rc::new(move || {
+                            weak.upgrade().is_some_and(|app| {
+                                let state = app.store().snapshot();
+                                pages.iter().any(|page| {
+                                    state.tabs.get(&page.tab).is_some_and(|tab| {
+                                        tab.profile_id == profile
+                                            && tab.profile_generation == page.profile_generation
+                                            && engines::current_url(tab) == page.url
+                                            && (
+                                                app.document_of(&page.tab),
+                                                tab.page.navigation_seq(),
+                                            ) == page.identity
+                                    })
+                                })
+                            })
+                        });
+                        me.carry_sign_in_for_origin(group.binding, origin, to, still)
+                    });
                 futures::future::join_all(carries).await;
                 if mode != EngineMode::Automatic {
                     let to = if mode == EngineMode::Webkit {
