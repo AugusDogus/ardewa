@@ -474,7 +474,7 @@ impl Shell {
             ShellEffect::AskControlPeer { question, window } => {
                 crate::control_doorbell::present(&self.coordinator, question, window, cx);
             }
-            ShellEffect::DismissControlPeer { ask } => crate::control_doorbell::dismiss(ask),
+            ShellEffect::DismissControlPeer { ask } => crate::control_doorbell::dismiss(ask, cx),
             ShellEffect::SystemContrast(on) => ardia_ui::look::set_system_increase_contrast(on, cx),
             ShellEffect::ScreenLocked => crate::screen_lock::locked(&self.coordinator, cx),
             ShellEffect::ToggleKeepOnTop { window } => {

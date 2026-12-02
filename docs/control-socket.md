@@ -16,6 +16,16 @@ the owner: the methods below don't vary by client. `usage_counts.cli_socket_door
 `unsaved`) count the doorbells and how they ended. A program the socket admitted can ask it for the engine's DevTools
 token (`control.devtoolsEndpoint`, › The DevTools token) instead of reading `ArdiaControl.json`.
 
+GPUI on Windows uses the same wire format on the local named pipe
+`\\.\pipe\ardia-control-<user SID>-<data-folder key>`. Its profile's `ardia.pipes` file lists up to eight
+additional 32-character IDs, one per line. Append `-` and an ID to the primary pipe name to try another slot
+when the primary is busy. Each name has a kernel limit of one server instance. The app publishes the IDs
+after reserving the slots and keeps serving the primary name if it cannot write the file. Before forwarding
+links, the app verifies the server's user and the profile lock owner's PID. A connection refused due to
+capacity receives an error with `id: null` and `code: busy`. The launcher can retry a capacity refusal or a disconnect
+that interrupts its first write within the handoff deadline. After it writes the full request, a lost acknowledgment ends
+forwarding because the link may already have opened.
+
 This page is the map of the whole profile against the socket: every data point Ardia keeps, where it lives, and which
 methods read and change it. The goal is full control: anything a person can see or change in Ardia, the command can
 read and change, through the same store actions the UI calls, so every invariant, sync write, undo, saved document and

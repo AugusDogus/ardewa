@@ -26,6 +26,7 @@ const REVIEWED: &[(&str, &str)] = &[
         "no-telemetry",
     ),
     ("control_doorbell.rs present block", "per-event"),
+    ("control_doorbell.rs present executor", "token-captured"),
     (
         "control_doorbell.rs settle_control_ask_off_main thread",
         "token-captured",
@@ -68,6 +69,7 @@ const REVIEWED: &[(&str, &str)] = &[
     ("intro_music.rs stop thread", "no-telemetry"),
     ("ipc.rs admit thread", "per-event"),
     ("ipc.rs start thread", "per-event"),
+    ("ipc_pipe.rs start thread", "per-event"),
     ("link_activation.rs hold block", "per-event"),
     ("link_activation.rs install_hook block", "no-telemetry"),
     ("link_activation.rs observe block", "per-event"),

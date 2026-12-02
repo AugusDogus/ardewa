@@ -248,6 +248,11 @@ impl PeerToken {
         self.0[5] as i32
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn belongs_to_current_user(&self) -> bool {
+        self.0[1] == unsafe { libc::geteuid() }
+    }
+
     pub fn process(&self) -> String {
         format!("{}:{}", self.0[5], self.0[7])
     }
@@ -256,24 +261,107 @@ impl PeerToken {
 #[cfg(target_os = "macos")]
 pub use mac::{alive, peer_token, resolve, resolve_self, signed_for_distribution};
 
-#[cfg(all(unix, not(target_os = "macos")))]
-pub fn peer_token(_: std::os::fd::RawFd) -> Option<PeerToken> {
-    None
-}
+#[cfg(target_os = "linux")]
+pub use linux::{alive, peer_token, resolve, resolve_self};
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn alive(_: &PeerToken) -> bool {
     false
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn resolve(token: &PeerToken) -> ControlPeer {
     ControlPeer::unknown(token.pid())
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn resolve_self() -> ControlPeer {
     ControlPeer::unknown(std::process::id() as i32)
+}
+
+pub fn start_time_in_stat(stat: &str) -> Option<u64> {
+    let after_name = &stat[stat.rfind(')')? + 1..];
+    after_name.split_whitespace().nth(19)?.parse().ok()
+}
+
+pub fn token_for(uid: u32, gid: u32, pid: i32, started: u64) -> Option<PeerToken> {
+    (pid > 0).then_some(PeerToken([
+        0,
+        uid,
+        gid,
+        0,
+        0,
+        pid as u32,
+        (started >> 32) as u32,
+        started as u32,
+    ]))
+}
+
+pub fn started_of(token: &PeerToken) -> u64 {
+    (u64::from(token.0[6]) << 32) | u64::from(token.0[7])
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::{ControlPeer, PeerToken, start_time_in_stat, started_of, token_for};
+
+    fn start_time(pid: i32) -> Option<u64> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        start_time_in_stat(&stat)
+    }
+
+    pub fn peer_token(fd: std::os::fd::RawFd) -> Option<PeerToken> {
+        let mut credentials = libc::ucred {
+            pid: 0,
+            uid: 0,
+            gid: 0,
+        };
+        let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        let got = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&mut credentials as *mut libc::ucred).cast(),
+                &mut length,
+            )
+        };
+        if got != 0 || length as usize != std::mem::size_of::<libc::ucred>() {
+            ardia_telemetry::counts::count("cli_socket_peer_lookup_failures");
+            return None;
+        }
+        let started = start_time(credentials.pid)?;
+        token_for(credentials.uid, credentials.gid, credentials.pid, started)
+    }
+
+    pub fn alive(token: &PeerToken) -> bool {
+        start_time(token.pid()).is_some_and(|started| started == started_of(token))
+    }
+
+    fn described(pid: i32, at: &str) -> ControlPeer {
+        let path = std::fs::read_link(format!("/proc/{at}/exe"))
+            .ok()
+            .and_then(|path| path.to_str().map(str::to_owned))
+            .filter(|path| path.starts_with('/') && !path.ends_with(" (deleted)"));
+        ControlPeer {
+            path,
+            ..ControlPeer::unknown(pid)
+        }
+    }
+
+    pub fn resolve(token: &PeerToken) -> ControlPeer {
+        let pid = token.pid();
+        let peer = described(pid, &pid.to_string());
+        if alive(token) {
+            peer
+        } else {
+            ControlPeer::unknown(pid)
+        }
+    }
+
+    pub fn resolve_self() -> ControlPeer {
+        described(std::process::id() as i32, "self")
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -577,6 +665,50 @@ mod mac {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_linux_peer_token_carries_its_start_time_so_a_reused_pid_isnt_the_same_peer() {
+        let stat =
+            "1234 (odd ) name (x)) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 987654321 99";
+        assert_eq!(start_time_in_stat(stat), Some(987_654_321));
+        assert_eq!(start_time_in_stat("1234 no parens"), None);
+        assert_eq!(start_time_in_stat("1 (a) S 1"), None);
+        let token = token_for(1000, 1000, 1234, 0x1_0000_0002).unwrap();
+        assert_eq!(token.pid(), 1234);
+        assert_eq!(started_of(&token), 0x1_0000_0002);
+        assert_ne!(token, token_for(1000, 1000, 1234, 3).unwrap());
+        assert_eq!(token_for(1000, 1000, 0, 1), None);
+        assert_eq!(token_for(1000, 1000, -1, 1), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_names_this_process_by_its_executable_for_one_time_approval() {
+        let me = resolve_self();
+        assert_eq!(me.pid, std::process::id() as i32);
+        assert_eq!(
+            me.path.as_deref(),
+            std::env::current_exe()
+                .ok()
+                .as_deref()
+                .and_then(|p| p.to_str())
+        );
+        assert_eq!(me.approval_key(), None);
+        let (one, two) = std::os::unix::net::UnixStream::pair().unwrap();
+        use std::os::fd::AsRawFd;
+        let token = peer_token(one.as_raw_fd()).expect("SO_PEERCRED answers");
+        assert_eq!(token.pid(), std::process::id() as i32);
+        assert!(alive(&token));
+        let connected = resolve(&token);
+        assert_eq!(connected.path, me.path);
+        assert_eq!(connected.approval_key(), None);
+        let policy = Policy {
+            own_code: Some(me),
+            ..Policy::default()
+        };
+        assert_eq!(policy.verdict(&connected, &[], 0.0), Verdict::Ask(None));
+        drop(two);
+    }
 
     fn peer(signer: Signer) -> ControlPeer {
         ControlPeer {

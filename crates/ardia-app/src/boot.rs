@@ -463,7 +463,7 @@ fn download_history_counts(
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn start_ipc(
     config: &LaunchConfig,
     coordinator: &Arc<AppCoordinator>,
@@ -483,7 +483,7 @@ fn start_ipc(
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn start_ipc(config: &LaunchConfig, _: &Arc<AppCoordinator>) -> Option<()> {
     if config.ipc {
         log::warn!("the ardia command's control socket needs Ardia on macOS or Linux for now");
@@ -491,11 +491,22 @@ fn start_ipc(config: &LaunchConfig, _: &Arc<AppCoordinator>) -> Option<()> {
     None
 }
 
-fn launch(config: LaunchConfig) -> anyhow::Result<i32> {
+fn launch(mut config: LaunchConfig) -> anyhow::Result<i32> {
     let _instance = match crate::instance::claim(&config.data_dir)? {
         crate::instance::Claim::Ours(lock) => lock,
         crate::instance::Claim::Taken { pid } => {
-            return Ok(crate::instance::hand_off(&config, pid));
+            let exit = crate::instance::hand_off(&mut config, pid);
+            #[cfg(windows)]
+            if exit != 0
+                && let crate::instance::Claim::Ours(lock) =
+                    crate::instance::claim(&config.data_dir)?
+            {
+                lock
+            } else {
+                return Ok(exit);
+            }
+            #[cfg(not(windows))]
+            return Ok(exit);
         }
     };
     let test_hooks = cli::test_hooks_allowed(config.scratch);

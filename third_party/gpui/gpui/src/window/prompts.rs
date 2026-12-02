@@ -38,17 +38,18 @@ impl PromptHandle {
         cx: &mut App,
     ) -> RenderablePromptHandle {
         let mut sender = Some(self.sender);
-        let previous_focus = window.focused(cx);
+        let previous_focus = match &window.prompt {
+            Some(prompt) => prompt.previous_focus.clone(),
+            None => window.focused(cx),
+        };
         let window_handle = window.window_handle();
+        let prompt_id = view.entity_id();
         cx.subscribe(&view, move |_: Entity<V>, e: &PromptResponse, cx| {
             if let Some(sender) = sender.take() {
                 sender.send(e.0).ok();
                 window_handle
                     .update(cx, |_, window, cx| {
-                        window.prompt.take();
-                        if let Some(previous_focus) = &previous_focus {
-                            window.focus(previous_focus, cx);
-                        }
+                        window.dismiss_prompt(prompt_id, cx);
                     })
                     .ok();
             }
@@ -59,6 +60,7 @@ impl PromptHandle {
 
         RenderablePromptHandle {
             view: Box::new(view),
+            previous_focus,
         }
     }
 }
@@ -66,6 +68,7 @@ impl PromptHandle {
 /// A prompt handle capable of being rendered in a window.
 pub struct RenderablePromptHandle {
     pub(crate) view: Box<dyn PromptViewHandle>,
+    pub(crate) previous_focus: Option<FocusHandle>,
 }
 
 /// Use this function in conjunction with [App::set_prompt_builder] to force
@@ -101,9 +104,18 @@ pub struct FallbackPromptRenderer {
 
 impl Render for FallbackPromptRenderer {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let cancel = self.actions.iter().position(PromptButton::is_cancel);
         let prompt = div()
             .cursor_default()
             .track_focus(&self.focus)
+            .on_key_down(cx.listener(move |_, event: &crate::KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape"
+                    && let Some(index) = cancel
+                {
+                    cx.emit(PromptResponse(index));
+                    cx.stop_propagation();
+                }
+            }))
             .w_72()
             .bg(white())
             .rounded_lg()

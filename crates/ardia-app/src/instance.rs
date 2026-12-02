@@ -640,17 +640,13 @@ fn write_pid_beside(lock: &Path) {
     }
 }
 
-pub fn hand_off(config: &LaunchConfig, pid: Option<u32>) -> i32 {
-    hand_off_with(
-        config,
-        pid,
-        HAND_OFF_WAIT,
-        launch_queue(&config.data_dir).as_deref(),
-    )
+pub fn hand_off(config: &mut LaunchConfig, pid: Option<u32>) -> i32 {
+    let queue = launch_queue(&config.data_dir);
+    hand_off_with(config, pid, HAND_OFF_WAIT, queue.as_deref())
 }
 
 pub fn hand_off_with(
-    config: &LaunchConfig,
+    config: &mut LaunchConfig,
     pid: Option<u32>,
     wait: Duration,
     queue: Option<&Path>,
@@ -660,10 +656,31 @@ pub fn hand_off_with(
         |pid| format!("Another Ardia (pid {pid})"),
     );
     let folder = config.data_dir.display();
-    #[cfg(unix)]
+    #[cfg(not(unix))]
+    let _ = queue;
+    #[cfg(any(unix, windows))]
     if config.ipc {
-        match forward(&config.socket_path(), &config.open_urls, wait) {
-            Ok(opened) if opened == config.open_urls.len() => {
+        let asked = config.open_urls.len();
+        let mut deliveries = vec![LinkDelivery::Pending; asked];
+        let result = forward_recording(
+            &config.socket_path(),
+            &config.open_urls,
+            &mut deliveries,
+            wait,
+        );
+        let opened = deliveries
+            .iter()
+            .filter(|&&delivery| delivery == LinkDelivery::Opened)
+            .count();
+        #[cfg(windows)]
+        {
+            let mut deliveries = deliveries.into_iter();
+            config
+                .open_urls
+                .retain(|_| deliveries.next() == Some(LinkDelivery::Pending));
+        }
+        match result {
+            Ok(()) if opened == asked => {
                 match opened {
                     0 => println!("{who} is already running with {folder}."),
                     1 => println!("{who} is running with {folder}, so it opened the link."),
@@ -673,15 +690,15 @@ pub fn hand_off_with(
                 }
                 return 0;
             }
-            Ok(opened) => {
+            Ok(()) => {
                 eprintln!(
-                    "{who} is running with {folder}, but it opened only {opened} of {} links.",
-                    config.open_urls.len()
+                    "{who} is running with {folder}, but it opened only {opened} of {asked} links."
                 );
                 return 1;
             }
             Err(problem) => {
                 log::warn!("the running Ardia didn't answer: {problem}");
+                #[cfg(unix)]
                 if let Some(code) = leave_for_later(config, queue, &who) {
                     return code;
                 }
@@ -912,25 +929,431 @@ fn forward_confirmed(running: &mut RunningArdia, urls: &[String]) -> io::Result<
     Ok(confirmed)
 }
 
-#[cfg(unix)]
-pub fn forward(socket: &Path, urls: &[String], wait: Duration) -> io::Result<usize> {
-    let mut running = RunningArdia::connect(socket, wait)?;
-    let mut opened = 0;
-    for (index, url) in urls.iter().enumerate() {
-        match running.ask(index, "open_url", serde_json::json!({ "url": url })) {
-            Ok(Reply::Answered | Reply::Later) => opened += 1,
-            Ok(Reply::Refused { message, .. }) => {
-                log::warn!("a link didn't open in the running Ardia: {message}")
-            }
-            Err(problem) => log::warn!("a link didn't open in the running Ardia: {problem}"),
+pub fn forward_lines(
+    reader: &mut impl io::BufRead,
+    writer: &mut impl Write,
+    urls: &[String],
+) -> usize {
+    let mut deliveries = vec![LinkDelivery::Pending; urls.len()];
+    forward_lines_before(reader, writer, urls, &mut deliveries, || true);
+    deliveries
+        .iter()
+        .filter(|&&delivery| delivery == LinkDelivery::Opened)
+        .count()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LinkDelivery {
+    Pending,
+    Written,
+    Opened,
+}
+
+enum LinkReply {
+    Opened,
+    Refused,
+    Full,
+    Unsent,
+}
+
+fn send_link(
+    reader: &mut impl io::BufRead,
+    writer: &mut impl Write,
+    id: usize,
+    url: &str,
+    delivery: &mut LinkDelivery,
+) -> io::Result<LinkReply> {
+    use std::io::BufRead;
+
+    use serde_json::{Value, json};
+
+    let request = json!({ "id": id, "method": "open_url", "params": { "url": url } });
+    let frame = format!("{request}\n");
+    if let Err(problem) = writer.write_all(frame.as_bytes()) {
+        return if pipe_disconnected(&problem) {
+            Ok(LinkReply::Unsent)
+        } else {
+            Err(problem)
+        };
+    }
+    *delivery = LinkDelivery::Written;
+    writer.flush()?;
+    let mut line = String::new();
+    let limit = crate::ipc::wire::MAX_LINE as u64;
+    if reader.take(limit).read_line(&mut line)? == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "the running Ardia hung up",
+        ));
+    }
+    if !line.ends_with('\n') {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "the running Ardia sent an incomplete reply",
+        ));
+    }
+    let reply: Value = serde_json::from_str(&line)
+        .map_err(|problem| io::Error::new(io::ErrorKind::InvalidData, problem))?;
+    let answer_id = reply.get("id");
+    let matches_request = answer_id.and_then(Value::as_u64) == Some(id as u64);
+    let result = reply.get("result");
+    let error = reply.get("error");
+    if matches_request
+        && error.is_none()
+        && result.is_some_and(|result| result.get("opened").and_then(Value::as_bool) == Some(true))
+    {
+        return Ok(LinkReply::Opened);
+    }
+    let refusal = answer_id.is_some_and(Value::is_null) && result.is_none();
+    let Some(error) = error.filter(|_| result.is_none() && (matches_request || refusal)) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the running Ardia sent an invalid reply",
+        ));
+    };
+    if refusal && error.get("code").and_then(Value::as_str) == Some("busy") {
+        return Ok(LinkReply::Full);
+    }
+    let message = error
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("the running Ardia refused");
+    log::warn!("a link didn't open in the running Ardia: {message}");
+    Ok(LinkReply::Refused)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum LinkAttempt {
+    Done,
+    Full,
+    Unsent,
+}
+
+fn pipe_disconnected(problem: &io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{
+            ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_NOT_CONNECTED,
+        };
+        if matches!(
+            problem.raw_os_error().map(|code| code as u32),
+            Some(ERROR_BROKEN_PIPE | ERROR_NO_DATA | ERROR_PIPE_NOT_CONNECTED)
+        ) {
+            return true;
         }
     }
-    Ok(opened)
+    matches!(
+        problem.kind(),
+        io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionReset
+    )
+}
+
+fn forward_lines_before(
+    reader: &mut impl io::BufRead,
+    writer: &mut impl Write,
+    urls: &[String],
+    deliveries: &mut [LinkDelivery],
+    mut begin: impl FnMut() -> bool,
+) -> LinkAttempt {
+    for (index, (url, delivery)) in urls.iter().zip(deliveries).enumerate() {
+        if *delivery != LinkDelivery::Pending {
+            continue;
+        }
+        if !begin() {
+            break;
+        }
+        match send_link(reader, writer, index, url, delivery) {
+            Ok(LinkReply::Opened) => *delivery = LinkDelivery::Opened,
+            Ok(LinkReply::Refused) => {}
+            Ok(LinkReply::Full) => {
+                *delivery = LinkDelivery::Pending;
+                return LinkAttempt::Full;
+            }
+            Ok(LinkReply::Unsent) => return LinkAttempt::Unsent,
+            Err(problem) => {
+                log::warn!("a link didn't open in the running Ardia: {problem}");
+                break;
+            }
+        }
+    }
+    LinkAttempt::Done
+}
+
+#[cfg(any(unix, windows))]
+pub fn forward(socket: &Path, urls: &[String], wait: Duration) -> io::Result<usize> {
+    let mut deliveries = vec![LinkDelivery::Pending; urls.len()];
+    forward_recording(socket, urls, &mut deliveries, wait)?;
+    Ok(deliveries
+        .into_iter()
+        .filter(|&delivery| delivery == LinkDelivery::Opened)
+        .count())
+}
+
+#[cfg(unix)]
+fn forward_recording(
+    socket: &Path,
+    urls: &[String],
+    deliveries: &mut [LinkDelivery],
+    wait: Duration,
+) -> io::Result<()> {
+    let stream = connect_patiently(socket, wait)?;
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+    let mut reader = io::BufReader::new(stream.try_clone()?);
+    let mut writer = stream;
+    forward_lines_before(&mut reader, &mut writer, urls, deliveries, || true);
+    Ok(())
+}
+
+#[cfg(windows)]
+fn wait_for_pipe_retry(deadline: std::time::Instant) -> bool {
+    let left = deadline.saturating_duration_since(std::time::Instant::now());
+    if left.is_zero() {
+        return false;
+    }
+    std::thread::sleep(left.min(Duration::from_millis(100)));
+    std::time::Instant::now() < deadline
+}
+
+#[cfg(windows)]
+fn connect_pipe_patiently(
+    data: &Path,
+    name: &str,
+    owner_file: &Path,
+    user: &[u8],
+    deadline: std::time::Instant,
+) -> io::Result<crate::ipc::socket::Pipe> {
+    use crate::ipc::socket::{Pipe, identity, pipe_names};
+    use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
+
+    loop {
+        let mut problem = io::Error::from(io::ErrorKind::NotFound);
+        for candidate in pipe_names(data, name) {
+            problem = match Pipe::open(&candidate) {
+                Ok(pipe) => {
+                    let owner = std::fs::read_to_string(owner_file)
+                        .ok()
+                        .and_then(|pid| pid.trim().parse().ok());
+                    if owner.is_some_and(|pid| identity::server_is(&pipe, user, pid)) {
+                        return Ok(pipe);
+                    }
+                    io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "the control pipe doesn't belong to the data folder's running Ardia",
+                    )
+                }
+                Err(problem) => problem,
+            };
+        }
+        let retryable = matches!(
+            problem.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+        ) || problem.raw_os_error() == Some(ERROR_PIPE_BUSY as i32);
+        if !retryable || !wait_for_pipe_retry(deadline) {
+            return Err(problem);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn forward_recording(
+    socket: &Path,
+    urls: &[String],
+    deliveries: &mut [LinkDelivery],
+    wait: Duration,
+) -> io::Result<()> {
+    use crate::ipc::socket::identity;
+
+    const MISSING_USER: &str = "this Windows user's identity can't be read";
+
+    let name =
+        crate::ipc::socket::own_pipe_name(socket).ok_or_else(|| io::Error::other(MISSING_USER))?;
+    let user = identity::current_user().ok_or_else(|| io::Error::other(MISSING_USER))?;
+    let data = socket
+        .parent()
+        .ok_or_else(|| io::Error::other("the control pipe has no data folder"))?;
+    let owner_file = pid_beside(&data.join(LOCK_FILE));
+    forward_pipe_links(urls, deliveries, wait, |deadline| {
+        connect_pipe_patiently(data, &name, &owner_file, &user, deadline)
+    })
+}
+
+#[cfg(windows)]
+pub(crate) fn forward_pipe_links(
+    urls: &[String],
+    deliveries: &mut [LinkDelivery],
+    wait: Duration,
+    mut connect: impl FnMut(std::time::Instant) -> io::Result<crate::ipc::socket::Pipe>,
+) -> io::Result<()> {
+    use std::time::Instant;
+
+    const LINK_WAIT: Duration = Duration::from_secs(10);
+    const TOTAL_WAIT: Duration = Duration::from_secs(30);
+
+    let connect_deadline = Instant::now() + wait;
+    let mut pipe = connect(connect_deadline)?;
+    let deadline = Instant::now() + TOTAL_WAIT;
+    loop {
+        let mut reader = io::BufReader::new(pipe.clone());
+        let mut writer = pipe.clone();
+        let attempt = forward_lines_before(&mut reader, &mut writer, urls, deliveries, || {
+            let now = Instant::now();
+            pipe.set_deadline((now + LINK_WAIT).min(deadline));
+            now < deadline
+        });
+        match attempt {
+            LinkAttempt::Done => return Ok(()),
+            LinkAttempt::Unsent if deliveries.contains(&LinkDelivery::Opened) => {
+                return Ok(());
+            }
+            LinkAttempt::Unsent | LinkAttempt::Full => {}
+        }
+        drop((reader, writer, pipe));
+        let retry_deadline = connect_deadline.min(deadline);
+        if !wait_for_pipe_retry(retry_deadline) {
+            return Ok(());
+        }
+        pipe = match connect(retry_deadline) {
+            Ok(pipe) => pipe,
+            Err(problem) => {
+                log::warn!("the running Ardia didn't free a control slot: {problem}");
+                return Ok(());
+            }
+        };
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_handoff_only_retries_disconnects_before_a_complete_write() {
+        struct ClosedWriter;
+
+        impl Write for ClosedWriter {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let urls = ["https://example.com/".into()];
+        let mut deliveries = [LinkDelivery::Pending];
+        assert_eq!(
+            forward_lines_before(
+                &mut io::Cursor::new([]),
+                &mut ClosedWriter,
+                &urls,
+                &mut deliveries,
+                || true,
+            ),
+            LinkAttempt::Unsent
+        );
+        assert_eq!(deliveries, [LinkDelivery::Pending]);
+        for reply in [b"".as_slice(), br#"{"id":null,"error":{"code":"busy"}"#] {
+            let mut written = Vec::new();
+            let mut deliveries = [LinkDelivery::Pending];
+            assert_eq!(
+                forward_lines_before(
+                    &mut io::Cursor::new(reply),
+                    &mut written,
+                    &urls,
+                    &mut deliveries,
+                    || true,
+                ),
+                LinkAttempt::Done
+            );
+            assert!(written.ends_with(b"\n"));
+            assert_eq!(deliveries, [LinkDelivery::Written]);
+        }
+    }
+
+    #[test]
+    fn a_capacity_refusal_leaves_the_link_pending() {
+        let mut deliveries = [LinkDelivery::Pending];
+        let reply = b"{\"id\":null,\"error\":{\"code\":\"busy\"}}\n";
+        assert_eq!(
+            forward_lines_before(
+                &mut io::Cursor::new(reply),
+                &mut Vec::new(),
+                &["https://example.com/".into()],
+                &mut deliveries,
+                || true,
+            ),
+            LinkAttempt::Full
+        );
+        assert_eq!(deliveries, [LinkDelivery::Pending]);
+    }
+
+    #[test]
+    fn the_hand_off_asks_for_each_link_and_counts_what_opened() {
+        let replies = [
+            serde_json::json!({ "id": 0, "result": { "opened": true } }).to_string(),
+            serde_json::json!({ "id": 1, "error": { "code": "refused", "message": "nope" } })
+                .to_string(),
+            serde_json::json!({
+                "id": 2,
+                "error": { "code": "busy", "message": crate::control_protocol::NO_ANSWER_IN_TIME }
+            })
+            .to_string(),
+        ]
+        .join("\n")
+            + "\n";
+        let mut reader = io::Cursor::new(replies.into_bytes());
+        let mut written = Vec::new();
+        let urls = [
+            "https://a.example/".to_owned(),
+            "https://b.example/".to_owned(),
+            "https://c.example/".to_owned(),
+        ];
+        assert_eq!(forward_lines(&mut reader, &mut written, &urls), 1);
+        let asked: Vec<serde_json::Value> = String::from_utf8(written)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(asked.len(), 3);
+        assert!(asked.iter().all(|a| a["method"] == "open_url"));
+        assert_eq!(asked[2]["params"]["url"], "https://c.example/");
+        let mut hung_up = io::Cursor::new(Vec::new());
+        assert_eq!(forward_lines(&mut hung_up, &mut Vec::new(), &urls[..1]), 0);
+    }
+
+    #[test]
+    fn hand_off_requires_an_answer_for_the_link_it_sent() {
+        let urls = ["https://a.example/".to_owned()];
+        for reply in [
+            "{}",
+            r#"{"id":0}"#,
+            r#"{"id":1,"result":{}}"#,
+            r#"{"id":null,"result":{}}"#,
+            r#"{"id":0,"result":{},"error":{}}"#,
+            r#"{"id":0,"result":false}"#,
+            r#"{"id":0,"result":{"opened":false}}"#,
+        ] {
+            assert_eq!(
+                forward_lines(
+                    &mut io::Cursor::new(format!("{reply}\n")),
+                    &mut Vec::new(),
+                    &urls
+                ),
+                0,
+                "{reply}"
+            );
+        }
+        let unterminated = r#"{"id":0,"result":{"opened":true}}"#;
+        assert_eq!(
+            forward_lines(&mut io::Cursor::new(unterminated), &mut Vec::new(), &urls),
+            0
+        );
+    }
 
     #[test]
     fn one_instance_holds_a_data_folder() {
@@ -993,11 +1416,16 @@ mod tests {
             ],
             &|_| None,
         );
-        let crate::cli::CliOutcome::Run(config) = parsed else {
+        let crate::cli::CliOutcome::Run(mut config) = parsed else {
             panic!("no launch config");
         };
         assert!(config.ipc);
-        let code = hand_off_with(&config, Some(1), Duration::from_millis(200), Some(&queue));
+        let code = hand_off_with(
+            &mut config,
+            Some(1),
+            Duration::from_millis(200),
+            Some(&queue),
+        );
         assert_eq!(
             code, 0,
             "the links wait for the running Ardia instead of being lost"

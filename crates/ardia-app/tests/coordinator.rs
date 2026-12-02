@@ -1946,6 +1946,15 @@ fn a_private_page_that_lands_in_a_regular_window_moves_to_a_private_one() {
     assert_eq!(settled, 0);
 }
 
+#[test]
+fn a_link_rejected_by_incoming_url_admission_is_not_acknowledged() {
+    let h = Harness::new();
+    let answer = h
+        .app
+        .answer_control("open_url", &json!({"url": "https://"}));
+    assert_eq!(answer.unwrap_err().code, "bad_request");
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn a_second_launch_hands_its_links_to_the_running_one() {
