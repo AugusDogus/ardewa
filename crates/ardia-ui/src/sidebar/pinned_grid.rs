@@ -50,7 +50,10 @@ pub fn tile_look(selection: &DockSelection) -> TileLook {
     };
     let (ring, inner) = match selection.ring {
         DockRing::Solid { color, width } => (Some((hsla(color), width)), None),
-        DockRing::SoftLight { color, width } => (Some((hsla(color).opacity(0.3), width)), None),
+        DockRing::SoftLight { color, width } => (
+            Some((hsla(color).opacity(SOFT_LIGHT_RING_ALPHA), width)),
+            None,
+        ),
         DockRing::BlurredIcon { width, backing, .. } => {
             (Some((hsla(backing).opacity(0.75), width)), None)
         }
@@ -134,6 +137,7 @@ pub(crate) fn top_app_look(
 }
 
 pub const GLASS_RING: f32 = 2.0;
+pub const SOFT_LIGHT_RING_ALPHA: f32 = 0.3;
 pub const PEEK_MARK_ICON: f32 = 16.0;
 
 pub fn glass_selection(look: TileLook) -> TileLook {
@@ -153,7 +157,9 @@ pub fn glass_ring(look: TileLook, theme: IconTheme) -> TileLook {
             (
                 match theme {
                     IconTheme::Blur { .. } => color,
-                    IconTheme::Template { .. } | IconTheme::Default => Hsla::white(),
+                    IconTheme::Template { .. } | IconTheme::Default => {
+                        Hsla::white().opacity(SOFT_LIGHT_RING_ALPHA)
+                    }
                 },
                 GLASS_RING,
             )
@@ -1142,7 +1148,7 @@ mod tests {
     }
 
     #[test]
-    fn a_selected_glass_tile_draws_a_white_two_point_ring() {
+    fn a_selected_glass_tile_draws_a_soft_light_two_point_ring() {
         let theme = IconTheme::Default;
         let look = glass_ring(
             glass_selection(tile_look(&dock_selection(
@@ -1152,7 +1158,10 @@ mod tests {
             ))),
             theme,
         );
-        assert_eq!(look.ring, Some((Hsla::white(), GLASS_RING)));
+        assert_eq!(
+            look.ring,
+            Some((Hsla::white().opacity(SOFT_LIGHT_RING_ALPHA), GLASS_RING))
+        );
         assert!(look.inner.is_none());
         let blur = IconTheme::Blur {
             mean: RgbaColor::hex(0x3366CC),
@@ -1171,6 +1180,38 @@ mod tests {
             tinted.ring,
             Some((hsla(RgbaColor::hex(0x3366CC)), GLASS_RING))
         );
+    }
+
+    #[test]
+    fn dark_tinted_glass_tiles_never_draw_an_opaque_white_border() {
+        let green = ardia_theme::Theme::preset(
+            ardia_theme::profile_theme::ThemeFamily::Preset(
+                ardia_theme::tokens::ProfileColor::Green,
+            ),
+            true,
+        );
+        let template = IconTheme::Template {
+            mean: RgbaColor::hex(0x111111),
+            spread: 0.0,
+        };
+        for theme in [IconTheme::Default, template] {
+            let look = glass_ring(
+                glass_selection(tile_look(&dock_selection(
+                    theme,
+                    &green.roles,
+                    SelectionStyle::Glass,
+                ))),
+                theme,
+            );
+            let (color, width) = look.ring.expect("selected glass tile has a ring");
+            assert_eq!(width, GLASS_RING);
+            assert!(
+                (color.a - SOFT_LIGHT_RING_ALPHA).abs() < 1e-4,
+                "expected soft-light ring alpha {SOFT_LIGHT_RING_ALPHA}, got {}",
+                color.a
+            );
+            assert!(color.a < 0.5, "glass tile ring must not be opaque white");
+        }
     }
 
     #[test]

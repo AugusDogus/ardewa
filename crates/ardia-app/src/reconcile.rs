@@ -996,6 +996,39 @@ impl AppCoordinator {
         }
     }
 
+    pub(crate) fn retry_unmaterialized_tab(&self, tab: &TabId) {
+        let state = self.store().snapshot();
+        let Some(listed) = state.tab(tab.as_str()) else {
+            return;
+        };
+        if listed.page.is_asleep()
+            || matches!(listed.page.kind, PageKind::Frozen { .. })
+            || ardia_ui::InternalPage::of(&listed.url).is_some()
+            || self.shows_plugin_page(tab)
+            || self.plugin_page_title(&listed.url).is_some()
+            || self.is_webkit_page(tab)
+            || (self.offers_webkit()
+                && ardia_state::engines::tab_engine(&state, tab.as_str())
+                    != ardia_state::model::PageEngine::Chromium)
+            || self.bridge.lock().closing_rows.contains(tab)
+        {
+            return;
+        }
+        self.clear_profile_failures(&listed.profile_id);
+        if let (Some(engine), Some(engine_profile)) = (
+            self.engine().filter(|engine| engine.is_started()),
+            self.engine_profile(&listed.profile_id),
+        ) && !engine_profile_live(engine.as_ref(), engine_profile)
+        {
+            self.forget_engine_profile(engine_profile);
+        }
+        if self.side().is_some() && self.is_started() {
+            self.reconcile();
+        } else {
+            self.mark_dirty();
+        }
+    }
+
     pub(crate) fn recover_stale_engine_profile(
         &self,
         engine_profile: EngineProfileId,
@@ -1111,7 +1144,13 @@ impl AppCoordinator {
             self.refresh_profile_bindings(&state);
         }
         if let Some(known) = self.engine_profile(profile) {
-            return Some(known);
+            if self
+                .engine()
+                .is_none_or(|engine| engine_profile_live(engine.as_ref(), known))
+            {
+                return Some(known);
+            }
+            self.recover_stale_engine_profile(known, profile);
         }
         {
             let bridge = self.bridge.lock();
@@ -1788,6 +1827,9 @@ impl AppCoordinator {
             let applied = bridge.applied.entry(tab.clone()).or_default();
             if woke {
                 applied.asleep = false;
+            }
+            if let Some(listed) = listed {
+                bridge.stale_profile_recoveries.remove(&listed.profile_id);
             }
             bridge.pending_restores.remove(tab);
             if replaced || woke {
@@ -2606,5 +2648,131 @@ mod tests {
             "a mismatched profile path basename must count toward the retry limit"
         );
         assert_eq!(world.app.engine_profile(&work), None);
+    }
+
+    #[test]
+    fn reload_recovers_unmaterialized_tab_after_profile_failures_and_stale_profile() {
+        use ardia_ui::UiHost;
+        let world = World::new(1);
+        let window = world.app.store().snapshot().window_order[0].clone();
+        let work = world
+            .app
+            .dispatch_action(Action::CreateProfile {
+                name: "Profile 2".into(),
+                color: None,
+                icon: None,
+            })
+            .unwrap()
+            .profile
+            .expect("secondary profile");
+        world
+            .app
+            .dispatch_action(Action::SwitchProfile {
+                window: window.clone(),
+                profile: work.clone(),
+            })
+            .unwrap();
+        let tab = world
+            .app
+            .dispatch_action(Action::NewTab {
+                window,
+                tab: ardia_state::actions::NewTab {
+                    url: Some("https://x.com/?lang=en".into()),
+                    profile: Some(work.clone()),
+                    ..Default::default()
+                },
+            })
+            .unwrap()
+            .tab
+            .expect("pinned tab");
+        world.pump();
+        let old_engine_tab = world.app.engine_tab(&tab).expect("tab materialized");
+        let old_engine_profile = world.app.engine_profile(&work).expect("profile loaded");
+
+        world.app.unbind_tab(&tab);
+        let _ = world.engine.close_now(old_engine_tab);
+        let _ = world.engine.unload_idle_profile(old_engine_profile);
+        {
+            let mut bridge = world.app.bridge.lock();
+            bridge
+                .profile_failures
+                .insert(work.clone(), PROFILE_ATTEMPTS);
+            bridge
+                .stale_profile_recoveries
+                .insert(work.clone(), PROFILE_ATTEMPTS);
+        }
+        assert_eq!(world.app.engine_tab(&tab), None);
+
+        world.app.reload(tab.clone(), false);
+        world.pump();
+
+        let recovered_tab = world
+            .app
+            .engine_tab(&tab)
+            .expect("reload must clear transient failures and materialize the tab");
+        assert_eq!(
+            world.engine.tab_info(recovered_tab).unwrap().url,
+            "https://x.com/?lang=en"
+        );
+        assert!(!world.app.bridge.lock().profile_failures.contains_key(&work));
+        assert!(
+            !world
+                .app
+                .bridge
+                .lock()
+                .stale_profile_recoveries
+                .contains_key(&work)
+        );
+    }
+
+    #[test]
+    fn reload_does_not_materialize_asleep_tab_without_engine_tab() {
+        use ardia_ui::UiHost;
+        let world = World::new(1);
+        let tab = world.hidden[0].clone();
+        let old_engine_tab = world.app.engine_tab(&tab).expect("hidden tab materialized");
+        world.app.dispatch_quietly(Action::SleepTabs {
+            tabs: vec![tab.clone()],
+        });
+        world.app.unbind_tab(&tab);
+        let _ = world.engine.close_now(old_engine_tab);
+        world.pump();
+        assert!(world.app.store().snapshot().tabs[&tab].page.is_asleep());
+        assert_eq!(world.app.engine_tab(&tab), None);
+
+        world.app.reload(tab.clone(), false);
+        world.pump();
+
+        assert!(world.app.store().snapshot().tabs[&tab].page.is_asleep());
+        assert_eq!(world.app.engine_tab(&tab), None);
+    }
+
+    #[test]
+    fn resolve_profile_proactively_recovers_destroyed_engine_profile() {
+        let world = World::new(1);
+        let work = world
+            .app
+            .dispatch_action(Action::CreateProfile {
+                name: "Profile 2".into(),
+                color: None,
+                icon: None,
+            })
+            .unwrap()
+            .profile
+            .expect("secondary profile");
+        let _ = world.app.resolve_profile(&work);
+        world.pump();
+        let dead = world.app.engine_profile(&work).expect("profile loaded");
+        let before_gen = world.app.bridge.lock().profile_generation(&work);
+        let _ = world.engine.unload_idle_profile(dead);
+        assert!(!engine_profile_live(world.engine.as_ref(), dead));
+
+        let resolved = world.app.resolve_profile(&work);
+        world.pump();
+        let fresh = resolved
+            .or_else(|| world.app.engine_profile(&work))
+            .expect("resolve_profile must reload a destroyed engine profile");
+        assert!(engine_profile_live(world.engine.as_ref(), fresh));
+        assert!(world.app.bridge.lock().profile_generation(&work) > before_gen);
     }
 }

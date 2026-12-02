@@ -3486,6 +3486,10 @@ impl UiHost for AppCoordinator {
         if self.webkit_reload(&tab, ignore_cache) {
             return;
         }
+        if self.engine_tab(&tab).is_none() {
+            self.retry_unmaterialized_tab(&tab);
+            return;
+        }
         self.with_engine_tab(&tab, "reload", |engine, id| {
             if ignore_cache {
                 engine.reload_ignoring_cache(id)
