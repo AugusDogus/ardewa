@@ -182,7 +182,7 @@ impl AppCoordinator {
                                 .to_string()
                                 .to_ascii_lowercase()
                                 .contains("not loaded")
-                            || !crate::reconcile::engine_profile_live(
+                            || crate::reconcile::engine_profile_gone(
                                 engine.as_ref(),
                                 engine_profile,
                             ))

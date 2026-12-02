@@ -209,6 +209,7 @@ pub struct Bridge {
     pub profile_failures: HashMap<ProfileId, u32>,
     pub pending_restores: HashMap<TabId, u64>,
     pub next_restore: u64,
+    pub hard_reload_on_bind: HashSet<TabId>,
     pub launch_cards: HashSet<TabId>,
     pub placeholders: HashMap<WindowId, TabId>,
     pub(crate) pending_links:
@@ -1587,7 +1588,11 @@ impl AppCoordinator {
             .iter()
             .filter(|tab| state.tab(tab.as_str()).is_some_and(|t| t.is_unloaded()))
         {
-            self.bridge.lock().pending_restores.remove(tab);
+            {
+                let mut bridge = self.bridge.lock();
+                bridge.pending_restores.remove(tab);
+                bridge.hard_reload_on_bind.remove(tab);
+            }
             let chromium = engine.as_ref().zip(self.engine_tab(tab));
             let webkit = self.is_webkit_page(tab);
             if let Some((engine, engine_tab)) = chromium {
@@ -3487,7 +3492,7 @@ impl UiHost for AppCoordinator {
             return;
         }
         if self.engine_tab(&tab).is_none() {
-            self.retry_unmaterialized_tab(&tab);
+            self.retry_unmaterialized_tab(&tab, ignore_cache);
             return;
         }
         self.with_engine_tab(&tab, "reload", |engine, id| {
@@ -3500,6 +3505,7 @@ impl UiHost for AppCoordinator {
     }
 
     fn stop_loading(&self, tab: TabId) {
+        self.bridge.lock().hard_reload_on_bind.remove(&tab);
         if self.internal_page_of(&tab).is_some()
             || self.shows_plugin_page(&tab)
             || self.webkit_stop(&tab)

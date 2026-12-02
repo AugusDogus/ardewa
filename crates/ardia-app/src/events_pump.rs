@@ -1464,10 +1464,15 @@ impl AppCoordinator {
         if let Some(known) = self.state_tab(tab) {
             let state = self.store.snapshot();
             if let Some(listed) = state.tab(known.as_str()) {
-                self.bridge
-                    .lock()
-                    .stale_profile_recoveries
-                    .remove(&listed.profile_id);
+                let mut bridge = self.bridge.lock();
+                let current_profile = bridge.profiles.engine_of(&listed.profile_id);
+                let tab_profile = bridge.tab_profiles.get(&known).copied();
+                let is_shown = state
+                    .window(listed.window_id.as_str())
+                    .is_some_and(|w| crate::reconcile::shown_tabs(&state, w).contains(&known));
+                if is_shown && current_profile.is_some() && current_profile == tab_profile {
+                    bridge.stale_profile_recoveries.remove(&listed.profile_id);
+                }
             }
             let moved = state
                 .tab(known.as_str())
@@ -2094,7 +2099,7 @@ impl AppCoordinator {
                 .map(|(engine_profile, _)| engine_profile)
                 .or(current_profile);
             if let Some(engine_profile) = check_profile
-                && !crate::reconcile::engine_profile_live(engine.as_ref(), engine_profile)
+                && crate::reconcile::engine_profile_gone(engine.as_ref(), engine_profile)
             {
                 if current_profile == Some(engine_profile) {
                     self.recover_stale_engine_profile(engine_profile, &listed.profile_id);
