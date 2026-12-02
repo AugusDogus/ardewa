@@ -953,7 +953,7 @@ pub fn cancel_for_ancestor_view(ancestor: &objc2_app_kit::NSView) {
 }
 
 #[cfg(target_os = "macos")]
-pub unsafe fn cancel_for_ancestor_view_ptr(ancestor: *const std::ffi::c_void) {
+pub(crate) unsafe fn cancel_for_ancestor_view_ptr(ancestor: *const std::ffi::c_void) {
     unsafe { mac::cancel_for_ancestor_view_ptr(ancestor) };
 }
 
