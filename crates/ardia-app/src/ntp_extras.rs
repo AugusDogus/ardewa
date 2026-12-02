@@ -31,32 +31,29 @@ fn store(dir: &Path) -> &'static Store {
         let version = crate::cli::current_app_version();
         Store {
             dir: dir.to_path_buf(),
-            extras: Mutex::new(ntp_extras::load_ntp_extras(
-                &DataDir::new(dir),
-                &version,
-                has_session,
-                now_ms(),
-            )),
+            extras: Mutex::new(
+                ntp_extras::inspect_ntp_extras(&DataDir::new(dir), &version, has_session, now_ms())
+                    .extras,
+            ),
         }
     })
 }
 
-pub fn inspect_for_launch_with_version(
+pub fn inspect_release_notes_for_launch(
     dir: &Path,
     version: &str,
     has_saved_session: bool,
-) -> ntp_extras::InspectedNtpExtras {
-    ntp_extras::inspect_ntp_extras(&DataDir::new(dir), version, has_saved_session, now_ms())
+) -> ntp_extras::InspectedReleaseNotes {
+    ntp_extras::inspect_release_notes(&DataDir::new(dir), version, has_saved_session, now_ms())
 }
 
-pub fn load_for_launch(dir: &Path, has_saved_session: bool) -> ntp_extras::InspectedNtpExtras {
-    let inspected =
-        inspect_for_launch_with_version(dir, &crate::cli::current_app_version(), has_saved_session);
+pub fn preload_from_release_notes(dir: &Path, release_notes: &ntp_extras::ReleaseNotesDoc) {
+    let extras =
+        ntp_extras::ntp_extras_with_release_notes(&DataDir::new(dir), release_notes, now_ms());
     let _ = STORE.set(Store {
         dir: dir.to_path_buf(),
-        extras: Mutex::new(inspected.extras),
+        extras: Mutex::new(extras),
     });
-    inspected
 }
 
 pub fn extras(dir: &Path) -> NtpExtras {
@@ -280,7 +277,7 @@ mod tests {
                 version_tracked: false,
             },
         ));
-        let first = inspect_for_launch_with_version(dir.path(), "0.2.50-nightly.4", true);
+        let first = inspect_release_notes_for_launch(dir.path(), "0.2.50-nightly.4", true);
         assert!(first.updated);
         assert!(first.needs_save);
         assert!(ntp_extras::save_release_notes(&data, &first.doc));
@@ -289,9 +286,9 @@ mod tests {
                 .map(|doc| (doc.last_version, doc.version_tracked)),
             Some(("0.2.50-nightly.4".into(), true))
         );
-        let same = inspect_for_launch_with_version(dir.path(), "0.2.50-nightly.4", true);
+        let same = inspect_release_notes_for_launch(dir.path(), "0.2.50-nightly.4", true);
         assert!(!same.updated);
-        let next = inspect_for_launch_with_version(dir.path(), "0.2.50-nightly.5", true);
+        let next = inspect_release_notes_for_launch(dir.path(), "0.2.50-nightly.5", true);
         assert!(next.updated);
         assert!(ntp_extras::save_release_notes(&data, &next.doc));
         assert_eq!(

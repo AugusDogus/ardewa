@@ -55,7 +55,7 @@ pub struct CoordinatorConfig {
     pub reads_config_at_launch: bool,
     pub dev_build: bool,
     pub force_release_notes: bool,
-    pub release_notes_launch: Option<crate::app_commands::ReleaseNotesLaunch>,
+    pub release_notes_launch: Option<ardia_state::ntp_extras::InspectedReleaseNotes>,
     pub release_notes_page: Option<String>,
     pub app_version: Option<String>,
 }
@@ -372,7 +372,8 @@ pub struct AppCoordinator {
     pub(crate) launch_actions_ran: AtomicBool,
     pub(crate) launch_window_up: AtomicBool,
     pub(crate) launch_config_pending: AtomicBool,
-    release_notes_launch: Mutex<Option<crate::app_commands::ReleaseNotesLaunch>>,
+    release_notes_launch: Mutex<Option<ardia_state::ntp_extras::InspectedReleaseNotes>>,
+    release_notes_io_pending: std::sync::atomic::AtomicUsize,
     pending_urls: Mutex<Vec<crate::counted::Counted<(String, Batch)>>>,
     link_batches: Mutex<crate::links::LinkBatches>,
     next_link_batch: std::sync::atomic::AtomicU64,
@@ -467,6 +468,7 @@ impl AppCoordinator {
             launch_window_up: AtomicBool::new(false),
             launch_config_pending: AtomicBool::new(reads_config_at_launch),
             release_notes_launch: Mutex::new(release_notes_launch),
+            release_notes_io_pending: std::sync::atomic::AtomicUsize::new(0),
             pending_urls: Mutex::new(Vec::new()),
             link_batches: Mutex::new(crate::links::LinkBatches::default()),
             next_link_batch: std::sync::atomic::AtomicU64::new(1),
@@ -523,14 +525,30 @@ impl AppCoordinator {
         &self.config
     }
 
-    pub fn note_release_notes_launch(&self, plan: crate::app_commands::ReleaseNotesLaunch) {
+    pub(crate) fn note_release_notes_launch(
+        &self,
+        plan: ardia_state::ntp_extras::InspectedReleaseNotes,
+    ) {
         *self.release_notes_launch.lock() = Some(plan);
     }
 
     pub(crate) fn take_release_notes_launch(
         &self,
-    ) -> Option<crate::app_commands::ReleaseNotesLaunch> {
+    ) -> Option<ardia_state::ntp_extras::InspectedReleaseNotes> {
         self.release_notes_launch.lock().take()
+    }
+
+    pub(crate) fn begin_release_notes_io(&self) {
+        self.release_notes_io_pending.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn end_release_notes_io(&self) {
+        self.release_notes_io_pending.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn release_notes_io_pending(&self) -> usize {
+        self.release_notes_io_pending.load(Ordering::Acquire)
     }
 
     pub fn engine(&self) -> Option<Arc<dyn BrowserEngine>> {

@@ -126,12 +126,7 @@ pub fn app_version() -> &'static str {
 }
 
 fn valid_version(raw: &str) -> Option<&str> {
-    let trimmed = raw.trim();
-    (!trimmed.is_empty()
-        && trimmed
-            .chars()
-            .all(|c| !c.is_control() && !c.is_whitespace()))
-    .then_some(trimmed)
+    (!raw.is_empty() && !raw.chars().any(|c| c.is_control() || c.is_whitespace())).then_some(raw)
 }
 
 pub fn resolved_app_version(bundle_version: Option<&str>, fallback: &str) -> String {
@@ -865,8 +860,16 @@ mod tests {
             "0.2.50-nightly.3"
         );
         assert_eq!(
+            resolved_app_version(Some("0.3.0\n"), "0.2.50-nightly.3"),
+            "0.2.50-nightly.3"
+        );
+        assert_eq!(
+            resolved_app_version(Some("\n0.3.0"), "0.2.50-nightly.3"),
+            "0.2.50-nightly.3"
+        );
+        assert_eq!(
             resolved_app_version(Some("  0.2.50-nightly.4  "), "0.3.0"),
-            "0.2.50-nightly.4"
+            "0.3.0"
         );
         assert_eq!(
             resolved_app_version(Some("0.2.50\nnightly.3"), "0.3.0"),
@@ -882,6 +885,10 @@ mod tests {
         );
         assert_eq!(resolved_app_version(Some("\0bad"), "0.3.0"), "0.3.0");
         assert_eq!(resolved_app_version(Some("  "), "0.3.0"), "0.3.0");
+        assert_eq!(
+            resolved_app_version(Some("0.3.0\n"), "0.2.50\n"),
+            env!("CARGO_PKG_VERSION")
+        );
         assert_eq!(resolved_app_version(None, "0.3.0"), "0.3.0");
     }
 

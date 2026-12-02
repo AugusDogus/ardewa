@@ -68,11 +68,43 @@ pub struct OwnerWrites {
 }
 
 impl OwnerWrites {
-    pub fn run(self) -> crate::app_commands::ReleaseNotesLaunch {
-        if self.mark_onboarding {
-            crate::onboarding_doc::mark_completed_for_existing_session(&self.data_dir);
+    pub fn run(self, coordinator: &Arc<AppCoordinator>) {
+        let dir = self.data_dir;
+        let mark_onboarding = self.mark_onboarding;
+        let has_saved_session = self.has_saved_session;
+        let weak = coordinator.weak();
+        let version = coordinator
+            .config()
+            .app_version
+            .clone()
+            .unwrap_or_else(crate::cli::current_app_version);
+        let carried = crate::counted::carried();
+        coordinator.begin_release_notes_io();
+        if std::thread::Builder::new()
+            .name("ardia-ntp-extras".into())
+            .spawn(move || {
+                let _counting = carried.enter();
+                let inspected = crate::ntp_extras::inspect_release_notes_for_launch(
+                    &dir,
+                    &version,
+                    has_saved_session,
+                );
+                let doc = inspected.doc.clone();
+                if let Some(coordinator) = weak.upgrade() {
+                    coordinator.post(move |me| {
+                        me.receive_release_notes_launch(inspected);
+                        me.end_release_notes_io();
+                    });
+                }
+                if mark_onboarding {
+                    crate::onboarding_doc::mark_completed_for_existing_session(&dir);
+                }
+                crate::ntp_extras::preload_from_release_notes(&dir, &doc);
+            })
+            .is_err()
+        {
+            coordinator.end_release_notes_io();
         }
-        crate::ntp_extras::load_for_launch(&self.data_dir, self.has_saved_session).into()
     }
 }
 
@@ -613,8 +645,7 @@ pub fn hosted_coordinator(
             note_session_counts(&store);
             crate::telemetry::started(&coordinator);
             kept.push(Box::new(crate::auto_clean_up::start(&store)));
-            let release_notes_launch = owner_writes.run();
-            coordinator.note_release_notes_launch(release_notes_launch);
+            owner_writes.run(&coordinator);
             coordinator.start_plugins(&config.data_dir, config.scratch);
             kept.push(Box::new(start_ipc(&config, &coordinator)));
             kept
@@ -645,7 +676,6 @@ fn run_standalone(
     }
     crate::telemetry_events::mark_engine_started();
     let (store, onboarding, owner_writes) = open_store(&config)?;
-    let release_notes_launch = owner_writes.run();
     crate::telemetry::start(&config.data_dir, config.scratch);
     let _usage = crate::telemetry::watch_store(&store);
     let _snapshot = crate::telemetry_snapshot::start(&store, &config.data_dir);
@@ -663,10 +693,10 @@ fn run_standalone(
             delays_new_tab_pages: true,
             reads_config_at_launch: true,
             force_release_notes: config.force_release_notes,
-            release_notes_launch: Some(release_notes_launch),
             ..CoordinatorConfig::default()
         },
     );
+    owner_writes.run(&coordinator);
     engine.set_policy(Arc::new(AppPolicy::new(coordinator.weak(), Vec::new())));
     crate::telemetry::started(&coordinator);
     let _clean_up = crate::auto_clean_up::start(coordinator.store());

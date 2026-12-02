@@ -257,6 +257,7 @@ pub fn track_release_notes(
             updated: false,
         };
     }
+    let version_changed = saved.as_ref().is_some_and(|s| s.last_version != version);
     let updated = saved
         .as_ref()
         .map_or(has_saved_session, |s| version_updated(s, version));
@@ -266,6 +267,8 @@ pub fn track_release_notes(
             version: version.to_owned(),
             since: now,
         });
+    } else if version_changed {
+        pending = None;
     }
     if pending
         .as_ref()
@@ -494,30 +497,21 @@ impl NtpExtras {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct InspectedNtpExtras {
-    pub extras: NtpExtras,
+pub struct InspectedReleaseNotes {
     pub doc: ReleaseNotesDoc,
     pub updated: bool,
     pub needs_save: bool,
 }
 
-pub fn inspect_ntp_extras(
+pub fn inspect_release_notes(
     dir: &DataDir,
     app_version: &str,
     has_saved_session: bool,
     now: Millis,
-) -> InspectedNtpExtras {
+) -> InspectedReleaseNotes {
     let read = read_versioned(dir, RELEASE_NOTES_DOC, "version", RELEASE_NOTES_VERSION);
-    let check_in = load_check_in(dir);
-    let base_extras = |release_notes| NtpExtras {
-        check_in: check_in_due(check_in.trial_started, check_in.done, now),
-        telemetry: load_telemetry(dir),
-        existing_user: check_in.onboarding_completed,
-        release_notes,
-    };
     if matches!(read, DocRead::Newer) {
-        return InspectedNtpExtras {
-            extras: base_extras(None),
+        return InspectedReleaseNotes {
             doc: ReleaseNotesDoc {
                 last_version: String::new(),
                 pending: None,
@@ -530,16 +524,47 @@ pub fn inspect_ntp_extras(
     let saved = usable(read).and_then(|doc| release_notes_from(&doc));
     let tracked = track_release_notes(saved.clone(), app_version, has_saved_session, now);
     let needs_save = !tracked.doc.last_version.is_empty() && saved.as_ref() != Some(&tracked.doc);
-    let release_notes = tracked
-        .doc
-        .pending
-        .as_ref()
-        .and_then(|p| notes_for(&p.version));
-    InspectedNtpExtras {
-        extras: base_extras(release_notes),
+    InspectedReleaseNotes {
         doc: tracked.doc,
         updated: tracked.updated,
         needs_save,
+    }
+}
+
+pub fn ntp_extras_with_release_notes(
+    dir: &DataDir,
+    release_notes: &ReleaseNotesDoc,
+    now: Millis,
+) -> NtpExtras {
+    let check_in = load_check_in(dir);
+    NtpExtras {
+        check_in: check_in_due(check_in.trial_started, check_in.done, now),
+        telemetry: load_telemetry(dir),
+        existing_user: check_in.onboarding_completed,
+        release_notes: release_notes
+            .pending
+            .as_ref()
+            .and_then(|p| notes_for(&p.version)),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InspectedNtpExtras {
+    pub extras: NtpExtras,
+    pub release_notes: InspectedReleaseNotes,
+}
+
+pub fn inspect_ntp_extras(
+    dir: &DataDir,
+    app_version: &str,
+    has_saved_session: bool,
+    now: Millis,
+) -> InspectedNtpExtras {
+    let release_notes = inspect_release_notes(dir, app_version, has_saved_session, now);
+    let extras = ntp_extras_with_release_notes(dir, &release_notes.doc, now);
+    InspectedNtpExtras {
+        extras,
+        release_notes,
     }
 }
 
@@ -556,14 +581,14 @@ pub fn load_ntp_extras_with_update(
     now: Millis,
 ) -> LoadedNtpExtras {
     let inspected = inspect_ntp_extras(dir, app_version, has_saved_session, now);
-    let saved = if inspected.needs_save {
-        save_release_notes(dir, &inspected.doc)
+    let saved = if inspected.release_notes.needs_save {
+        save_release_notes(dir, &inspected.release_notes.doc)
     } else {
         true
     };
     LoadedNtpExtras {
         extras: inspected.extras,
-        updated: inspected.updated && saved,
+        updated: inspected.release_notes.updated && saved,
     }
 }
 
@@ -827,5 +852,25 @@ mod tests {
         assert_eq!(tracked.doc.pending, None);
         assert!(check_in_due(Some(i64::MIN), None, 100));
         assert!(!check_in_due(Some(i64::MAX), None, 100));
+    }
+
+    #[test]
+    fn downgrade_clears_newer_pending_postcard_while_same_version_preserves_it() {
+        let pending_doc = ReleaseNotesDoc {
+            last_version: "1.0".into(),
+            pending: Some(PendingNotes {
+                version: "1.0".into(),
+                since: 1_000,
+            }),
+            version_tracked: true,
+        };
+        let same = track_release_notes(Some(pending_doc.clone()), "1.0", true, 2_000);
+        assert!(!same.updated);
+        assert_eq!(same.doc.pending, pending_doc.pending);
+
+        let downgraded = track_release_notes(Some(pending_doc), "0.9.0", true, 2_000);
+        assert!(!downgraded.updated);
+        assert_eq!(downgraded.doc.last_version, "0.9.0");
+        assert_eq!(downgraded.doc.pending, None);
     }
 }
