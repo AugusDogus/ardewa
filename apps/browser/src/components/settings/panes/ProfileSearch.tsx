@@ -14,6 +14,7 @@ import { closeSettingsSheet, showSettingsSheet } from "../../../state/settings/s
 import { goToSettingsPane, SETTINGS_DETAIL } from "../../../state/settings/settingsWindows";
 import { setting } from "../settingsIndex";
 import { ProfileSubPage } from "./ProfileSubPage";
+import { clearHindsight } from "../../../state/hindsight/hindsightStore";
 
 function manageExtensionsOf(profile: string, extensionId: string) {
   const profileId = extensionsProfileId(currentProfileOrder().find((id) => currentEngineProfile(id) === profile));
@@ -60,8 +61,19 @@ export function SearchSection({ profileId }: { profileId: string }) {
           </Box>
         </Row>
         <SettingToggle anchor="profiles.showSelectionSearch" />
+        <SettingToggle anchor="profiles.hindsight" />
+        <ClearHindsightRow />
       </Group>
     </>
+  );
+}
+
+function ClearHindsightRow() {
+  const [cleared, setCleared] = useState(false);
+  return (
+    <Row anchor="profiles.clearHindsight" description={cleared ? "Cleared." : undefined}>
+      <Button title="Clear" disabled={cleared} onPress={() => void clearHindsight().then(() => setCleared(true))} />
+    </Row>
   );
 }
 

@@ -2951,6 +2951,18 @@
     "apps/browser/src/hostileInputs.test.mjs"
    ],
    "detected": false
+  },
+  {
+   "id": "engine-snapshot:hindsight",
+   "source": "page",
+   "guard": "Hindsight reads a shown regular tab's accessibility snapshot only when the setting is on: pageTextOf keeps only the name of non-input roles (never a field's value), skips the whole page when any ref is redacted (a password field), strips control, bidi and invisible characters and lone surrogates, caps each line and the page; indexableUrl admits only http(s) URLs without credentials or hidden characters; storedPage revalidates every record read back from IndexedDB or announced by another window",
+   "checks": [
+    "apps/browser/src/state/hindsight/hindsightText.ts#pageTextOf",
+    "apps/browser/src/state/hindsight/hindsightText.ts#indexableUrl",
+    "apps/browser/src/state/hindsight/hindsightIndex.ts#storedPage",
+    "apps/browser/src/state/hindsight/hindsightHostile.test.mjs#HOSTILE_VALUES"
+   ],
+   "detected": false
   }
  ]
 }

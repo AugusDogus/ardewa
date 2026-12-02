@@ -9,6 +9,7 @@ import { WindowRoot } from "../../browser/src/App";
 import { startNativeSync } from "../../browser/src/state/app/nativeSync";
 import { startTabPages } from "../../browser/src/state/tabs/tabPages";
 import { startReader } from "../../browser/src/state/reader/reader";
+import { startHindsight } from "../../browser/src/state/hindsight/hindsight";
 import { startTabLifecycle, useLifecycle } from "../../browser/src/state/tabs/tabLifecycle";
 import { useMedia } from "../../browser/src/state/media/media";
 import { useToolbarAutoHide } from "../../browser/src/state/windows/toolbarAutoHide";
@@ -199,6 +200,7 @@ async function start() {
     await persistence.flush();
     startTabPages();
     startReader();
+    if (!ardiaHost.bootstrap.privateWindow) afterFirstWindow(() => startHindsight(windowId));
     startNativeSync();
     startNativeMenuBar(ardiaHost, windowId);
     listenForOpenUrls(ardiaHost);

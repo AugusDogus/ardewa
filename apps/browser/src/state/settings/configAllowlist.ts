@@ -18,7 +18,7 @@ export const CONFIG_SETTING_KEYS: readonly SettingKey[] = [
 export const CONFIG_EXCLUDED_KEYS: readonly SettingKey[] = [
   "customSearchUrl", "newTabUrl", "customSearchEngines", "extensionSearchEngines", "allowJavaScriptFromAppleEvents", "cliControl", "defaultProfileId",
   "engineMode", "pageEngine", "websiteEngines", "protectedVideoInWebKit", "offerWebKitForProtectedVideo", "engineSwitchKeepsPage",
-  "engineSwitchAsksAboutUnsavedWork", "engineSwitchCarriesSiteData", "showCliPill", "webKitFraudWarnings",
+  "engineSwitchAsksAboutUnsavedWork", "engineSwitchCarriesSiteData", "showCliPill", "webKitFraudWarnings", "hindsight",
 ];
 
 const ALLOWED: ReadonlySet<string> = new Set(CONFIG_SETTING_KEYS);

@@ -72,6 +72,18 @@ export const profileRows = {
           description: "Searches and pages from your history.",
           keywords: ["autocomplete", "show search suggestions", "history", "visited pages", "browsing history", "hide history", "autofill", "inline completion", "recent pages", "command bar", "omnibox", "suggest pages from history", "search suggestions", "history suggestions"],
         },
+        hindsight: {
+          title: "Hindsight",
+          explained: true,
+          description: "Find pages you read by what they said. Page text stays on this computer.",
+          keywords: ["dew", "page text", "full text", "search history", "find a page", "what it said", "remember pages", "read pages", "index", "recall"],
+        },
+        clearHindsight: {
+          title: "Clear Hindsight",
+          description: "Deletes the page text Hindsight kept.",
+          keywords: ["delete hindsight", "forget pages", "page text"],
+          shown: (s) => s.hindsight,
+        },
         showSelectionSearch: {
           title: "Search button on selected text",
           description: "Shows a Search button over text you select.",
