@@ -698,7 +698,10 @@ impl AppCoordinator {
                 return;
             };
             let load = token();
-            coordinator.post_under(load, move |c| c.on_site_gate(id, profile, origin, owner));
+            let began = Instant::now();
+            coordinator.post_under(load, move |c| {
+                c.on_site_gate(id, profile, origin, owner, began)
+            });
         })));
     }
 
@@ -708,6 +711,7 @@ impl AppCoordinator {
         profile: String,
         origin: String,
         owner: Option<site_gate::Owner>,
+        began: Instant,
     ) {
         if owner
             .as_ref()
@@ -734,48 +738,69 @@ impl AppCoordinator {
         };
         let mut binding = WebKitStoreBinding::new(self, profile, owner_profile);
         binding.page = owner;
+        let timeout = crate::counted::sleep_under(
+            "ardia-site-data-gate",
+            site_gate::GATE_DEADLINE.saturating_sub(began.elapsed()),
+        );
         self.spawn_under(token(), async move {
-            let load_began = Instant::now();
-            if !me.begin_webkit_preflight(&binding, &origin).await {
-                site_gate::release(&id);
-                return;
-            }
-            let deadline_id = id.clone();
-            me.site_sync_later(token(), site_gate::GATE_DEADLINE, move |_| {
-                site_gate::release(&deadline_id)
-            });
-            me.watch_webkit_cookies(&binding.store);
-            let began = Instant::now();
-            let prepare =
-                me.prepare_webkit_load(binding, origin, |host| me.learn_domains(vec![host]));
-            match prepare.await {
-                Some(carry) => {
-                    let left = site_gate::CARRY_DEADLINE.saturating_sub(began.elapsed());
-                    let done = site_data::with_deadline(carry.map(|_| true), left, false).await;
-                    telemetry::note_site_data_gate(
-                        load_began.elapsed().as_secs_f64() * 1000.0,
-                        true,
-                        !done,
-                    );
-                }
-                None => telemetry::note_site_data_gate(0.0, false, false),
-            }
-            log::debug!(
-                "a WebKit load waited {:?} for its site data",
-                load_began.elapsed()
-            );
-            drop(me);
-            site_gate::release(&id);
+            me.run_site_gate(binding, origin, began, timeout, || site_gate::release(&id))
+                .await;
         });
+    }
+
+    pub(super) async fn run_site_gate(
+        &self,
+        binding: WebKitStoreBinding,
+        origin: String,
+        began: Instant,
+        timeout: impl Future,
+        proceed: impl FnOnce(),
+    ) {
+        let work = async {
+            if !self
+                .begin_webkit_preflight(&binding, &origin, began + site_gate::GATE_DEADLINE)
+                .await
+            {
+                return None;
+            }
+            self.watch_webkit_cookies(&binding.store);
+            let preflight_began = Instant::now();
+            let carry = self
+                .prepare_webkit_load(binding, origin, |host| self.learn_domains(vec![host]))
+                .await?;
+            let left = site_gate::CARRY_DEADLINE.saturating_sub(preflight_began.elapsed());
+            Some(site_data::with_deadline(carry.map(|_| true), left, false).await)
+        }
+        .fuse();
+        let done = {
+            let timeout = timeout.fuse();
+            futures::pin_mut!(work, timeout);
+            futures::select_biased! {
+                _ = timeout => Some(false),
+                done = work => done,
+            }
+        };
+        let elapsed = began.elapsed();
+        proceed();
+        telemetry::note_site_data_gate(
+            elapsed.as_secs_f64() * 1000.0,
+            done.is_some(),
+            done == Some(false),
+        );
+        log::debug!("a WebKit load waited {elapsed:?} for its site data");
     }
 
     pub(super) async fn begin_webkit_preflight(
         &self,
         binding: &WebKitStoreBinding,
         origin: &str,
+        expires: Instant,
     ) -> bool {
         let _turn = site_data::enter_storage_write_lane(&binding.store, origin).await;
-        if !self.carries_site_data_in_background() || !binding.is_current(self) {
+        if Instant::now() >= expires
+            || !self.carries_site_data_in_background()
+            || !binding.is_current(self)
+        {
             return false;
         }
         self.bridge.lock().webkit.committed_sites.begin_load(

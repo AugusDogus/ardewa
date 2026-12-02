@@ -552,40 +552,40 @@ pub fn write(
             unsafe { cookie_store.setCookie_completionHandler(cookie, Some(&block)) };
         }
         let _ = wait.await;
-        let mut stored = 0u64;
-        for (origin, change) in storage {
-            if !super::write_allowed(&profile, epoch)
-                || still.as_ref().is_some_and(|still| !still())
-            {
-                break;
-            }
-            let Some(root) = root_url(&origin) else {
-                continue;
-            };
-            if change.set.is_empty() && change.remove.is_empty() {
-                continue;
-            }
-            let value = run_job(
-                &profile,
-                &store,
-                root,
-                write_script(&change),
-                Some(epoch),
-                still.clone(),
-            )
-            .await;
-            stored += value
-                .ok()
-                .flatten()
-                .as_deref()
-                .and_then(|text| serde_json::from_str::<u64>(text).ok())
-                .unwrap_or(0);
-        }
-        Some(WebKitWritten {
+        let result = WebKitWritten {
             cookies: made.len() as u64,
             removed,
-            storage: stored,
-        })
+            ..WebKitWritten::default()
+        };
+        let written = super::write_webkit_storage(
+            result,
+            storage,
+            || super::write_allowed(&profile, epoch) && still.as_ref().is_none_or(|still| still()),
+            |origin, change| {
+                let reply = root_url(origin).map(|root| {
+                    run_job(
+                        &profile,
+                        &store,
+                        root,
+                        write_script(change),
+                        Some(epoch),
+                        still.clone(),
+                    )
+                });
+                async move {
+                    let Some(reply) = reply else { return 0 };
+                    reply
+                        .await
+                        .ok()
+                        .flatten()
+                        .as_deref()
+                        .and_then(|text| serde_json::from_str::<u64>(text).ok())
+                        .unwrap_or(0)
+                }
+            },
+        )
+        .await;
+        Some(written)
     }
     .boxed_local()
 }
