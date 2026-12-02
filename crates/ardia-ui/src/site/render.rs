@@ -137,7 +137,15 @@ pub fn popover_layer(
             let data = c.host.site_panel(&tab.id);
             site_controls_panel(c, ui, tab, &data, at(SITE_PANEL_WIDTH))
         }
-        Popover::Zoom => zoom_panel(c, ui, tab, at(ZOOM_WIDTH)),
+        Popover::Zoom => {
+            let tab = ui
+                .zoom_target
+                .as_ref()
+                .filter(|id| c.state.tab_is_active_or_peek(c.window.id.as_str(), id))
+                .and_then(|id| c.state.tab(id.as_str()))
+                .map_or(tab, |tab| tab.as_ref());
+            zoom_panel(c, ui, tab, at(ZOOM_WIDTH))
+        }
         Popover::BlockedPopups => {
             let data = site_page_of(c, tab);
             blocked_popups_prompt(c, &place, &tab.id, &data.popups)?

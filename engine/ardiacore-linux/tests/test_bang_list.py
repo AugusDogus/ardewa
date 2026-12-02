@@ -25,16 +25,11 @@ class BangListTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(result.stdout, 'ok\n')
 
-    def test_the_url_limit_and_reply_are_the_macs(self):
-        mac = (REPO / 'packages/shell/ios/BangListFetch.swift').read_text()
+    def test_the_url_limit_and_reply(self):
         policy = (DESKTOP / 'ac_desktop_bang_list_policy.h').read_text()
-        self.assertIn('URL(string: "https://services.helium.imput.net/bangs.json")!', mac)
         self.assertIn('kListUrl = "https://services.helium.imput.net/bangs.json"', policy)
-        self.assertIn('static let maxBytes = 5_000_000', mac)
         self.assertIn("kMaxBytes = 5'000'000", policy)
-        self.assertIn('etag.count <= 200', mac)
         self.assertIn('kMaxEtagBytes = 200', policy)
-        self.assertIn('promise.reject("ERR_BANG_LIST"', (REPO / 'packages/shell/ios/ShellModule.swift').read_text())
         self.assertIn('kErrorCode[] = "ERR_BANG_LIST"', policy)
         shared = (REPO / 'packages/shell/src/documents.ts').read_text()
         self.assertIn('export type BangListReply = { status: number; etag: string | null; contentType: string | null; body: string | null; bytes: number };', shared)
@@ -75,8 +70,6 @@ class BangListTests(unittest.TestCase):
         self.assertIn('"ac_desktop_bang_list_policy.h"', (DESKTOP / 'BUILD.gn').read_text())
         self.assertIn('["ArdiaShell.fetchBangList", 75000],', (LINUX / 'bootstrap.js').read_text())
         self.assertIn('kTimeoutSeconds = 60;', (DESKTOP / 'ac_desktop_bang_list_policy.h').read_text())
-        modules = (REPO / 'apps/linux/src/hostModules.ts').read_text()
-        self.assertIn('if (name === "ArdiaShell" && !hostSupports(`${name}.${method}`, host)) {', modules)
 
 
 if __name__ == '__main__':

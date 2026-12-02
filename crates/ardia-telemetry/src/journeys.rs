@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::time::Duration;
 
 use crate::consent::Consent;
 use crate::perf;
@@ -44,11 +45,21 @@ enum Pending {
     },
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum TickMode {
+    #[default]
+    Off,
+    MarksOnly,
+    Pending,
+}
+
 #[derive(Default)]
 pub(crate) struct Book {
     marks: HashMap<String, Vec<(&'static str, i64)>>,
     pending: Vec<(Pending, Option<Consent>)>,
     awaiting_frame: Vec<String>,
+    tick_mode: TickMode,
+    tick_gen: u64,
 }
 
 fn with<R>(change: impl FnOnce(&mut Book) -> R) -> R {
@@ -57,6 +68,59 @@ fn with<R>(change: impl FnOnce(&mut Book) -> R) -> R {
 
 fn on() -> Option<Consent> {
     crate::counts::consent_in_scope().filter(|c| crate::consent::still_valid(Some(c)))
+}
+
+fn next_delay(book: &Book, now: i64) -> Option<(TickMode, Duration)> {
+    if !book.pending.is_empty() {
+        return Some((TickMode::Pending, crate::JOURNEY_TICK));
+    }
+    let oldest = book.marks.values().flatten().map(|(_, at)| *at).min()?;
+    let wait_ms = (oldest + MARK_KEEP_MS - now).max(1_000) as u64;
+    Some((TickMode::MarksOnly, Duration::from_millis(wait_ms)))
+}
+
+pub(crate) fn arm_if_needed() {
+    let Some(client) = crate::client() else {
+        return;
+    };
+    let now = crate::ids::now_ms();
+    let schedule = with(|book| {
+        let (wanted, delay) = next_delay(book, now)?;
+        let upgrade = matches!(
+            (book.tick_mode, wanted),
+            (TickMode::Off, _) | (TickMode::MarksOnly, TickMode::Pending)
+        );
+        if !upgrade {
+            return None;
+        }
+        book.tick_mode = wanted;
+        book.tick_gen = book.tick_gen.wrapping_add(1);
+        Some((book.tick_gen, delay))
+    });
+    if let Some((generation, delay)) = schedule {
+        client.rescheduling(delay, move || tick(generation, crate::ids::now_ms()));
+    }
+}
+
+fn tick(generation: u64, now: i64) -> Option<Duration> {
+    let (settled, next) = with(|book| {
+        if book.tick_gen != generation {
+            return (Vec::new(), None);
+        }
+        let settled = settle_locked(book, now);
+        match next_delay(book, now) {
+            Some((mode, delay)) => {
+                book.tick_mode = mode;
+                (settled, Some(delay))
+            }
+            None => {
+                book.tick_mode = TickMode::Off;
+                (settled, None)
+            }
+        }
+    });
+    emit_settled(settled);
+    next
 }
 
 pub fn mark(key: &str, kind: &'static str, at: i64) {
@@ -69,6 +133,7 @@ pub fn mark(key: &str, kind: &'static str, at: i64) {
             .or_default()
             .push((kind, at));
     });
+    arm_if_needed();
 }
 
 pub fn view_shown(key: &str, at: i64) {
@@ -106,6 +171,7 @@ fn begin(pending: Pending) {
         return;
     };
     with(|book| book.pending.push((pending, Some(consent))));
+    arm_if_needed();
 }
 
 pub fn begin_switch(key: &str, t0: i64, heard: i64) {
@@ -314,28 +380,29 @@ fn settle_one(book: &mut Book, pending: &mut Pending, now: i64, taken: &mut Take
     }
 }
 
-pub fn settle(now: i64) {
-    let settled: Vec<(Taken, Option<Consent>)> = with(|book| {
-        for list in book.marks.values_mut() {
-            list.retain(|(_, at)| now - at < MARK_KEEP_MS);
+fn settle_locked(book: &mut Book, now: i64) -> Vec<(Taken, Option<Consent>)> {
+    for list in book.marks.values_mut() {
+        list.retain(|(_, at)| now - at < MARK_KEEP_MS);
+    }
+    book.marks.retain(|_, list| !list.is_empty());
+    let mut pending = std::mem::take(&mut book.pending);
+    let mut out = Vec::new();
+    pending.retain_mut(|(p, consent)| {
+        let mut taken = Taken {
+            samples: Vec::new(),
+            counts: Vec::new(),
+        };
+        let done = settle_one(book, p, now, &mut taken);
+        if done {
+            out.push((taken, consent.clone()));
         }
-        book.marks.retain(|_, list| !list.is_empty());
-        let mut pending = std::mem::take(&mut book.pending);
-        let mut out = Vec::new();
-        pending.retain_mut(|(p, consent)| {
-            let mut taken = Taken {
-                samples: Vec::new(),
-                counts: Vec::new(),
-            };
-            let done = settle_one(book, p, now, &mut taken);
-            if done {
-                out.push((taken, consent.clone()));
-            }
-            !done
-        });
-        book.pending.extend(pending);
-        out
+        !done
     });
+    book.pending.extend(pending);
+    out
+}
+
+fn emit_settled(settled: Vec<(Taken, Option<Consent>)>) {
     for (taken, consent) in settled {
         for (name, ms) in taken.samples {
             perf::sample_for(consent.as_ref(), name, ms);
@@ -344,6 +411,11 @@ pub fn settle(now: i64) {
             perf::count_for(consent.as_ref(), what);
         }
     }
+}
+
+pub fn settle(now: i64) {
+    let settled = with(|book| settle_locked(book, now));
+    emit_settled(settled);
 }
 
 pub fn clear() {
@@ -467,5 +539,25 @@ mod tests {
         mark("t", REQUEST, 1_020);
         settle(40_000);
         assert!(taken().is_empty());
+    }
+
+    #[test]
+    fn journey_timer_stops_once_pending_and_marks_drain() {
+        let _scope = sharing();
+        let generation = with(|book| {
+            book.tick_mode = TickMode::Pending;
+            book.tick_gen = 1;
+            book.tick_gen
+        });
+        begin_navigate("nav", 1_000);
+        mark("nav", REQUEST, 1_020);
+        assert_eq!(tick(generation, 2_000), Some(crate::JOURNEY_TICK));
+        assert_eq!(tick(generation + 1, 2_000), None);
+        mark("nav", FCP, 2_100);
+        let mark_wait = tick(generation, 2_200).expect("marks still waiting to expire");
+        assert!(mark_wait >= Duration::from_secs(100));
+        assert_eq!(with(|book| book.tick_mode), TickMode::MarksOnly);
+        assert_eq!(tick(generation, 2_100 + MARK_KEEP_MS + 1), None);
+        assert_eq!(with(|book| book.tick_mode), TickMode::Off);
     }
 }

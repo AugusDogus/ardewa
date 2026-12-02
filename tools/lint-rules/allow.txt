@@ -1,0 +1,27 @@
+process-wide-view-state crates/ardia-ui/src/window/native_views.rs::RETIRED_LATEST AppKit page views retired across every window; one queue per process
+process-wide-view-state crates/ardia-ui/src/window/native_views.rs::RETIRED_PAGES AppKit page views retired across every window; one queue per process
+process-wide-view-state crates/ardia-ui/src/window/native_views.rs::HELD_ELSEWHERE native views a window lends another; shared by design
+process-wide-view-state crates/ardia-ui/src/press_telemetry.rs::SWITCHER the app's one press-telemetry tally; no test reads it
+process-wide-view-state crates/ardia-ui/src/press_telemetry.rs::WATCHING the app's one press-telemetry tally; no test reads it
+process-wide-view-state crates/ardia-ui/src/launch_frames.rs::WATCHING the app launches once; launch frame timings
+process-wide-view-state crates/ardia-ui/src/launch_frames.rs::CONTENT_AT the app launches once; launch frame timings
+process-wide-view-state crates/ardia-ui/src/launch_frames.rs::USABLE_AT the app launches once; launch frame timings
+process-wide-view-state crates/ardia-ui/src/ntp/extras.rs::ASK_SHOWN_TABS New Tabs the sharing ask was shown in, app-wide; no test reads it
+process-wide-view-state crates/ardia-ui/src/primitives/text_editing.rs::FOCUSED_FIELD the app has one focused field, read by the Edit menu; no ardia-ui test reads it
+process-wide-view-state crates/ardia-ui/src/primitives/favicon.rs::GLYPHS a cache keyed by its inputs
+process-wide-view-state crates/ardia-ui/src/primitives/symbol_glyphs.rs::MASKS a cache keyed by its inputs
+process-wide-view-state crates/ardia-ui/src/primitives/symbol_glyphs.rs::IMAGES a cache keyed by its inputs
+process-wide-view-state crates/ardia-ui/src/primitives/symbol_glyphs.rs::NAMES a cache keyed by its inputs
+process-wide-view-state crates/ardia-ui/src/primitives/symbol_glyphs.rs::PNG_MASKS a cache keyed by its inputs
+process-wide-view-state crates/ardia-ui/src/primitives/symbol_glyphs.rs::PNG_IMAGES a cache keyed by its inputs
+process-wide-view-state crates/ardia-ui/src/primitives/site_icons.rs::IMAGES a cache keyed by its inputs
+process-wide-view-state crates/ardia-ui/src/primitives/glass_glow.rs::CACHE a cache keyed by its inputs
+process-wide-view-state crates/ardia-ui/src/plugins/surface.rs::NEXT_INSTANCE an id generator
+process-wide-view-state crates/ardia-ui/src/popovers/toast.rs::NEXT_TOAST an id generator
+process-wide-view-state crates/ardia-ui/src/settings/automations/rules.rs::COUNTER an id generator
+process-wide-view-state crates/ardia-ui/src/settings/subpages.rs::ENGINE_COUNTER an id generator
+process-wide-view-state crates/ardia-ui/src/settings/subpages.rs::SITE_SHEETS an id generator
+process-wide-view-state crates/ardia-ui/src/settings/section_telemetry.rs::OPEN_ASKED the app's one request to open Settings, claimed by the window that opens
+process-wide-view-state crates/ardia-ui/src/sidebar/overflow_menu.rs::LAST_CLEAR_CLOSED_DUPLICATES the app's single undo of Clear
+process-wide-view-state crates/ardia-ui/src/content/stop_breathing.rs::CLOCK the app's stop-button time; only tests::usage_counts takes it
+process-wide-view-state crates/ardia-ui/src/primitives/symbol_glyphs.rs::RENDERER the symbol renderer the app installs once at launch

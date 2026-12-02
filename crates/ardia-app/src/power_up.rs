@@ -18,7 +18,6 @@ pub const PAGE_FADE_DURATION: f32 = 2.0;
 const FRAME: Duration = Duration::from_nanos(16_666_667);
 const EARLY: Duration = Duration::from_micros(4_167);
 const RENDERED_AHEAD: usize = 2;
-const CANCEL_CHECK: Duration = Duration::from_millis(250);
 
 pub fn shader_time(index: u32) -> f32 {
     index as f32 * FRAME_SECONDS
@@ -70,7 +69,7 @@ impl Clip {
     fn wait_for_room(&self) -> bool {
         let mut reel = self.reel.lock();
         while !reel.cancelled && reel.frames.len() > RENDERED_AHEAD {
-            self.changed.wait_for(&mut reel, CANCEL_CHECK);
+            self.changed.wait(&mut reel);
         }
         !reel.cancelled
     }
@@ -1452,5 +1451,27 @@ mod glow_timing {
             1,
             "every intro compiled the power-up shaders again"
         );
+    }
+
+    #[test]
+    fn wait_for_room_wakes_immediately_on_cancel_without_polling() {
+        let clip = Arc::new(Clip::default());
+        for i in 0..=RENDERED_AHEAD {
+            clip.push(PowerUpFrame {
+                page: None,
+                halo: None,
+                done: false,
+                time: i as f32,
+            });
+        }
+        let waiter = Arc::clone(&clip);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(waiter.wait_for_room());
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
+        clip.cancel();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Ok(false));
+        handle.join().unwrap();
     }
 }

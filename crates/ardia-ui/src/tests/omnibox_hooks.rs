@@ -414,3 +414,37 @@ fn a_remote_provider_asks_once_typing_pauses_and_never_for_text_typed_past(
     cx.run_until_parked();
     assert_eq!(provider_asks(&browser), ["https://suggest.example/?q=cats"]);
 }
+
+#[gpui::test]
+fn scoped_keyword_hook_queries_with_empty_text_on_space(cx: &mut TestAppContext) {
+    let browser = Browser::open_with(cx, |host| {
+        host.set_hook_providers(vec![hook("Notes", Some("nt"), false)])
+    });
+    browser.keys(cx, "cmd-l");
+    browser.typed(cx, "nt");
+    browser.typed(cx, " ");
+    let scoped = browser.view(cx, |view| view.panel.scope.as_ref().map(|s| s.kind));
+    assert_eq!(scoped, Some(ScopeKind::Provider));
+    let ask = ask_for(browser.host.take_hook_asks(), "");
+    let _ = ask.answer.send(vec![row("recent-note")]);
+    cx.run_until_parked();
+    let titles = browser.view(cx, |view| provider_titles(&view.panel.result.items));
+    assert_eq!(titles, vec!["recent-note".to_owned()]);
+}
+
+#[gpui::test]
+fn scoped_keyword_hook_queries_with_empty_text_on_tab(cx: &mut TestAppContext) {
+    let browser = Browser::open_with(cx, |host| {
+        host.set_hook_providers(vec![hook("Notes", Some("nt"), false)])
+    });
+    browser.keys(cx, "cmd-l");
+    browser.typed(cx, "nt");
+    browser.keys(cx, "tab");
+    let scoped = browser.view(cx, |view| view.panel.scope.as_ref().map(|s| s.kind));
+    assert_eq!(scoped, Some(ScopeKind::Provider));
+    let ask = ask_for(browser.host.take_hook_asks(), "");
+    let _ = ask.answer.send(vec![row("tab-note")]);
+    cx.run_until_parked();
+    let titles = browser.view(cx, |view| provider_titles(&view.panel.result.items));
+    assert_eq!(titles, vec!["tab-note".to_owned()]);
+}

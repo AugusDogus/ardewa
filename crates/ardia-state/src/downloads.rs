@@ -132,7 +132,13 @@ pub struct FileIdentity {
     modified_ns: Option<u64>,
 }
 
+#[cfg(windows)]
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
 impl FileIdentity {
+    #[cfg(unix)]
     pub fn of(path: &str) -> Option<FileIdentity> {
         if path.is_empty() {
             return None;
@@ -142,6 +148,7 @@ impl FileIdentity {
             .map(|found| Self::from_metadata(&found))
     }
 
+    #[cfg(unix)]
     pub fn without_following(path: &str) -> Option<FileIdentity> {
         if path.is_empty() {
             return None;
@@ -151,14 +158,55 @@ impl FileIdentity {
             .map(|found| Self::from_metadata(&found))
     }
 
+    #[cfg(unix)]
+    pub fn of_file(file: &std::fs::File) -> Option<FileIdentity> {
+        file.metadata()
+            .ok()
+            .map(|found| Self::from_metadata(&found))
+    }
+
+    #[cfg(unix)]
     pub fn from_metadata(found: &std::fs::Metadata) -> FileIdentity {
-        #[cfg(unix)]
-        let (device, inode) = {
-            use std::os::unix::fs::MetadataExt as _;
-            (found.dev(), found.ino())
-        };
-        #[cfg(not(unix))]
-        let (device, inode) = (0, 0);
+        use std::os::unix::fs::MetadataExt as _;
+        Self::with_id(found.dev(), found.ino(), found)
+    }
+
+    #[cfg(windows)]
+    pub fn of(path: &str) -> Option<FileIdentity> {
+        Self::opened(path, 0)
+    }
+
+    #[cfg(windows)]
+    pub fn without_following(path: &str) -> Option<FileIdentity> {
+        Self::opened(path, FILE_FLAG_OPEN_REPARSE_POINT)
+    }
+
+    #[cfg(windows)]
+    fn opened(path: &str, flags: u32) -> Option<FileIdentity> {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        if path.is_empty() {
+            return None;
+        }
+        let file = std::fs::OpenOptions::new()
+            .access_mode(0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | flags)
+            .open(path)
+            .ok()?;
+        Self::of_file(&file)
+    }
+
+    #[cfg(windows)]
+    pub fn of_file(file: &std::fs::File) -> Option<FileIdentity> {
+        let found = file.metadata().ok()?;
+        let info = winapi_util::file::information(winapi_util::HandleRef::from_file(file)).ok()?;
+        Some(Self::with_id(
+            info.volume_serial_number(),
+            info.file_index(),
+            &found,
+        ))
+    }
+
+    fn with_id(device: u64, inode: u64, found: &std::fs::Metadata) -> FileIdentity {
         FileIdentity {
             device,
             inode,
@@ -208,19 +256,53 @@ impl TrashRequest {
     }
 }
 
+fn canonical_profile_folder(raw: &str) -> String {
+    if raw.is_empty() {
+        "Default".to_owned()
+    } else if raw == "Default" || raw.starts_with("Profile ") {
+        raw.to_owned()
+    } else {
+        format!("Profile {raw}")
+    }
+}
+
+fn saved_profile_folder(profile: &str) -> Option<String> {
+    if profile == "." || profile == ".." || profile.contains(['/', '\\', '\0']) {
+        return None;
+    }
+    Some(canonical_profile_folder(profile))
+}
+
+fn download_profile_folder(download: &Download) -> String {
+    let raw = download.profile.as_deref().unwrap_or("");
+    let trimmed = raw.trim_end_matches(['/', '\\']);
+    let folder = trimmed
+        .rsplit_once(['/', '\\'])
+        .map_or(trimmed, |(_, folder)| folder);
+    canonical_profile_folder(folder)
+}
+
+fn strip_profile_prefix(folder: &str) -> &str {
+    match folder.strip_prefix("Profile ") {
+        Some(rest) if !rest.is_empty() => rest,
+        _ => folder,
+    }
+}
+
 pub fn private_session(state: &BrowserState, profile: &ProfileId) -> Option<String> {
     profile
         .is_incognito()
-        .then(|| state.engine_profile(&profile.incognito_original()))
+        .then(|| saved_profile_folder(&state.engine_profile(&profile.incognito_original())))?
 }
 
 pub fn engine_profile_of_folder(profile: &str) -> &str {
-    let Some((_, folder)) = profile.trim_end_matches('/').rsplit_once('/') else {
-        return profile;
-    };
+    let trimmed = profile.trim_end_matches(['/', '\\']);
+    let folder = trimmed
+        .rsplit_once(['/', '\\'])
+        .map_or(trimmed, |(_, folder)| folder);
     match folder {
         "Default" => "",
-        _ => folder.strip_prefix("Profile ").unwrap_or(folder),
+        _ => strip_profile_prefix(folder),
     }
 }
 
@@ -230,7 +312,7 @@ pub fn download_engine_profile(download: &Download) -> &str {
 
 pub fn download_session(state: &BrowserState, download: &Download) -> Option<String> {
     if download.off_the_record == Some(true) {
-        return Some(download_engine_profile(download).to_owned());
+        return Some(download_profile_folder(download));
     }
     let profile = ProfileId::new(download.profile.as_deref()?);
     private_session(state, &profile)
@@ -243,6 +325,11 @@ pub fn private_session_open(state: &BrowserState, session: &str) -> bool {
     })
 }
 
+pub fn download_belongs_to(state: &BrowserState, download: &Download, profile: &ProfileId) -> bool {
+    saved_profile_folder(&state.engine_profile(profile)).as_deref()
+        == Some(download_profile_folder(download).as_str())
+}
+
 pub fn download_visible_in(state: &BrowserState, download: &Download, window: &WindowId) -> bool {
     let Some(shown) = state.window(window.as_str()) else {
         return false;
@@ -251,14 +338,18 @@ pub fn download_visible_in(state: &BrowserState, download: &Download, window: &W
     if shown.kind == WindowKind::Incognito {
         return session.is_some() && session == private_session(state, &shown.profile_id);
     }
-    session.is_none()
-        && download_engine_profile(download) == state.engine_profile(&shown.profile_id)
+    session.is_none() && download_belongs_to(state, download, &shown.profile_id)
+}
+
+fn finite_start(download: &Download) -> Option<f64> {
+    download.start_time.filter(|t| t.is_finite())
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DownloadList {
     items: Vec<Download>,
     ended: HashSet<DownloadId>,
+    removed: HashSet<DownloadId>,
 }
 
 impl DownloadList {
@@ -272,7 +363,7 @@ impl DownloadList {
                     return true;
                 };
                 seen.insert((
-                    d.profile.clone().unwrap_or_default(),
+                    download_profile_folder(d),
                     d.url.clone(),
                     d.path.clone(),
                     start.to_bits(),
@@ -291,6 +382,7 @@ impl DownloadList {
         DownloadList {
             items,
             ended: HashSet::new(),
+            removed: HashSet::new(),
         }
     }
 
@@ -311,19 +403,35 @@ impl DownloadList {
     }
 
     pub fn upsert(&mut self, download: Download) {
-        match self.items.iter_mut().find(|d| d.id == download.id) {
-            Some(existing) => *existing = download,
-            None => self.items.insert(0, download),
+        if let Some(index) = self.items.iter().position(|d| d.id == download.id) {
+            if finite_start(&self.items[index]) == finite_start(&download) {
+                self.items[index] = download;
+                return;
+            }
+            self.items.remove(index);
         }
+        let at = match finite_start(&download) {
+            Some(start) => self
+                .items
+                .iter()
+                .rposition(|d| finite_start(d).is_some_and(|other| other > start))
+                .map_or(0, |last_newer| last_newer + 1),
+            None => 0,
+        };
+        self.items.insert(at, download);
     }
 
     pub fn remove(&mut self, id: &str) -> bool {
         let before = self.items.len();
         let ended = &mut self.ended;
+        let removed = &mut self.removed;
         self.items.retain(|d| {
             let kept = d.id != id;
-            if !kept && d.is_private() {
-                ended.insert(d.id.clone());
+            if !kept {
+                removed.insert(d.id.clone());
+                if d.is_private() {
+                    ended.insert(d.id.clone());
+                }
             }
             kept
         });
@@ -337,10 +445,14 @@ impl DownloadList {
     pub fn clear_inactive_where(&mut self, cleared: impl Fn(&Download) -> bool) -> usize {
         let before = self.items.len();
         let ended = &mut self.ended;
+        let removed = &mut self.removed;
         self.items.retain(|d| {
             let kept = d.is_active() || !cleared(d);
-            if !kept && d.is_private() {
-                ended.insert(d.id.clone());
+            if !kept {
+                removed.insert(d.id.clone());
+                if d.is_private() {
+                    ended.insert(d.id.clone());
+                }
             }
             kept
         });
@@ -349,6 +461,10 @@ impl DownloadList {
 
     pub fn has_ended(&self, id: &str) -> bool {
         self.ended.contains(id)
+    }
+
+    pub fn was_removed(&self, id: &str) -> bool {
+        self.removed.contains(id)
     }
 
     pub fn end(&mut self, id: DownloadId) {
@@ -476,7 +592,7 @@ mod tests {
             !request.may_move(Some(&moved), downloaded, downloaded),
             "a new path"
         );
-        std::fs::remove_file(&file).expect("gone");
+        std::fs::rename(&file, dir.join("aside.mp4")).expect("gone");
         assert!(
             !request.may_move(Some(&chosen), downloaded, FileIdentity::of(&chosen.path)),
             "the file is gone"
@@ -505,5 +621,124 @@ mod tests {
         let list =
             DownloadList::from_saved(vec![mine.clone(), theirs, untimed.clone(), untimed, mine]);
         assert_eq!(list.len(), 4);
+    }
+
+    #[test]
+    fn upsert_prepends_newest_and_from_saved_preserves_newest_first_order() {
+        let row = |id: &str, name: &str, start_time: f64| {
+            let mut d: Download = serde_json::from_value(real_row()).unwrap();
+            d.id = DownloadId::new(id);
+            d.filename = name.into();
+            d.path = format!("/Users/me/Downloads/{name}");
+            d.url = format!("https://x.example/{name}");
+            d.start_time = Some(start_time);
+            d
+        };
+        let oldest = row("d1", "oldest.zip", 1_000.0);
+        let newer = row("d2", "newer.zip", 2_000.0);
+        let newest = row("d3", "newest.zip", 3_000.0);
+        let mut list = DownloadList::default();
+        list.upsert(oldest.clone());
+        list.upsert(newer);
+        list.upsert(newest);
+        let mut updated_oldest = oldest;
+        updated_oldest.received = 123.0;
+        list.upsert(updated_oldest);
+        fn names(items: &[Download]) -> Vec<&str> {
+            items.iter().map(|d| d.filename.as_str()).collect()
+        }
+        assert_eq!(
+            names(list.items()),
+            ["newest.zip", "newer.zip", "oldest.zip"]
+        );
+        let saved = list.saved();
+        assert_eq!(names(&saved), ["newest.zip", "newer.zip", "oldest.zip"]);
+        let reloaded = DownloadList::from_saved(saved);
+        assert_eq!(
+            names(reloaded.items()),
+            ["newest.zip", "newer.zip", "oldest.zip"]
+        );
+    }
+
+    #[test]
+    fn upsert_keeps_newest_first_when_older_download_arrives_after_newer_one() {
+        let row = |id: &str, start_time: f64| {
+            let mut d: Download = serde_json::from_value(real_row()).unwrap();
+            d.id = DownloadId::new(id);
+            d.filename = format!("{id}.zip");
+            d.path = format!("/Users/me/Downloads/{id}.zip");
+            d.url = format!("https://x.example/{id}.zip");
+            d.start_time = Some(start_time);
+            d
+        };
+        let mut list = DownloadList::default();
+        list.upsert(row("newest", 3_000.0));
+        list.upsert(row("oldest", 1_000.0));
+        list.upsert(row("middle", 2_000.0));
+        list.upsert(row("newest", 3_000.0));
+        let ids: Vec<&str> = list.items().iter().map(|d| d.id.as_str()).collect();
+        assert_eq!(ids, ["newest", "middle", "oldest"]);
+    }
+
+    #[test]
+    fn upsert_skips_untimed_rows_when_ordering_timed_downloads() {
+        let row = |id: &str, start_time: Option<f64>| {
+            let mut d: Download = serde_json::from_value(real_row()).unwrap();
+            d.id = DownloadId::new(id);
+            d.filename = format!("{id}.zip");
+            d.path = format!("/Users/me/Downloads/{id}.zip");
+            d.url = format!("https://x.example/{id}.zip");
+            d.start_time = start_time;
+            d
+        };
+        let mut list = DownloadList::default();
+        list.upsert(row("a", Some(3_000.0)));
+        list.upsert(row("u", None));
+        list.upsert(row("b", Some(1_000.0)));
+        list.upsert(row("m", Some(2_000.0)));
+        let ids: Vec<&str> = list.items().iter().map(|d| d.id.as_str()).collect();
+        assert_eq!(ids, ["u", "a", "m", "b"]);
+    }
+
+    #[test]
+    fn upsert_places_new_timed_downloads_above_untimed_history() {
+        let row = |id: &str, start_time: Option<f64>| {
+            let mut d: Download = serde_json::from_value(real_row()).unwrap();
+            d.id = DownloadId::new(id);
+            d.filename = format!("{id}.zip");
+            d.path = format!("/Users/me/Downloads/{id}.zip");
+            d.url = format!("https://x.example/{id}.zip");
+            d.start_time = start_time;
+            d
+        };
+        let mut list = DownloadList::from_saved(vec![row("u1", None), row("u2", None)]);
+        list.upsert(row("fresh", Some(3_000.0)));
+        list.upsert(row("older", Some(1_000.0)));
+        let ids: Vec<&str> = list.items().iter().map(|d| d.id.as_str()).collect();
+        assert_eq!(ids, ["fresh", "older", "saved-0", "saved-1"]);
+    }
+
+    #[test]
+    fn upsert_repositions_existing_download_when_start_time_changes() {
+        let row = |id: &str, start_time: Option<f64>| {
+            let mut d: Download = serde_json::from_value(real_row()).unwrap();
+            d.id = DownloadId::new(id);
+            d.filename = format!("{id}.zip");
+            d.path = format!("/Users/me/Downloads/{id}.zip");
+            d.url = format!("https://x.example/{id}.zip");
+            d.start_time = start_time;
+            d
+        };
+        let mut list = DownloadList::default();
+        list.upsert(row("a", Some(1_000.0)));
+        list.upsert(row("b", Some(2_000.0)));
+        fn ids(list: &DownloadList) -> Vec<&str> {
+            list.items().iter().map(|d| d.id.as_str()).collect()
+        }
+        assert_eq!(ids(&list), ["b", "a"]);
+        list.upsert(row("a", Some(3_000.0)));
+        assert_eq!(ids(&list), ["a", "b"]);
+        list.upsert(row("a", Some(500.0)));
+        assert_eq!(ids(&list), ["b", "a"]);
     }
 }

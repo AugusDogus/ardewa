@@ -20,6 +20,7 @@ chromium-drag-start-event-id.patch
 chromium-devtools-control-token.patch
 chromium-drag-always-ends.patch
 chromium-capture-wake-lock-awake-only.patch
+chromium-fullscreen-ignores-own-capture.patch
 chromium-device-emulation-size-reset.patch
 chromium-devtools-find-detach-keeps-selection.patch
 chromium-extension-install-prompt-hook.patch
@@ -75,6 +76,7 @@ chromium-freeze-spares-live-connections.patch
 chromium-memory-saver-pinned-tabs.patch
 chromium-temporary-tab-restore-hook.patch
 chromium-hosted-browsers-no-session-service.patch
+chromium-favicon-peek-without-recovery.patch
 chromium-auto-pip-global-switch.patch
 chromium-linux-auto-pip.patch
 chromium-linux-pip-placement.patch
@@ -94,6 +96,7 @@ chromium-apple-passwords-host-skipped.patch
 chromium-extension-tab-move-closing-window.patch
 chromium-webstore-icon-optional.patch
 chromium-enterprise-context-info.patch
+chromium-password-store-conditional-writes.patch
 chromium-ardia-layer.patch
 chromium-linux-background-windows.patch
 chromium-linux-companion-browsers.patch

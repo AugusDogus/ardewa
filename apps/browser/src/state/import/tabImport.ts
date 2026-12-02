@@ -20,7 +20,7 @@ export function importFavicons(profileId: string, favicons: ImportedFavicon[] | 
 
 export function windowFor(profileId: string): string {
   const s = useBrowser.getState();
-  const regular = s.ui.focusOrder.find((id) => s.windows[id] && s.windows[id]!.kind !== "private") ?? s.windowOrder.find((id) => s.windows[id]!.kind !== "private");
+  const regular = s.ui.focusOrder.find((id) => s.windows[id]?.kind === "main") ?? s.windowOrder.find((id) => s.windows[id]?.kind === "main");
   return regular ?? s.createWindow({ profileId });
 }
 
@@ -48,7 +48,7 @@ function freshTabs<T extends IncomingTab>(tabs: T[], pinned: Set<string>, open: 
     const seen = unit[0]!.pinned ? pinned : open;
     if (unit.every((t) => seen.has(pageKey(t.url)))) continue;
     unit.forEach((t) => seen.add(pageKey(t.url)));
-    out.push(...unit);
+    for (const item of unit) out.push(item);
   }
   return out;
 }
@@ -95,7 +95,11 @@ export function importTabsWithSplits(
     next = { ...made, tabs: withEntry(made.tabs, id, { ...made.tabs[id]!, page: IDLE }) };
     ids.push(id);
     if (!t.pinned) unpinned.push(id);
-    if (t.splitId) panes.set(t.splitId, [...(panes.get(t.splitId) ?? []), id]);
+    if (t.splitId) {
+      let groupIds = panes.get(t.splitId);
+      if (!groupIds) panes.set(t.splitId, (groupIds = []));
+      groupIds.push(id);
+    }
   }
   useBrowser.setState(next);
   if (group && unpinned.length) useBrowser.getState().createGroup(unpinned, { name: group });

@@ -158,7 +158,7 @@ function mergeLevel(m: Merging, nodes: ImportedNode[], places: Place[]): Importe
   for (const n of nodes) {
     const folder = matched.get(n);
     if (!folder) {
-      fresh.push(...unseen(m, [n]));
+      for (const item of unseen(m, [n])) fresh.push(item);
       continue;
     }
     const before = m.out.links + m.out.folders;

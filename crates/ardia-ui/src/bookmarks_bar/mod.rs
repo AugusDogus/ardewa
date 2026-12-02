@@ -780,6 +780,7 @@ pub fn site_scoped(p: &Palette, ink: &ToolbarInk) -> Palette {
     };
     Palette {
         dark: !light,
+        surface_dark: !light,
         favicon_tile: crate::primitives::theme_bridge::hsla(roles.favicon_tile),
         text_secondary: ink.secondary,
         ..*p

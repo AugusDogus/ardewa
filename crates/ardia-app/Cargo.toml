@@ -54,21 +54,21 @@ aes-gcm.workspace = true
 hmac = "0.12"
 hkdf = "0.12"
 md-5 = "0.10"
-
-[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+
 [target.'cfg(target_os = "macos")'.dependencies]
+gpui_macos.workspace = true
 objc2-metal = "0.3.2"
 objc2.workspace = true
 security-framework = "3"
 block2 = "0.6"
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSBitmapImageRep", "NSCell", "NSEvent", "NSImage", "NSImageRep", "NSMenu", "NSMenuItem", "NSResponder", "NSRunningApplication", "NSScreen", "libc", "NSView", "NSWorkspace", "objc2-uniform-type-identifiers"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSBitmapImageRep", "NSCell", "NSEvent", "NSImage", "NSImageRep", "NSMenu", "NSMenuItem", "NSResponder", "NSRunningApplication", "NSScreen", "libc", "NSView", "NSWorkspace", "objc2-core-graphics", "objc2-uniform-type-identifiers"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSEnumerator", "NSDate", "NSHTTPCookie", "NSData", "NSDictionary", "NSError", "NSFileManager", "NSGeometry", "NSObject", "NSString", "NSURL", "NSURLRequest", "NSURLResponse", "NSValue", "NSArray", "NSBundle", "NSUUID", "NSRegularExpression", "NSRange", "NSObjCRuntime"] }
 objc2-uniform-type-identifiers = { version = "0.3.2", default-features = false, features = ["std", "UTType"] }
 raw-window-handle = "0.6"
 objc2-screen-capture-kit = { version = "=0.3.2", default-features = false, features = ["std", "block2", "libc", "objc2-core-foundation", "objc2-core-graphics", "SCShareableContent", "SCScreenshotManager", "SCStream"] }
-objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGImage", "CGDataProvider", "CGColorSpace"] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGEvent", "CGEventTypes", "CGImage", "CGDataProvider", "CGColorSpace"] }
 objc2-av-foundation = { version = "0.3.2", default-features = false, features = ["std", "block2", "objc2-core-media", "objc2-core-video", "AVAssetWriter", "AVAssetWriterInput", "AVMediaFormat", "AVVideoSettings"] }
 objc2-core-video = { version = "0.3.2", default-features = false, features = ["std", "CVBase", "CVPixelBuffer", "CVPixelBufferPool", "CVBuffer", "CVImageBuffer", "CVReturn", "CVPixelFormatDescription"] }
 objc2-core-media = { version = "0.3.2", default-features = false, features = ["std", "CMTime", "CMBase"] }
@@ -77,15 +77,38 @@ objc2-web-kit = { version = "0.3.2", default-features = false, features = ["std"
 
 [features]
 test-build = []
+attached-harness = ["gpui_platform/x11"]
 
 [dev-dependencies]
 tempfile = "3"
 ardia-state = { workspace = true, features = ["test-hooks"] }
+gpui = { workspace = true, features = ["test-support"] }
+gpui_platform = { workspace = true, features = ["test-support"] }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+libsqlite3-sys = { version = "0.36", features = ["bundled"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+oo7 = { git = "https://github.com/zed-industries/oo7", rev = "731c1215edb6905876c6137ab300428c7b8d7c13", version = "0.6", default-features = false, features = ["async-std", "native_crypto"] }
+async-io = "2"
+futures-lite = "2"
+
+[target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
+raw-window-handle = "0.6"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_Storage_FileSystem"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_IO", "Win32_System_Ioctl", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+raw-window-handle = "0.6"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+raw-window-handle = "0.6"
+x11rb = { version = "0.13.1", features = ["allow-unsafe-code", "xtest"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
-gpui = { workspace = true, features = ["test-support"] }
 gpui_macos = { workspace = true, features = ["font-kit"] }
-gpui_platform = { workspace = true, features = ["test-support"] }
 
 [[test]]
 name = "applescript_main_thread"
@@ -120,6 +143,11 @@ harness = false
 [[test]]
 name = "native_windows"
 path = "tests/native_windows.rs"
+harness = false
+
+[[test]]
+name = "refusal_dialog_attached"
+path = "tests/refusal_dialog_attached.rs"
 harness = false
 
 [lints]

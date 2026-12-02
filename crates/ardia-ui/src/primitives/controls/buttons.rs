@@ -126,6 +126,13 @@ fn interactive(
     (element, interaction)
 }
 
+fn block_disabled_mouse(element: Stateful<Div>, enabled: bool) -> Stateful<Div> {
+    element.when(!enabled, |this| {
+        this.on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+    })
+}
+
 fn clicks(
     element: Stateful<Div>,
     handler: Option<ClickHandler>,
@@ -162,6 +169,7 @@ pub struct IconButton {
     on_click: Option<ClickHandler>,
     on_context_menu: Option<ClickHandler>,
     symbol: Option<(Arc<dyn crate::host::UiHost>, SharedString)>,
+    symbol_name: Option<SharedString>,
     weight: SymbolWeight,
     centres_ink: bool,
 }
@@ -187,6 +195,7 @@ impl IconButton {
             on_click: None,
             on_context_menu: None,
             symbol: None,
+            symbol_name: None,
             weight: SymbolWeight::Regular,
             centres_ink: false,
         }
@@ -198,6 +207,11 @@ impl IconButton {
         name: impl Into<SharedString>,
     ) -> Self {
         self.symbol = Some((host, name.into()));
+        self
+    }
+
+    pub fn symbol_name(mut self, name: impl Into<SharedString>) -> Self {
+        self.symbol_name = Some(name.into());
         self
     }
 
@@ -323,7 +337,8 @@ impl RenderOnce for IconButton {
         let label = self
             .label
             .or_else(|| self.tip.as_ref().map(|(text, _)| text.clone()));
-        clicks(element, self.on_click.filter(|_| enabled), label)
+        let handler = self.on_click.filter(|_| enabled);
+        block_disabled_mouse(clicks(element, handler, label), enabled)
             .aria_disabled(!enabled)
             .relative()
             .flex_none()
@@ -358,7 +373,13 @@ impl RenderOnce for IconButton {
                     ink,
                 ),
                 None => {
-                    let glyph = icon(self.icon, self.glyph, ink).weight(self.weight);
+                    let glyph = match self.symbol_name {
+                        Some(name) => {
+                            crate::primitives::icons::symbol_icon(name, self.icon, self.glyph, ink)
+                        }
+                        None => icon(self.icon, self.glyph, ink),
+                    }
+                    .weight(self.weight);
                     if self.centres_ink {
                         glyph.centres_ink().into_any_element()
                     } else {
@@ -551,10 +572,13 @@ impl RenderOnce for TextButton {
             .whitespace_nowrap()
             .when(underline, |this| this.underline())
             .child(div().relative().child(self.title.clone()));
-        clicks(element, self.on_click.filter(|_| enabled), Some(self.title))
-            .aria_disabled(!enabled)
-            .flex_none()
-            .child(press_scaled(body, shown.scale))
+        block_disabled_mouse(
+            clicks(element, self.on_click.filter(|_| enabled), Some(self.title)),
+            enabled,
+        )
+        .aria_disabled(!enabled)
+        .flex_none()
+        .child(press_scaled(body, shown.scale))
     }
 }
 
@@ -768,11 +792,14 @@ impl RenderOnce for PillButton {
                 }
             })
             .child(div().relative().child(self.title.clone()));
-        clicks(element, self.on_click.filter(|_| enabled), Some(self.title))
-            .aria_disabled(!enabled)
-            .flex_none()
-            .when(!enabled, |this| this.opacity(DISABLED_OPACITY))
-            .child(press_scaled(body, shown.scale))
+        block_disabled_mouse(
+            clicks(element, self.on_click.filter(|_| enabled), Some(self.title)),
+            enabled,
+        )
+        .aria_disabled(!enabled)
+        .flex_none()
+        .when(!enabled, |this| this.opacity(DISABLED_OPACITY))
+        .child(press_scaled(body, shown.scale))
     }
 }
 
@@ -845,10 +872,13 @@ impl RenderOnce for StepperButton {
             p.control_hover
         };
         let tip = self.tip;
-        clicks(
-            element,
-            self.on_click.filter(|_| enabled),
-            Some(tip.clone()),
+        block_disabled_mouse(
+            clicks(
+                element,
+                self.on_click.filter(|_| enabled),
+                Some(tip.clone()),
+            ),
+            enabled,
         )
         .aria_disabled(!enabled)
         .relative()
@@ -1213,10 +1243,13 @@ pub fn spinner(side: f32, color: Hsla) -> impl IntoElement {
         .flex_none()
         .size(px(side))
         .text_color(color)
-        .with_timed_transformation(TimedTransformation::rotation(
-            Duration::from_millis(ardia_theme::motion::SPINNER_PERIOD_MS),
-            Transformation::default(),
-        ))
+        .with_timed_transformation(
+            TimedTransformation::rotation(
+                Duration::from_millis(ardia_theme::motion::SPINNER_PERIOD_MS),
+                Transformation::default(),
+            )
+            .with_max_fps(30.0),
+        )
 }
 
 pub fn progress_ring(side: f32, fraction: f32, track: Hsla, color: Hsla) -> impl IntoElement {
@@ -1334,6 +1367,7 @@ pub struct PushButton {
     glyph: Option<Icon>,
     height: f32,
     disabled: bool,
+    handles_keyboard: bool,
     p: Palette,
     on_click: Option<ClickHandler>,
 }
@@ -1347,6 +1381,7 @@ impl PushButton {
             glyph: None,
             height: PUSH_HEIGHT,
             disabled: false,
+            handles_keyboard: true,
             p: *p,
             on_click: None,
         }
@@ -1372,6 +1407,11 @@ impl PushButton {
         self
     }
 
+    pub(crate) fn keyboard_managed_by_parent(mut self) -> Self {
+        self.handles_keyboard = false;
+        self
+    }
+
     pub fn on_click(
         mut self,
         handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -1388,6 +1428,10 @@ impl RenderOnce for PushButton {
         let look = push_look(&self.p, kind);
         let link = kind == ButtonKind::Link;
         let swaps = look.border;
+        let focus = self
+            .handles_keyboard
+            .then(|| keyboard_focus(&self.id, enabled, window, cx));
+        let ring = focus.as_ref().is_some_and(|focus| focus.is_focused(window));
         let (element, shown) = interactive(
             self.id,
             enabled.then_some(CONTROL_PRESS_SCALE),
@@ -1446,12 +1490,81 @@ impl RenderOnce for PushButton {
             .when(look.border, |this| {
                 this.child(border_layer(self.p.control_border, BORDER_WIDTH, corner))
             });
-        clicks(element, self.on_click.filter(|_| enabled), Some(self.label))
+        let on_click = self
+            .on_click
+            .filter(|_| enabled)
+            .map(|press| -> ClickHandler {
+                Rc::new(move |event, window, cx| {
+                    if matches!(event, ClickEvent::Keyboard(_)) {
+                        ardia_telemetry::counts::count("sheet_button_key_presses");
+                    }
+                    press(event, window, cx);
+                })
+            });
+        block_disabled_mouse(clicks(element, on_click, Some(self.label)), enabled)
+            .when_some(focus, |this, focus| {
+                this.track_focus(&focus)
+                    .on_key_down(|event: &gpui::KeyDownEvent, _, cx| {
+                        if presses_focused_button(&event.keystroke) {
+                            cx.stop_propagation();
+                        }
+                    })
+            })
             .aria_disabled(!enabled)
             .flex_none()
+            .relative()
             .when(!enabled, |this| this.opacity(DISABLED_OPACITY))
             .child(press_scaled(body, shown.scale))
+            .when(ring, |this| {
+                this.child(focus_ring(self.p.form_accent, corner, link))
+            })
     }
+}
+
+pub const FOCUS_RING_WIDTH: f32 = 3.0;
+pub const FOCUS_RING_ALPHA: f32 = 0.5;
+
+pub(crate) fn keyboard_focus(
+    id: &ElementId,
+    enabled: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> gpui::FocusHandle {
+    let key = ElementId::NamedChild(Arc::new(id.clone()), "keyboard-focus".into());
+    window
+        .use_keyed_state(key, cx, |_, cx| cx.focus_handle())
+        .read(cx)
+        .clone()
+        .tab_stop(enabled)
+}
+
+pub fn presses_focused_button(keystroke: &gpui::Keystroke) -> bool {
+    matches!(keystroke.key.as_str(), "space" | "enter") && !keystroke.modifiers.modified()
+}
+
+pub(crate) fn keyboard_only(element: Stateful<Div>, focus: &gpui::FocusHandle) -> Stateful<Div> {
+    element
+        .track_focus(focus)
+        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+        .on_key_down(|event: &gpui::KeyDownEvent, _, cx| {
+            if presses_focused_button(&event.keystroke) {
+                cx.stop_propagation();
+            }
+        })
+}
+
+pub(crate) fn focus_ring(accent: Hsla, corner: f32, link: bool) -> Div {
+    let outset = if link { 0.0 } else { FOCUS_RING_WIDTH };
+    div()
+        .debug_selector(|| "focus-ring".into())
+        .absolute()
+        .top(px(-outset))
+        .left(px(-outset))
+        .right(px(-outset))
+        .bottom(px(-outset))
+        .rounded(px(corner + outset))
+        .border(px(FOCUS_RING_WIDTH))
+        .border_color(accent.opacity(FOCUS_RING_ALPHA))
 }
 
 pub const KEY_CAP_HEIGHT: f32 = 24.0;

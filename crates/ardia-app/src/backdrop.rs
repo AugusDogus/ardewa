@@ -54,10 +54,10 @@ impl BackdropSource {
         let decoded = match self {
             BackdropSource::Encoded(image) => match image.format {
                 ImageFormat::Svg => crate::favicons::svg_raster(&image.bytes, 64)?,
-                _ => image::load_from_memory(&image.bytes).ok()?.to_rgba8(),
+                _ => ardia_ui::primitives::web_image::thumbnail(&image.bytes, MAX_SOURCE_SIDE)?,
             },
             BackdropSource::Site(site, dark) => {
-                image::load_from_memory(site.bytes(*dark)).ok()?.to_rgba8()
+                ardia_ui::primitives::web_image::thumbnail(site.bytes(*dark), MAX_SOURCE_SIDE)?
             }
         };
         let (width, height) = decoded.dimensions();
@@ -107,6 +107,7 @@ impl BackdropKey {
 pub struct BackdropCache {
     ready: HashMap<BackdropKey, Arc<Image>>,
     pending: HashSet<BackdropKey>,
+    failed: HashSet<BackdropKey>,
 }
 
 impl BackdropCache {
@@ -115,16 +116,28 @@ impl BackdropCache {
     }
 
     pub fn begin(&mut self, key: BackdropKey) -> bool {
-        !self.ready.contains_key(&key) && self.pending.insert(key)
+        !self.ready.contains_key(&key) && !self.failed.contains(&key) && self.pending.insert(key)
+    }
+
+    pub fn abandon(&mut self, key: BackdropKey) {
+        self.pending.remove(&key);
     }
 
     pub fn finish(&mut self, key: BackdropKey, image: Option<Arc<Image>>) {
         self.pending.remove(&key);
-        if let Some(image) = image {
-            if self.ready.len() >= MAX_BACKDROPS {
-                self.ready.clear();
+        match image {
+            Some(image) => {
+                if self.ready.len() >= MAX_BACKDROPS {
+                    self.ready.clear();
+                }
+                self.ready.insert(key, image);
             }
-            self.ready.insert(key, image);
+            None => {
+                if self.failed.len() >= MAX_BACKDROPS {
+                    self.failed.clear();
+                }
+                self.failed.insert(key);
+            }
         }
     }
 }
@@ -441,13 +454,17 @@ impl AppCoordinator {
             });
         if let Err(problem) = spawned {
             log::debug!("the pinned backdrop wasn't drawn: {problem}");
-            self.bridge.lock().backdrops.finish(key, None);
+            self.bridge.lock().backdrops.abandon(key);
         }
         None
     }
 
     fn backdrop_ready(&self, key: BackdropKey, image: Option<Arc<Image>>) {
+        let drawn = image.is_some();
         self.bridge.lock().backdrops.finish(key, image);
+        if !drawn {
+            return;
+        }
         for window in self.store.snapshot().window_order.iter() {
             self.touch(window.clone());
         }
@@ -613,6 +630,27 @@ mod tests {
         assert!(Arc::ptr_eq(&first, &again));
         let decoded = image::load_from_memory(&first.bytes).unwrap();
         assert_eq!((decoded.width(), decoded.height()), (132, 80));
+    }
+
+    #[test]
+    fn a_favicon_past_the_icon_budget_makes_no_backdrop() {
+        let mut wide = Cursor::new(Vec::new());
+        RgbaImage::from_pixel(4097, 1, Rgba([255, 0, 0, 255]))
+            .write_to(&mut wide, image::ImageFormat::Png)
+            .unwrap();
+        let source = BackdropSource::Encoded(Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            wide.into_inner(),
+        )));
+        assert!(source.raster().is_none());
+        let key = BackdropKey::new(&source, &look(true));
+        let mut cache = BackdropCache::default();
+        assert!(cache.begin(key));
+        cache.finish(key, None);
+        assert!(
+            !cache.begin(key),
+            "a backdrop that couldn't be drawn isn't tried again on every redraw"
+        );
     }
 
     #[test]

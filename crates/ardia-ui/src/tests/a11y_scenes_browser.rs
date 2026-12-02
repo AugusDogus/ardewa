@@ -19,7 +19,12 @@ use crate::{OpenWindowTarget, UiHost, open_browser_window};
 
 const NOTES: &str = "notes";
 
-fn press(cx: &mut TestAppContext, window: AnyWindowHandle, role: Role, label: &str) -> bool {
+pub(super) fn press(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    role: Role,
+    label: &str,
+) -> bool {
     window
         .update(cx, |_, window, _| window.activate_a11y_for_tests())
         .expect("the window is open");

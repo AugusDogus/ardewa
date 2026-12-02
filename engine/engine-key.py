@@ -16,6 +16,7 @@ ROOTS = ('engine', 'apps/browser/assets/offline-game', 'apps/browser/assets/offl
 TOOLING_PREFIXES = ('engine/engine-key.', 'engine/patches/build/tests/')
 TOOLING_PATHSPECS = (':(exclude,glob)engine/engine-key.*', ':(exclude)engine/patches/build/tests')
 SERIES = 'engine/patches/series'
+TEST_PATHS = 'engine/engine-key.test-paths'
 PATCH_DIR = 'engine/patches'
 COPIES = 'copies.tsv'
 UNITS = ('.c', '.cc', '.cpp', '.m', '.mm')
@@ -54,6 +55,28 @@ def under(path, prefix):
 
 def in_roots(path):
     return any(under(path, root) for root in ROOTS)
+
+
+def glob_matches(pattern, path):
+    parts, names = pattern.split('/'), path.split('/')
+    if parts[-1] == '**':
+        return len(names) > len(parts) - 1 and all(fnmatch.fnmatchcase(name, part) for part, name in zip(parts[:-1], names))
+    return len(parts) == len(names) and all(fnmatch.fnmatchcase(name, part) for part, name in zip(parts, names))
+
+
+def test_paths(tree):
+    text = tree.read(TEST_PATHS)
+    if text is None:
+        return ()
+    patterns = tuple(line.strip() for line in text.decode('utf-8', 'replace').splitlines() if line.strip())
+    bad = [pattern for pattern in patterns if not safe_relative(pattern) or '**' in pattern.split('/')[:-1]]
+    if bad:
+        raise Problem(f'{TEST_PATHS}: {", ".join(bad)} is not a relative path pattern with ** only at its end')
+    return patterns
+
+
+def test_only(patterns, path):
+    return any(glob_matches(pattern, path) for pattern in patterns)
 
 
 def git(*args, check=True):
@@ -411,8 +434,11 @@ class Plan:
             raise Problem(f'a layer copies {", ".join(sorted(set(missing)))}, which is not there')
         self.foreign_units = foreign_units(tree, platform)
         self.lent = set(self.borrowed)
+        self.test_paths = test_paths(tree)
 
     def counts(self, path):
+        if test_only(self.test_paths, path):
+            return False
         if path in self.lent:
             return True
         if not in_roots(path) or path.startswith(TOOLING_PREFIXES) or path == SERIES:
@@ -532,6 +558,7 @@ class WinPlan:
             raise Problem(f'{rev} has no {WIN_ROOT}')
         data, origin, first = win_declarations(tree, rev)
         self.trees = tuple(data['trees'])
+        self.test_paths = test_paths(tree)
         self.series = (data['series'], data['series_win'])
         tree.load(sorted({*data['trees'], *data['files'], *data['resource_lists'], *self.series, data['win_patches']}))
         modes = tree.entries if isinstance(tree.entries, dict) else {}
@@ -582,11 +609,14 @@ class WinPlan:
             return False
         if path in self.listed:
             return True
+        if test_only(self.test_paths, path):
+            return False
         return any(under(path, tree) for tree in self.trees) and not any(under(path, out) for out in self.excluded)
 
     def pathspecs(self):
         specs = list(self.trees) + list(self.series)
         specs += sorted(path for path in self.listed if not any(under(path, tree) for tree in self.trees))
+        specs += [f':(exclude,glob){pattern}' for pattern in self.test_paths]
         return specs + [f':(exclude){path}' for path in self.excluded]
 
 
@@ -629,6 +659,7 @@ def paths(platform):
     for layer in sorted(plan.skipped_layers):
         specs += [f':(exclude){path}' for path in layer_excludes(tree, layer, plan.lent)]
     specs += [f':(exclude){path}' for path in sorted(plan.foreign_units - plan.lent)]
+    specs += [f':(exclude,glob){pattern}' for pattern in plan.test_paths]
     return specs
 
 

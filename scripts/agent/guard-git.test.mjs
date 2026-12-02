@@ -336,6 +336,16 @@ test("a Rust push without a recorded checks run is blocked in every push form", 
   }
 });
 
+test("touched Clippy scopes the pre-push check while workspace Clippy covers all crates", () => {
+  const { tree } = rustFixture();
+  commitFile(tree, "crates/ardia-ui/src/lib.rs", "pub fn more() {}\n");
+  const log = join(tree, "cargo.log");
+  assert.equal(checks(tree, ["--touched", "clippy"], { log }).status, 0);
+  assert.match(readFileSync(log, "utf8"), /^cargo clippy --locked --no-deps -p ardia-ui --all-targets --/m);
+  assert.equal(checks(tree, ["clippy"], { log }).status, 0);
+  assert.match(readFileSync(log, "utf8"), /cargo clippy .* -p ardia-state .* -p ardia-ui /);
+});
+
 test("the block names the command to run", () => {
   const { tree } = rustFixture();
   commitFile(tree, "crates/ardia-ui/src/lib.rs", "pub fn more() {}\n");
@@ -647,6 +657,8 @@ test("a passing Agent check run on CI lets the push through only for the Rust ch
   assert.equal(pushWithGh(fixture), "blocked", "a workflow taken from a branch, not main");
   ciRun(fixture, pushed, { steps: "fmt test" });
   assert.equal(pushWithGh(fixture), "blocked", "a run without clippy");
+  ciRun(fixture, pushed, { steps: "lint" });
+  assert.equal(pushWithGh(fixture), "blocked", "a lint-only run");
   const passing = ciRun(fixture, pushed);
   assert.equal(pushWithGh(fixture), "allowed");
   assert.match(ghCalls(fixture), new RegExp(`actions/runs/${passing}`));
@@ -657,12 +669,14 @@ test("a passing Agent check run in this Mac's shared CI status cache counts with
   mkdirSync(join(fixture.base, "gh"), { recursive: true });
   commitFile(fixture.tree, "crates/ardia-ui/src/lib.rs", "pub fn from_the_shared_cache() {}\n");
   const pushed = rustGit(fixture.tree, "rev-parse", "HEAD");
-  const cache = join(fixture.base, "ci-cache", "ardia-browser--ardia");
+  const cache = join(fixture.base, "ci-cache", "ardia-browser--ardia@0123456789ab");
+  const olderCode = join(fixture.base, "ci-cache", "ardia-browser--ardia");
   mkdirSync(cache, { recursive: true });
+  mkdirSync(olderCode, { recursive: true });
   writeFileSync(ciRecordOf(fixture.tree), "run 4242\n");
   const title = `agent-check ${pushed} slottest-1-2: scripts/gpui-checks.sh --crates all fmt clippy test schema`;
-  const cached = (conclusion, status = "completed", age = 0) =>
-    writeFileSync(join(cache, "status.json"), JSON.stringify({ repo: "ardia-browser/ardia", runs: { 4242: { id: 4242, path: ".github/workflows/agent-check.yml", event: "workflow_dispatch", status, conclusion, head_branch: "main", display_title: title, fetched_at: Date.now() / 1000 - age } } }));
+  const cached = (conclusion, status = "completed", age = 0, folder = cache) =>
+    writeFileSync(join(folder, "status.json"), JSON.stringify({ repo: "ardia-browser/ardia", runs: { 4242: { id: 4242, path: ".github/workflows/agent-check.yml", event: "workflow_dispatch", status, conclusion, head_branch: "main", display_title: title, fetched_at: Date.now() / 1000 - age } } }));
   cached(null, "in_progress");
   assert.equal(pushWithGh(fixture), "blocked", "a run still going doesn't count");
   cached("failure");
@@ -677,6 +691,22 @@ test("a passing Agent check run in this Mac's shared CI status cache counts with
   const before = ghCalls(fixture).length;
   assert.equal(pushWithGh(fixture), "allowed");
   assert.doesNotMatch(ghCalls(fixture).slice(before), /4242|graphql/, "confirmed from the shared cache, with no GitHub call");
+  cached(null, "in_progress", 60, olderCode);
+  const beforeTwo = ghCalls(fixture).length;
+  assert.equal(pushWithGh(fixture), "allowed", "a stale record from a poller running other code doesn't hide the fresher one");
+  assert.doesNotMatch(ghCalls(fixture).slice(beforeTwo), /4242|graphql/);
+  rmSync(cache, { recursive: true, force: true });
+  cached("success", "completed", 0, olderCode);
+  const beforeOlder = ghCalls(fixture).length;
+  assert.equal(pushWithGh(fixture), "allowed", "a cache kept by a poller from other code still counts");
+  assert.doesNotMatch(ghCalls(fixture).slice(beforeOlder), /4242|graphql/);
+  const record = (folder, conclusion, updatedAt, age) => {
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(join(folder, "status.json"), JSON.stringify({ repo: "ardia-browser/ardia", runs: { 4242: { id: 4242, path: ".github/workflows/agent-check.yml", event: "workflow_dispatch", status: "completed", conclusion, head_branch: "main", display_title: title, updated_at: updatedAt, fetched_at: Date.now() / 1000 - age } } }));
+  };
+  record(cache, "failure", "2026-11-30T12:00:40Z", 30);
+  record(olderCode, "success", "2026-11-30T12:00:10Z", 10);
+  assert.equal(pushWithGh(fixture), "blocked", "a rerun's newer failure wins over an earlier success a poller wrote later");
 });
 
 function guardOutput(command) {
@@ -918,16 +948,16 @@ const meadow = join(root, "meadow");
 const meadowTree = join(meadow, "tree");
 const meadowOrigin = join(meadow, "origin.git");
 const meadowScene = "apps/site/src/scripts/meadow/scene.ts";
-const meadowCopy = "packages/shaders/ios/Meadow/index.html";
+const meadowCopy = "packages/shaders/assets/meadow/index.html";
 const fakeMeadow = `import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 if (process.env.FAKE_MEADOW_LOG) appendFileSync(process.env.FAKE_MEADOW_LOG, process.cwd() + "\\n");
 const scene = readFileSync("${meadowScene}", "utf8");
 let copy = null;
 try { copy = readFileSync("${meadowCopy}", "utf8"); } catch {}
 if (process.argv.includes("--check")) {
-  if (copy !== scene) { console.error("packages/shaders/ios/Meadow is out of date (index.html): run node packages/shaders/scripts/meadow.mjs"); process.exit(1); }
+  if (copy !== scene) { console.error("packages/shaders/assets/meadow is out of date (index.html): run node packages/shaders/scripts/meadow.mjs"); process.exit(1); }
 } else {
-  mkdirSync("packages/shaders/ios/Meadow", { recursive: true });
+  mkdirSync("packages/shaders/assets/meadow", { recursive: true });
   writeFileSync("${meadowCopy}", scene);
 }
 `;
@@ -969,7 +999,7 @@ test("a push that changes the site's meadow without regenerating its copies is r
   }
   const { message } = meadowVerdict();
   assert.equal(message.trim().split("\n").length, 1);
-  assert.match(message, /packages\/shaders\/ios\/Meadow and packages\/shaders\/windows\/meadow\/page\.ts/);
+  assert.match(message, /packages\/shaders\/assets\/meadow and packages\/shaders\/windows\/meadow\/page\.ts/);
   assert.match(message, /apps\/site\/src\/scripts\/meadow\/scene\.ts/);
   assert.match(message, /`node packages\/shaders\/scripts\/meadow\.mjs`/);
 });
@@ -1292,6 +1322,100 @@ test("the conventions baseline is judged by the checker of the same revision", (
 });
 
 
+test("a lock take chained with anything but && is blocked, for every lock", () => {
+  for (const command of [
+    "scripts/agent/locked pointer --take bb3; open -g -n /tmp/Ardia.app",
+    "scripts/agent/locked pointer --take bb3 --wait 60 || true; cua-driver click 10 10",
+    "scripts/agent/locked pointer --take bb3\ncua-driver click 10 10",
+    "scripts/agent/locked pointer --take bb3 | tee take.log; cua-driver click 10 10",
+    "scripts/agent/locked pointer --take bb3 & cua-driver click 10 10",
+    "AC_LOCK_ROOT=/tmp/x locked chromium --take bb3; autoninja -C out/Default",
+    "cd /tmp && scripts/agent/locked xcodebuild --take bb3 --ttl 30; xcodebuild build",
+    "if true; then scripts/agent/locked pointer --take bb3; open -g -n /tmp/Ardia.app; fi",
+    'echo "$(scripts/agent/locked pointer --take bb3; open -g -n /tmp/Ardia.app)"',
+    "result=$(scripts/agent/locked pointer --take bb3; drive)",
+    "! scripts/agent/locked pointer --take bb3; drive",
+    "env AC_LOCKED_AS=bb3 scripts/agent/locked pointer --take bb3; drive",
+    "bash -c 'scripts/agent/locked pointer --take bb3; drive'",
+    "env bash -c 'scripts/agent/locked pointer --take bb3; drive'",
+    "nice -n 5 bash -o pipefail -lc 'scripts/agent/locked pointer --take bb3; drive'",
+    "if scripts/agent/locked pointer --take bb3; then drive; fi",
+    "if\n  scripts/agent/locked pointer --take bb3\nthen\n  drive\nfi",
+    "until scripts/agent/locked pointer --take bb3 --wait 30; do echo waiting; done",
+    "result=$(scripts/agent/locked pointer --take bb3); drive",
+    "bash --noprofile -c 'scripts/agent/locked pointer --take bb3; drive'",
+    "printf '%s\\n' locked pointer --take bb3; echo done",
+    "echo 'locked pointer --take bb3; drive'",
+    "bash /dev/null -c 'scripts/agent/locked pointer --take bb3; drive'",
+    'scripts/agent/locked "pointer" --take bb3; drive',
+    "scripts/agent/locked 'pointer' --take bb3; drive",
+    "scripts/agent/locked pointer \\\n  --take bb3; drive",
+    'echo "$(scripts/agent/locked pointer --take bb3)" && drive',
+    "$(scripts/agent/locked pointer --take bb3) drive",
+    'echo "$(scripts/agent/locked pointer --take bb3)" "$(drive)"',
+    "(scripts/agent/locked pointer --take bb3); drive",
+    "scripts/agent/locked pointer 2>/dev/null --take bb3; drive",
+    'scripts/agent/locked pointer --take bb3 >"take && log"; drive',
+    "! (scripts/agent/locked pointer --take bb3) && drive",
+    "! scripts/agent/locked pointer --take bb3 && drive",
+    ': >"$(scripts/agent/locked pointer --take bb3; drive)"',
+    "cat <(scripts/agent/locked pointer --take bb3) && drive",
+    "export result=$(scripts/agent/locked pointer --take bb3) && drive",
+    "local result=$(scripts/agent/locked pointer --take bb3) && drive",
+    'lock=pointer; scripts/agent/locked "$lock" --take bb3; drive',
+    "scripts/agent/locked ${LOCK} --take bb3; drive",
+    "! true | scripts/agent/locked pointer --take bb3 && drive",
+    "{ scripts/agent/locked pointer --take bb3; drive; }",
+    "scripts/agent/locked pointer --take bb3; # note\ndrive",
+    "tee >(scripts/agent/locked pointer --take bb3) < log && drive",
+    "cat < `scripts/agent/locked pointer --take bb3; drive`",
+    "scripts/agent/locked pointer --take bb3\\ #note; drive",
+    "scripts/agent/locked pointer --take bb3\\\t#note; drive",
+    "scripts/agent/locked pointer --take bb3\\\n#note; drive",
+  ]) {
+    assert.equal(verdict(command), "blocked", command);
+  }
+});
+
+test("a gated take, a take on its own and the single-command form all run", () => {
+  for (const command of [
+    "scripts/agent/locked pointer --take bb3 && { open -g -n /tmp/Ardia.app; cua-driver click 10 10; }",
+    "scripts/agent/locked pointer --take bb3 --wait 60 && cua-driver click 10 10; scripts/agent/locked pointer --release bb3",
+    "scripts/agent/locked pointer --take bb3",
+    "scripts/agent/locked pointer --take bb3;",
+    "scripts/agent/locked pointer -- cua-driver click 10 10; echo done",
+    "scripts/agent/locked pointer --release bb3; echo released",
+    "scripts/agent/locked pointer -- printf '%s\\n' --take; echo done",
+    'echo "$(scripts/agent/locked pointer --take bb3 && drive)"',
+    "result=$(scripts/agent/locked pointer --take bb3)",
+    "result=$(scripts/agent/locked pointer --take bb3) && drive",
+    'result="$(scripts/agent/locked pointer --take bb3)" && drive',
+    "A=1 result=$(scripts/agent/locked pointer --take bb3) && drive",
+    'scripts/agent/locked pointer --take "bb3" && drive',
+    "scripts/agent/locked pointer --take bb3 > take.log",
+    "scripts/agent/locked pointer --take bb3 > take.log 2>&1 && drive",
+    'echo "$(scripts/agent/locked pointer --take bb3)"',
+    "(scripts/agent/locked pointer --take bb3) && drive",
+    "(scripts/agent/locked pointer --take bb3 --wait 60)",
+    "scripts/agent/locked pointer --take bb3 # note",
+    "scripts/agent/locked pointer --take bb3\\\\ # note; drive",
+    "scripts/agent/locked pointer --take bb3\\ #note && drive",
+    "{ scripts/agent/locked pointer --take bb3; }",
+    "{ scripts/agent/locked pointer --take bb3; } && drive",
+    'lock=pointer; scripts/agent/locked "$lock" --take bb3 && drive',
+    "scripts/agent/locked pointer 2>/dev/null --take bb3 && drive",
+    'scripts/agent/locked pointer --take bb3 >"take log" && drive',
+    "grep -n -- --take scripts/agent/locked; echo done",
+  ]) {
+    assert.equal(verdict(command), "allowed", command);
+  }
+  const message = spawnSync("python3", [guardOf(shared)], {
+    input: JSON.stringify({ tool_input: { command: "scripts/agent/locked pointer --take bb3; drive" }, cwd: shared }),
+    encoding: "utf8",
+  }).stderr;
+  assert.match(message, /`locked pointer --take` is followed by `;`.*scripts\/agent\/locked pointer \[--as WHO\] -- <command>/);
+});
+
 function fixtureWithNewerChecksOnMain() {
   const fixture = rustFixture();
   const { base, tree } = fixture;
@@ -1534,5 +1658,250 @@ test("a deletion never stands in for a checked empty file, or the other way roun
   rustGit(tree, "commit", "-q", "-m", "branch deletes it instead");
   mainMovesOn(fixture, "deletion_main");
   rustGit(tree, "merge", "-q", "--no-edit", "origin/main");
+  assert.equal(push(tree), "blocked");
+});
+
+function stackedFixture() {
+  const fixture = rustFixture();
+  const { base, tree } = fixture;
+  rustGit(tree, "switch", "-q", "-c", "stack-base", "origin/main");
+  commitFile(tree, "crates/ardia-state/src/lib.rs", "pub fn base_change() {}\n");
+  passingChecks(tree);
+  return { ...fixture, layer: join(base, "layer") };
+}
+
+function pushBase(fixture, extraEnv = {}) {
+  assert.equal(push(fixture.tree, "git push -u origin stack-base", { extraEnv }), "allowed");
+  rustGit(fixture.tree, "push", "-q", "-u", "origin", "stack-base");
+}
+
+function startLayer(fixture, stackedOn = "stack-base") {
+  rustGit(fixture.tree, "worktree", "add", "-q", "-b", "layer", fixture.layer, "origin/stack-base");
+  if (stackedOn) rustGit(fixture.layer, "config", "branch.layer.ardiaBase", stackedOn);
+  commitFile(fixture.layer, "crates/ardia-ui/src/lib.rs", "pub fn layer_change() {}\n");
+}
+
+const recordedBase = (directory) => readFileSync(markerOf(directory), "utf8").match(/^base (\S+)$/m)[1];
+
+function prePushStatus(directory, localRef) {
+  const head = rustGit(directory, "rev-parse", "HEAD");
+  return spawnSync("python3", [guardOf(shared), "--pre-push", "origin"], {
+    cwd: directory,
+    input: `${localRef} ${head} refs/heads/layer ${"0".repeat(40)}\n`,
+    encoding: "utf8",
+    env: quietEnv(),
+  }).status;
+}
+
+test("a stacked branch is measured against its base branch once the base tip's run is recorded", () => {
+  const fixture = stackedFixture();
+  const { tree, layer } = fixture;
+  pushBase(fixture);
+  startLayer(fixture);
+  const result = passingChecks(layer);
+  assert.match(result.stdout, /touched crates: ardia-ui\n/);
+  assert.match(result.stderr, /measuring against origin\/stack-base/);
+  assert.equal(recordedBase(layer), rustGit(layer, "rev-parse", "origin/stack-base"));
+  assert.equal(push(layer), "allowed", blockMessage(layer));
+  commitFile(tree, "crates/ardia-state/src/lib.rs", "pub fn base_moves_on() {}\n");
+  passingChecks(tree);
+  pushBase(fixture);
+  rustGit(layer, "fetch", "-q", "origin");
+  rustGit(layer, "merge", "-q", "--no-edit", "origin/stack-base");
+  assert.equal(push(layer), "allowed", blockMessage(layer));
+  assert.equal(push(layer, "git push origin layer:refs/heads/layer"), "allowed");
+  assert.equal(prePushStatus(layer, "refs/heads/layer"), 0);
+  assert.equal(prePushStatus(layer, rustGit(layer, "rev-parse", "HEAD")), 1);
+  commitFile(layer, "crates/ardia-ui/src/lib.rs", "pub fn layer_follow_up() {}\n");
+  assert.equal(push(layer), "blocked");
+  const message = blockMessage(layer);
+  assert.match(message, /merge base with origin\/stack-base \(this branch's stacked base\) \(crates\/ardia-ui\/src\/lib\.rs\)/);
+  assert.doesNotMatch(message, /ardia-state/);
+  passingChecks(layer);
+  assert.equal(push(layer), "allowed", blockMessage(layer));
+  rustGit(layer, "config", "--unset", "branch.layer.ardiaBase");
+  assert.equal(push(layer), "blocked");
+  assert.match(blockMessage(layer), /git config branch\.layer\.ardiaBase <base branch>/);
+});
+
+test("a stacked base missing from origin falls back to origin/main and says why", () => {
+  const fixture = stackedFixture();
+  const { layer } = fixture;
+  pushBase(fixture);
+  startLayer(fixture, "gone");
+  assert.equal(push(layer), "blocked");
+  const message = blockMessage(layer);
+  assert.match(message, /merge base with origin\/main \(/);
+  assert.match(message, /measured against origin\/main because branch\.layer\.ardiaBase names gone, but origin\/gone does not exist here/);
+  assert.match(message, /crates\/ardia-state\/src\/lib\.rs/);
+  const result = passingChecks(layer);
+  assert.match(result.stderr, /origin\/gone does not exist/);
+  assert.match(result.stdout, /touched crates: ardia-state ardia-ui\n/);
+  assert.equal(push(layer), "allowed", blockMessage(layer));
+});
+
+test("a stacked base whose tip has no run recorded here falls back to origin/main", () => {
+  const fixture = stackedFixture();
+  const { tree, layer } = fixture;
+  rustGit(tree, "push", "-q", "-u", "origin", "stack-base");
+  rustGit(tree, "fetch", "-q", "origin");
+  startLayer(fixture);
+  assert.equal(push(layer), "blocked");
+  assert.match(blockMessage(layer), /origin\/stack-base at [0-9a-f]{10}, where this commit meets it, has no passing gpui-checks run this Mac can confirm/);
+  commitFile(tree, "crates/ardia-state/src/lib.rs", "pub fn skipped_base() {}\n");
+  pushBase(fixture, { ARDIA_SKIP_PUSH_CHECKS: "1" });
+  rustGit(layer, "fetch", "-q", "origin");
+  rustGit(layer, "merge", "-q", "--no-edit", "origin/stack-base");
+  const result = passingChecks(layer);
+  assert.match(result.stderr, /measuring against origin\/main: .*has no passing gpui-checks run/);
+  assert.match(result.stdout, /touched crates: ardia-state ardia-ui\n/);
+  assert.equal(recordedBase(layer), rustGit(layer, "merge-base", "origin/main", "HEAD"));
+  assert.equal(push(layer), "allowed", blockMessage(layer));
+});
+
+test("a plain branch built on another branch is still measured against origin/main", () => {
+  const fixture = stackedFixture();
+  const { layer } = fixture;
+  pushBase(fixture);
+  startLayer(fixture, null);
+  passingChecks(layer, ["--crates", "ardia-ui", "fmt", "clippy", "test"]);
+  assert.equal(push(layer), "blocked");
+  const message = blockMessage(layer);
+  assert.match(message, /merge base with origin\/main \(/);
+  assert.match(message, /git config branch\.layer\.ardiaBase <base branch>/);
+  const result = passingChecks(layer);
+  assert.doesNotMatch(result.stderr, /measuring against/);
+  assert.match(result.stdout, /touched crates: ardia-state ardia-ui\n/);
+  assert.equal(push(layer), "allowed", blockMessage(layer));
+});
+
+test("a stacked branch whose base was squash-merged into main keeps its record after merging main", () => {
+  const fixture = stackedFixture();
+  const { origin, other, layer } = fixture;
+  pushBase(fixture);
+  startLayer(fixture);
+  passingChecks(layer);
+  execFileSync("git", ["clone", "-q", origin, other], { env: quietEnv() });
+  rustGit(other, "merge", "--squash", "-q", "origin/stack-base");
+  rustGit(other, "commit", "-q", "-m", "squash stack-base");
+  commitFile(other, "third_party/gpui/src/lib.rs", "pub fn after_squash() {}\n");
+  commitFile(other, "Cargo.lock", "# after squash\n");
+  rustGit(other, "push", "-q", "origin", "HEAD:main");
+  rustGit(layer, "fetch", "-q", "origin");
+  rustGit(layer, "merge", "-q", "--no-edit", "origin/main");
+  assert.equal(push(layer), "allowed", blockMessage(layer));
+  rustGit(other, "push", "-q", "origin", "--delete", "stack-base");
+  rustGit(layer, "fetch", "-q", "--prune", "origin");
+  assert.equal(push(layer), "allowed", blockMessage(layer));
+  commitFile(layer, "crates/ardia-ui/src/lib.rs", "pub fn after_base_merged() {}\n");
+  assert.equal(push(layer), "blocked");
+  const message = blockMessage(layer);
+  assert.match(message, /merge base with origin\/main \(crates\/ardia-ui\/src\/lib\.rs\)/);
+  assert.match(message, /origin\/stack-base does not exist here/);
+});
+
+test("a stacked base confirmed by this checkout's own record stays confirmed after the layer's run replaces it", () => {
+  const fixture = stackedFixture();
+  const { tree } = fixture;
+  rustGit(tree, "push", "-q", "-u", "origin", "stack-base");
+  rustGit(tree, "switch", "-q", "-c", "layer", "origin/stack-base");
+  rustGit(tree, "config", "branch.layer.ardiaBase", "stack-base");
+  commitFile(tree, "crates/ardia-ui/src/lib.rs", "pub fn same_checkout_layer() {}\n");
+  const result = passingChecks(tree);
+  assert.match(result.stderr, /measuring against origin\/stack-base/);
+  assert.match(result.stdout, /touched crates: ardia-ui\n/);
+  assert.equal(push(tree), "allowed", blockMessage(tree));
+});
+
+test("a record made on top of a base the pushed commit lacks does not count, stacked or not", () => {
+  const fixture = stackedFixture();
+  const { tree, layer } = fixture;
+  pushBase(fixture);
+  startLayer(fixture);
+  commitFile(tree, "crates/ardia-state/src/lib.rs", "pub fn api_the_layer_calls() {}\n");
+  passingChecks(tree);
+  pushBase(fixture);
+  rustGit(layer, "fetch", "-q", "origin");
+  rustGit(layer, "merge", "-q", "--no-edit", "origin/stack-base");
+  passingChecks(layer);
+  assert.equal(push(layer), "allowed", blockMessage(layer));
+  rustGit(layer, "reset", "-q", "--hard", "HEAD~1");
+  assert.equal(push(layer), "blocked");
+  assert.match(blockMessage(layer), /was made on top of [0-9a-f]{10}, which the pushed commit does not contain/);
+
+  const plain = rustFixture();
+  commitFile(plain.tree, "crates/ardia-ui/src/lib.rs", "pub fn plain_branch() {}\n");
+  mainMovesOn(plain, "newer_main");
+  rustGit(plain.tree, "merge", "-q", "--no-edit", "origin/main");
+  passingChecks(plain.tree);
+  assert.equal(push(plain.tree), "allowed", blockMessage(plain.tree));
+  rustGit(plain.tree, "reset", "-q", "--hard", "HEAD~1");
+  assert.equal(push(plain.tree), "blocked");
+});
+
+test("a CI run counts only for the command grammar gpui-checks.sh runs, with the last --crates winning", () => {
+  const fixture = rustFixture();
+  commitFile(fixture.tree, "crates/ardia-ui/src/lib.rs", "pub fn grammar() {}\n");
+  const pushed = rustGit(fixture.tree, "rev-parse", "HEAD");
+  for (const steps of ["--inputs", "--print-touched", "--help", "fmt clippy test --inputs", "--record"]) {
+    ciRun(fixture, pushed, { steps });
+    assert.equal(pushWithGh(fixture), "blocked", steps);
+  }
+  ciRun(fixture, pushed, { crates: "ardia-ui --crates ardia-state", steps: "fmt clippy test" });
+  assert.equal(pushWithGh(fixture), "blocked", "the later --crates leaves out the touched crate");
+  ciRun(fixture, pushed, { crates: "ardia-state --crates ardia-ui", steps: "fmt clippy test" });
+  assert.equal(pushWithGh(fixture), "allowed");
+});
+
+test("a replacement ref never hides a commit's Rust change from the guard", () => {
+  const { tree } = rustFixture();
+  commitFile(tree, "crates/ardia-ui/src/lib.rs", "pub fn hidden_by_replace() {}\n");
+  const lookalike = rustGit(tree, "commit-tree", "origin/main^{tree}", "-p", "origin/main", "-m", "no rust here");
+  rustGit(tree, "replace", "HEAD", lookalike);
+  assert.equal(rustGit(tree, "diff", "--stat", "origin/main", "HEAD"), "");
+  assert.equal(push(tree), "blocked");
+});
+
+test("the verified list counts only lines made for the same Rust inputs, and an unreadable byte is a miss", () => {
+  const fixture = stackedFixture();
+  const { tree, layer } = fixture;
+  rustGit(tree, "push", "-q", "-u", "origin", "stack-base");
+  rustGit(tree, "fetch", "-q", "origin");
+  startLayer(fixture);
+  const list = join(commonOf(layer), "gpui-checks-verified");
+  const base = rustGit(layer, "rev-parse", "origin/stack-base");
+  writeFileSync(list, Buffer.concat([Buffer.from(`verified ${base}\nverified ${base} 0000000000000000\n`), Buffer.from([0xff, 0xfe, 0x0a])]));
+  assert.equal(push(layer), "blocked");
+  assert.match(blockMessage(layer), /has no passing gpui-checks run this Mac can confirm/);
+  const result = passingChecks(layer);
+  assert.match(result.stdout, /touched crates: ardia-state ardia-ui\n/);
+  assert.equal(push(layer), "allowed", blockMessage(layer));
+});
+
+test("a CI run started with --crates=list names those crates", () => {
+  const fixture = rustFixture();
+  commitFile(fixture.tree, "crates/ardia-ui/src/lib.rs", "pub fn equals_form() {}\n");
+  const pushed = rustGit(fixture.tree, "rev-parse", "HEAD");
+  ciRun(fixture, pushed, { crates: "ardia-ui --crates=ardia-state", steps: "fmt clippy test" });
+  assert.equal(pushWithGh(fixture), "blocked");
+  ciRun(fixture, pushed, { crates: "ardia-state --crates=ardia-ui", steps: "fmt clippy test" });
+  assert.equal(pushWithGh(fixture), "allowed");
+});
+
+test("a graft never makes an unchecked stacked base look like part of origin/main", () => {
+  const fixture = rustFixture();
+  const { tree } = fixture;
+  mainMovesOn(fixture, "before_graft");
+  rustGit(tree, "switch", "-q", "-c", "unchecked-base", "origin/main~1");
+  commitFile(tree, "crates/ardia-state/src/lib.rs", "pub fn never_checked() {}\n");
+  rustGit(tree, "push", "-q", "-u", "origin", "unchecked-base");
+  const unchecked = rustGit(tree, "rev-parse", "HEAD");
+  rustGit(tree, "switch", "-q", "-c", "layer");
+  rustGit(tree, "config", "branch.layer.ardiaBase", "unchecked-base");
+  commitFile(tree, "crates/ardia-ui/src/lib.rs", "pub fn grafted_layer() {}\n");
+  const main = rustGit(tree, "rev-parse", "origin/main");
+  write(join(commonOf(tree), "info"), "grafts", `${main} ${rustGit(tree, "rev-parse", "origin/main^")} ${unchecked}\n`);
+  const blob = rustGit(tree, "rev-parse", "HEAD:crates/ardia-ui/src/lib.rs");
+  writeFileSync(markerOf(tree), `head ${rustGit(tree, "rev-parse", "HEAD")}\nsteps fmt clippy test\ntested ardia-ui\nbase ${unchecked}\nchange ${blob} crates/ardia-ui/src/lib.rs\n`);
   assert.equal(push(tree), "blocked");
 });

@@ -88,10 +88,11 @@ export async function importHistory(
   return added;
 }
 
-async function importPasswords(profileId: string, credentials: Credential[]): Promise<number> {
+async function importPasswords(profileId: string, credentials: Credential[], signal?: AbortSignal): Promise<number> {
   const tally = passwordImportTally("browser");
   let saved = 0;
   for (const c of credentials) {
+    if (signal?.aborted) break;
     const origin = originOfLogin(c.realm?.startsWith("http") ? c.realm : c.url);
     if (!origin || !c.password) continue;
     if (await tally.attempt(savePassword(engineProfile(useBrowser.getState(), profileId), origin, c.username, asSecret("password", c.password)))) saved++;
@@ -152,29 +153,59 @@ export async function applyResult(
   requested: ImportKind[],
   onFailed?: (kind: ImportKind) => void,
   consent?: ConsentToken | null,
+  signal?: AbortSignal,
 ): Promise<ImportCounts> {
-  const toolbar = (result.bookmarks?.children ?? []).filter((c) => c.role === "toolbar");
-  importFavicons(profileId, result.favicons, [...result.favorites.map((t) => t.url), ...(result.spaces.length ? [] : result.tabs.map((t) => t.url)), ...linksOf(toolbar)]);
-  const counts = emptyCounts();
-  counts.bookmarks += await importBookmarks(profileId, result.bookmarks, browserName, consent, onFailed);
-  if (result.history.length) counts.history += await importHistory(profileId, result.history, onFailed, consent);
-  const native = (["cookies", "autofill"] as const).filter((k) => requested.includes(k));
-  Object.assign(counts, await importNative(profileId, result.vaultToken, native, onFailed));
-  if (result.tabs.length && !result.spaces.length) counts.tabs += importTabs(profileId, result.tabs, "Imported");
-  if (result.favorites.length) counts.tabs += importTabs(profileId, result.favorites.map((t) => ({ ...t, pinned: true })), null, "tiles");
-  if (result.credentials.length) counts.passwords += await importPasswords(profileId, result.credentials);
-  return counts;
+  let token = result.vaultToken;
+  try {
+    const counts = emptyCounts();
+    if (signal?.aborted) return counts;
+    const toolbar = (result.bookmarks?.children ?? []).filter((c) => c.role === "toolbar");
+    importFavicons(profileId, result.favicons, [...result.favorites.map((t) => t.url), ...(result.spaces.length ? [] : result.tabs.map((t) => t.url)), ...linksOf(toolbar)]);
+    counts.bookmarks += await importBookmarks(profileId, result.bookmarks, browserName, consent, onFailed);
+    if (signal?.aborted) return counts;
+    if (result.history.length) counts.history += await importHistory(profileId, result.history, onFailed, consent);
+    if (signal?.aborted) return counts;
+    const native = (["cookies", "autofill"] as const).filter((k) => requested.includes(k));
+    const currentToken = token;
+    token = undefined;
+    Object.assign(counts, await importNative(profileId, currentToken, native, onFailed));
+    if (signal?.aborted) return counts;
+    if (result.tabs.length && !result.spaces.length) counts.tabs += importTabs(profileId, result.tabs, "Imported");
+    if (result.favorites.length) counts.tabs += importTabs(profileId, result.favorites.map((t) => ({ ...t, pinned: true })), null, "tiles");
+    if (result.credentials.length) counts.passwords += await importPasswords(profileId, result.credentials, signal);
+    return counts;
+  } finally {
+    if (token) importModule().discardImported(token);
+  }
 }
 
-export async function applySafari(profileId: string, data: SafariExport, cookies = true, onFailed?: (kind: ImportKind) => void, consent?: ConsentToken | null): Promise<ImportCounts> {
-  const counts = emptyCounts();
-  counts.bookmarks = await importBookmarks(profileId, data.bookmarks, "Safari", consent, onFailed);
-  const history = data.profiles.find((p) => !p.name)?.history ?? data.profiles[0]?.history ?? [];
-  counts.history = await importHistory(profileId, history, onFailed, consent);
-  Object.assign(counts, await importNative(profileId, data.vaultToken, cookies ? ["cookies", "autofill"] : ["autofill"], onFailed));
-  if (data.tabs.length) counts.tabs += importTabs(profileId, data.tabs, "Imported");
-  counts.passwords = await importPasswords(profileId, data.credentials);
-  return counts;
+export async function applySafari(
+  profileId: string,
+  data: SafariExport,
+  cookies = true,
+  onFailed?: (kind: ImportKind) => void,
+  consent?: ConsentToken | null,
+  signal?: AbortSignal,
+): Promise<ImportCounts> {
+  let token = data.vaultToken;
+  try {
+    const counts = emptyCounts();
+    if (signal?.aborted) return counts;
+    counts.bookmarks = await importBookmarks(profileId, data.bookmarks, "Safari", consent, onFailed);
+    if (signal?.aborted) return counts;
+    const history = data.profiles.find((p) => !p.name)?.history ?? data.profiles[0]?.history ?? [];
+    counts.history = await importHistory(profileId, history, onFailed, consent);
+    if (signal?.aborted) return counts;
+    const currentToken = token;
+    token = undefined;
+    Object.assign(counts, await importNative(profileId, currentToken, cookies ? ["cookies", "autofill"] : ["autofill"], onFailed));
+    if (signal?.aborted) return counts;
+    if (data.tabs.length) counts.tabs += importTabs(profileId, data.tabs, "Imported");
+    counts.passwords = await importPasswords(profileId, data.credentials, signal);
+    return counts;
+  } finally {
+    if (token) importModule().discardImported(token);
+  }
 }
 
 export function profileColorFor(hex: string | undefined): ProfileColor | undefined {

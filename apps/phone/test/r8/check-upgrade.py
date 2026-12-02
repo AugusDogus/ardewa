@@ -5,7 +5,8 @@
   apps/phone/test/r8/check-upgrade.py --self-test
 
 For every component the Compose manifest exports, the Expo manifest has one with the same name and kind, exported,
-answering at least the same intent actions (an activity-alias counts for an activity). Each such class, or an
+answering at least the same intent actions (an activity-alias counts for an activity, and answers what its exported
+target answers: the target's own filters take those intents, which an unexported target's never do). Each such class, or an
 alias's target, is in the Expo dex under that name, so a placed widget, a pinned shortcut, a tile or a pinned share
 target still resolves. Both widget receivers keep their appwidget-provider meta-data. Every launcher shortcut's
 targetClass resolves. Every WorkManager worker the Compose app can have queued is in the Expo dex under its name,
@@ -92,7 +93,10 @@ def check_components(compose, expo, classes):
             problems.append(f"{item['name']}: a {item['kind']} in Compose, a {twin['kind']} in Expo")
         if not twin['exported']:
             problems.append(f"{item['name']}: exported by Compose, not by Expo")
-        missing = sorted(set(item['actions']) - set(twin['actions']))
+        answered = set(twin['actions'])
+        if twin['alias'] and twin['target'] in by_name and by_name[twin['target']]['exported']:
+            answered |= set(by_name[twin['target']]['actions'])
+        missing = sorted(set(item['actions']) - answered)
         if missing:
             problems.append(f"{item['name']}: Expo answers none of {', '.join(missing)}")
         resolved = twin['target'] if twin['alias'] else twin['name']
@@ -204,6 +208,41 @@ def self_test():
     assert kept == [], kept
     no_widget = check_components(parsed, manifest_components(expo_alias.replace('android.appwidget.provider', 'something.else')), classes)
     assert any('appwidget-provider' in line for line in no_widget), no_widget
+    launcher = '''        E: activity (line=12)
+          A: http://schemas.android.com/apk/res/android:name(0x01010003)=".MainActivity" (Raw: ".MainActivity")
+          A: http://schemas.android.com/apk/res/android:exported(0x01010010)=true
+          E: intent-filter (line=13)
+            E: action (line=14)
+              A: http://schemas.android.com/apk/res/android:name(0x01010003)="android.intent.action.MAIN" (Raw: "android.intent.action.MAIN")
+          E: intent-filter (line=15)
+            E: action (line=16)
+              A: http://schemas.android.com/apk/res/android:name(0x01010003)="android.intent.action.VIEW" (Raw: "android.intent.action.VIEW")
+'''
+    compose_launcher = compose.replace('        E: activity (line=20)', launcher + '        E: activity (line=20)')
+    real = launcher.replace('.MainActivity', '.BrowserActivity').replace('''          E: intent-filter (line=13)
+            E: action (line=14)
+              A: http://schemas.android.com/apk/res/android:name(0x01010003)="android.intent.action.MAIN" (Raw: "android.intent.action.MAIN")
+''', '')
+    icon_alias = '''        E: activity-alias (line=18)
+          A: http://schemas.android.com/apk/res/android:name(0x01010003)=".MainActivity" (Raw: ".MainActivity")
+          A: http://schemas.android.com/apk/res/android:exported(0x01010010)=true
+          A: http://schemas.android.com/apk/res/android:targetActivity(0x01010202)=".BrowserActivity" (Raw: ".BrowserActivity")
+          E: intent-filter (line=19)
+            E: action (line=20)
+              A: http://schemas.android.com/apk/res/android:name(0x01010003)="android.intent.action.MAIN" (Raw: "android.intent.action.MAIN")
+'''
+    expo_icons = expo_alias.replace('        E: activity-alias (line=25)', real + icon_alias + '        E: activity-alias (line=25)')
+    with_launcher = classes | {'com.ardia.browser.android.BrowserActivity'}
+    aliased = check_components(manifest_components(compose_launcher), manifest_components(expo_icons), with_launcher)
+    assert aliased == [], aliased
+    unanswered = check_components(manifest_components(compose_launcher), manifest_components(expo_icons.replace('android.intent.action.VIEW', 'android.intent.action.SENDTO')), with_launcher)
+    assert any('MainActivity: Expo answers none of android.intent.action.VIEW' in line for line in unanswered), unanswered
+    hidden_target = expo_icons.replace('''=".BrowserActivity" (Raw: ".BrowserActivity")
+          A: http://schemas.android.com/apk/res/android:exported(0x01010010)=true''', '''=".BrowserActivity" (Raw: ".BrowserActivity")
+          A: http://schemas.android.com/apk/res/android:exported(0x01010010)=false''')
+    assert hidden_target != expo_icons
+    unexported = check_components(manifest_components(compose_launcher), manifest_components(hidden_target), with_launcher)
+    assert any('MainActivity: Expo answers none of android.intent.action.VIEW' in line for line in unexported), unexported
     renamed = check_components(parsed, manifest_components(expo_alias), {'com.ardia.browser.android.share.PhoneShareActivity'})
     assert any('SearchWidgetReceiver is not in the Expo dex' in line for line in renamed), renamed
     print('self-test passed')

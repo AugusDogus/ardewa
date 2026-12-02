@@ -123,6 +123,25 @@ using ardiacore::NS;
   }
 }
 
+- (BOOL)pageWindowDragDocumentCurrentAt:(NSTimeInterval)press {
+  return _contents && press > 0 &&
+         ardiacore::PageChannel::GetOrCreate(_contents)->PageWindowDragDocumentCurrent(
+             base::TimeTicks() + base::Seconds(press));
+}
+
+- (void)pageWindowDragHit:(NSString*)hitTest
+                 pressAt:(NSTimeInterval)press
+              completion:(void (^)(BOOL))completion {
+  if (!_contents || press <= 0) {
+    completion(NO);
+    return;
+  }
+  ardiacore::PageChannel::GetOrCreate(_contents)->PageWindowDragHit(
+      base::SysNSStringToUTF8(hitTest), base::TimeTicks() + base::Seconds(press),
+      base::BindOnce([](void (^answer)(BOOL), bool eligible) { answer(eligible); },
+                     completion));
+}
+
 - (void)evaluate:(NSString*)code completion:(void (^)(NSString*))completion {
   if (!_contents) {
     completion(nil);

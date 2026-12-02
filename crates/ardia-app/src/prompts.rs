@@ -1,7 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use ardia_engine::{
-    AutofillPrompt, BlockedPopup, EngineEvent, PasswordPrompt, PermissionRequest, PromptKey,
+    AutofillPrompt, BlockedPopup, EngineEvent, EngineTabId, PasswordPrompt, PermissionRequest,
+    PromptKey,
 };
 use ardia_state::TabId;
 use ardia_state::tabs::{AutofillKind, PermissionKind, SitePrompt};
@@ -108,9 +109,43 @@ pub struct PromptBook {
     requests: HashMap<String, (TabId, RequestKind)>,
     popups: HashMap<TabId, Vec<BlockedPopup>>,
     others: Vec<(PromptKey, EngineEvent)>,
+    answered_downloads: Vec<u64>,
+    quitting_downloads: HashSet<u64>,
+}
+
+pub const ANSWERED_DOWNLOADS_KEPT: usize = 64;
+
+#[derive(Default)]
+pub struct DroppedTabPrompts {
+    pub installs: Vec<String>,
+    pub cast: bool,
+    pub page: bool,
 }
 
 impl PromptBook {
+    pub fn note_downloads_quitting(&mut self, request: u64, quitting: bool) {
+        if quitting {
+            self.quitting_downloads.insert(request);
+        } else {
+            self.quitting_downloads.remove(&request);
+        }
+    }
+
+    pub fn take_downloads_quitting(&mut self, request: u64) -> bool {
+        self.quitting_downloads.remove(&request)
+    }
+
+    pub fn note_downloads_answered(&mut self, request: u64) {
+        if self.answered_downloads.len() >= ANSWERED_DOWNLOADS_KEPT {
+            self.answered_downloads.remove(0);
+        }
+        self.answered_downloads.push(request);
+    }
+
+    pub fn downloads_answered(&self, request: u64) -> bool {
+        self.answered_downloads.contains(&request)
+    }
+
     pub fn site_prompts(&self, tab: &TabId) -> Vec<SitePrompt> {
         self.by_tab
             .get(tab)
@@ -289,6 +324,17 @@ impl PromptBook {
         self.others.push((key, event));
     }
 
+    pub fn holds(&self, key: &PromptKey) -> bool {
+        self.others.iter().any(|(known, _)| known == key)
+    }
+
+    pub fn shown_password(&self, tab: &TabId) -> Option<PasswordPrompt> {
+        self.entries(tab).iter().find_map(|entry| match entry {
+            PromptEntry::Password { prompt, .. } => Some(prompt.clone()),
+            _ => None,
+        })
+    }
+
     pub fn release(&mut self, key: &PromptKey) -> Option<EngineEvent> {
         let at = self.others.iter().position(|(known, _)| known == key)?;
         Some(self.others.remove(at).1)
@@ -304,13 +350,33 @@ impl PromptBook {
         self.by_tab.remove(tab).is_some()
     }
 
+    pub fn forget_engine_tab(&mut self, tab: EngineTabId) -> DroppedTabPrompts {
+        let mut dropped = DroppedTabPrompts::default();
+        self.others.retain(|(_, event)| {
+            if event.tab() != Some(tab) {
+                return true;
+            }
+            match event {
+                EngineEvent::ExtensionInstallPrompt { prompt, .. } => {
+                    dropped.installs.push(prompt.request_id.clone());
+                }
+                EngineEvent::CastDialog { .. } => dropped.cast = true,
+                EngineEvent::DeviceChooser { .. } => dropped.page = true,
+                _ => {}
+            }
+            false
+        });
+        dropped
+    }
+
     pub fn clear_requests(&mut self) -> Vec<TabId> {
         let tabs: Vec<TabId> = self.requests.values().map(|(tab, _)| tab.clone()).collect();
         for tab in &tabs {
             self.remove_where(tab, |entry| entry.request_id().is_some());
         }
         self.requests.clear();
-        self.others.clear();
+        self.others
+            .retain(|(key, _)| matches!(key, PromptKey::CloseWithDownloads(_)));
         tabs
     }
 }

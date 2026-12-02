@@ -42,6 +42,7 @@ pub struct Shown {
     pub tab: TabId,
     pub anchor: Bounds<Pixels>,
     pub generation: u64,
+    calendar_preview: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -86,6 +87,15 @@ pub(crate) fn holds_card(window: &str, key: &TabId) -> bool {
                     .as_ref()
                     .is_some_and(|leaving| &leaving.tab == key)
         })
+    })
+}
+
+pub(crate) fn has_overlay(window: &str) -> bool {
+    CARDS.with(|cards| {
+        cards
+            .borrow()
+            .get(window)
+            .is_some_and(|s| s.shown.is_some() || s.leaving.is_some())
     })
 }
 
@@ -201,11 +211,12 @@ pub fn note_skipped_hover_player(window_key: &str, host: &dyn crate::UiHost, tab
     ardia_telemetry::counts::count("tab_hover_players_skipped_before_playback");
 }
 
-pub fn row_hovered(
+fn row_hovered(
     window_key: &str,
     tab: &TabId,
     hovered: bool,
     side: SidebarSide,
+    calendar_preview: bool,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -216,15 +227,18 @@ pub fn row_hovered(
             return;
         }
         let mouse = window.mouse_position();
-        let aiming = with_state(window_key, |s| {
-            let other = s.shown.as_ref().is_some_and(|shown| &shown.tab != tab);
+        let hold = with_state(window_key, |s| {
+            let shown = s.shown.as_ref().filter(|shown| &shown.tab != tab)?;
+            if calendar_crossing(shown, mouse, side) {
+                return Some(CALENDAR_CROSSING_MS);
+            }
             let from = s.exit.unwrap_or(mouse);
-            other
-                && s.card
-                    .is_some_and(|card| card_reach(card, from, mouse) == CardReach::Aiming)
+            s.card
+                .is_some_and(|card| card_reach(card, from, mouse) != CardReach::Away)
+                .then_some(AIM_HOLD_MS)
         });
-        if aiming {
-            hold_for_aim(window_key, tab, side, window, cx);
+        if let Some(hold) = hold {
+            hold_for_aim(window_key, tab, side, calendar_preview, hold, window, cx);
             return;
         }
         let showing_other = with_state(window_key, |s| {
@@ -265,11 +279,13 @@ pub fn row_hovered(
                     s.pending = None;
                     s.leaving = None;
                     s.exit = None;
+                    s.card = None;
                     s.aiming = false;
                     s.shown = Some(Shown {
                         tab: target.clone(),
                         anchor,
                         generation,
+                        calendar_preview,
                     });
                     crate::press_telemetry::note_hover_card_shown();
                     true
@@ -296,19 +312,24 @@ pub fn row_hovered(
         s.exit = Some(mouse);
         s.card
     });
-    if left_away_from_card(shown.anchor, card, mouse, side) {
+    let crossing = calendar_crossing(&shown, mouse, side);
+    if !crossing && left_away_from_card(shown.anchor, card, mouse, side) {
         dismiss(window_key, window, cx);
         return;
     }
     let key = window_key.to_owned();
     let generation = shown.generation;
-    let wait = Duration::from_millis(LEAVE_TOWARD_MS);
+    let wait = Duration::from_millis(if crossing {
+        CALENDAR_CROSSING_MS
+    } else {
+        LEAVE_TOWARD_MS
+    });
     window
         .spawn(cx, async move |cx| {
             cx.background_executor().timer(wait).await;
             let _ = cx.update(|window, cx| {
                 let stale = with_state(&key, |s| {
-                    !s.card_hovered
+                    !pointer_in_card(s, window.mouse_position())
                         && !s.aiming
                         && s.shown.as_ref().is_some_and(|x| x.generation == generation)
                 });
@@ -321,6 +342,7 @@ pub fn row_hovered(
 }
 
 pub const AIM_HOLD_MS: u64 = 200;
+const CALENDAR_CROSSING_MS: u64 = 300;
 const EXIT_SLOP: f32 = 1.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -380,10 +402,26 @@ pub fn left_away_from_card(
     behind || exit.y <= anchor.origin.y + slop
 }
 
+fn calendar_crossing(shown: &Shown, pointer: Point<Pixels>, side: SidebarSide) -> bool {
+    shown.calendar_preview
+        && pointer.y >= shown.anchor.origin.y
+        && pointer.y <= shown.anchor.bottom() + px(GAP)
+        && match side {
+            SidebarSide::Left => pointer.x >= shown.anchor.center().x,
+            SidebarSide::Right => pointer.x <= shown.anchor.center().x,
+        }
+}
+
+fn pointer_in_card(state: &CardState, pointer: Point<Pixels>) -> bool {
+    state.card_hovered || state.card.is_some_and(|card| card.contains(&pointer))
+}
+
 fn hold_for_aim(
     window_key: &str,
     tab: &TabId,
     side: SidebarSide,
+    calendar_preview: bool,
+    hold: u64,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -399,7 +437,7 @@ fn hold_for_aim(
     window
         .spawn(cx, async move |cx| {
             cx.background_executor()
-                .timer(Duration::from_millis(AIM_HOLD_MS))
+                .timer(Duration::from_millis(hold))
                 .await;
             let _ = cx.update(|window, cx| {
                 let (current, on_card) = with_state(&key, |s| {
@@ -407,7 +445,7 @@ fn hold_for_aim(
                     if current {
                         s.aiming = false;
                     }
-                    (current, s.card_hovered)
+                    (current, pointer_in_card(s, window.mouse_position()))
                 });
                 if !current || on_card {
                     return;
@@ -416,12 +454,30 @@ fn hold_for_aim(
                 let still_on_row = with_state(&key, |s| s.aim_row.take().as_ref() == Some(&tab));
                 dismiss(&key, window, cx);
                 if still_on_row {
-                    row_hovered(&key, &tab, true, side, window, cx);
+                    row_hovered(&key, &tab, true, side, calendar_preview, window, cx);
                     with_state(&key, |s| s.pointer_moved = true);
                 }
             });
         })
         .detach();
+}
+
+fn card_hover(key: String, generation: u64) -> impl Fn(&bool, &mut Window, &mut App) {
+    move |hovered, window, cx| {
+        let left = with_state(&key, |s| {
+            if s.shown
+                .as_ref()
+                .is_none_or(|shown| shown.generation != generation)
+            {
+                return false;
+            }
+            let was_hovered = std::mem::replace(&mut s.card_hovered, *hovered);
+            was_hovered && !*hovered
+        });
+        if left {
+            dismiss(&key, window, cx);
+        }
+    }
 }
 
 pub fn card_probe(window_key: &str) -> AnyElement {
@@ -513,6 +569,8 @@ pub fn attach(
             .child(crate::sidebar::hover_wake::probe(&tab.id));
     }
     let side = c.state.settings.sidebar_side;
+    let calendar_preview = crate::live::views::calendar_tab(tab)
+        && c.host.live().is_some_and(|live| live.calendar.show_preview);
     let card = card_for(c, tab);
     row.on_hover(crate::sidebar::scroll_hold::held_hover(
         key.clone(),
@@ -523,7 +581,7 @@ pub fn attach(
             }
             crate::sidebar::hover_wake::pointed(&id, *hovered, &host, window, cx);
             row_look::set_hovered(&key, id.as_str(), *hovered, redraw, window, cx);
-            row_hovered(&key, &id, *hovered, side, window, cx)
+            row_hovered(&key, &id, *hovered, side, calendar_preview, window, cx)
         },
     ))
     .on_mouse_move({
@@ -543,6 +601,8 @@ pub fn attach(
 }
 
 fn card_for(c: &Chrome, tab: &Arc<Tab>) -> Option<AnyElement> {
+    let surface = c.surface();
+    let c = &surface;
     let key = c.window.id.as_str();
     let (shown, leaving) = with_state(key, |s| {
         (
@@ -569,17 +629,13 @@ fn card_for(c: &Chrome, tab: &Arc<Tab>) -> Option<AnyElement> {
         .flatten()
         .unwrap_or_else(|| tab_card(c, tab));
     let hover_key = key.to_owned();
+    let generation = state.generation;
     let panel = div()
         .id(("hover-card", state.generation as usize))
         .debug_selector(|| "tab-hover-card".into())
         .opacity_group()
         .occlude()
-        .on_hover(move |hovered, window, cx| {
-            with_state(&hover_key, |s| s.card_hovered = *hovered);
-            if !*hovered {
-                dismiss(&hover_key, window, cx);
-            }
-        })
+        .on_hover(card_hover(hover_key, generation))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(card_probe(key))
         .child(body);
@@ -637,7 +693,7 @@ pub fn attach_card(
         key.as_str().to_owned(),
         move |hovered, window, cx| {
             also(hovered, window, cx);
-            row_hovered(&window_key, &id, *hovered, side, window, cx)
+            row_hovered(&window_key, &id, *hovered, side, false, window, cx)
         },
     ))
     .on_mouse_move({
@@ -675,17 +731,13 @@ fn card_shell(
     };
     let (x, y) = card_origin_sized(state.anchor, frame_of(c), crate::scale::current(), width);
     let hover_key = window_key.to_owned();
+    let generation = state.generation;
     let panel = div()
         .id(("live-hover-card", state.generation as usize))
         .debug_selector(|| "live-hover-card".into())
         .opacity_group()
         .occlude()
-        .on_hover(move |hovered, window, cx| {
-            with_state(&hover_key, |s| s.card_hovered = *hovered);
-            if !*hovered {
-                dismiss(&hover_key, window, cx);
-            }
-        })
+        .on_hover(card_hover(hover_key, generation))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(card_probe(window_key))
         .child(body());
@@ -996,7 +1048,7 @@ pub fn tab_card(c: &Chrome, tab: &Tab) -> AnyElement {
                             size: 13.,
                             weight: FontWeight::MEDIUM,
                             height: 18.,
-                            struck: false,
+                            dim_title: false,
                             max_width: WIDTH - 2.0 * PAD - 16.0,
                         },
                     ),

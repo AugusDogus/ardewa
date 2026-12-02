@@ -9,6 +9,7 @@ class PasswordString {
   std::u16string value() const { return value_; }
   bool empty() const { return value_.empty(); }
   void clear() { value_.clear(); }
+  friend bool operator==(const PasswordString& lhs, const PasswordString& rhs) { return lhs.value_ == rhs.value_; }
   friend bool operator==(const PasswordString& lhs, const std::u16string& rhs) { return lhs.value_ == rhs; }
 
  private:

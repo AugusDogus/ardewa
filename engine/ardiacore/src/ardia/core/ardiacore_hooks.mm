@@ -1,6 +1,7 @@
 #import "ardia/core/public/ArdiaCore.h"
 
 #include <map>
+#include <memory>
 #include <string>
 #include <utility>
 
@@ -13,6 +14,7 @@
 #include "chrome/browser/profiles/profile.h"
 #include "content/public/browser/browser_thread.h"
 #include "content/public/browser/web_contents.h"
+#include "content/public/browser/web_contents_observer.h"
 #include "extensions/browser/extension_install_prompt_client.h"
 #include "extensions/browser/install_prompt_data.h"
 #include "extensions/common/extension.h"
@@ -55,13 +57,35 @@ std::string InstallPromptTypeName(extensions::InstallPromptData::PromptType type
 
 using InstallDone = extensions::ExtensionInstallPromptClient::DoneCallback;
 
-struct PendingInstall {
+class PendingInstall : public content::WebContentsObserver {
+ public:
+  PendingInstall(InstallDone done,
+                 Profile* profile,
+                 content::WebContents* parent,
+                 std::string request_id)
+      : content::WebContentsObserver(parent),
+        done(std::move(done)),
+        profile(profile->GetWeakPtr()),
+        request_id_(std::move(request_id)) {}
+
+  void WebContentsDestroyed() override {
+    parent_destroyed = true;
+    content::GetUIThreadTaskRunner({})->PostTask(
+        FROM_HERE,
+        base::BindOnce(&ResolveExtensionInstallPrompt, request_id_, false));
+  }
+
   InstallDone done;
   base::WeakPtr<Profile> profile;
+  bool parent_destroyed = false;
+
+ private:
+  std::string request_id_;
 };
 
-std::map<std::string, PendingInstall>& InstallPrompts() {
-  static base::NoDestructor<std::map<std::string, PendingInstall>> prompts;
+std::map<std::string, std::unique_ptr<PendingInstall>>& InstallPrompts() {
+  static base::NoDestructor<
+      std::map<std::string, std::unique_ptr<PendingInstall>>> prompts;
   return *prompts;
 }
 
@@ -105,11 +129,15 @@ bool HostExtensionInstallPrompt(Profile* profile,
     @"icon" : icon,
     @"permissions" : permissions,
   };
-  InstallPrompts()[request_id] = {std::move(*done_callback), profile->GetWeakPtr()};
+  InstallPrompts()[request_id] = std::make_unique<PendingInstall>(
+      std::move(*done_callback), profile, parent, request_id);
   ArdiaCoreTab* tab = parent ? TabBridge::GetOrCreate(parent)->tab() : nil;
   ArdiaCoreProfile* owner = [ArdiaCoreProfile wrapperFor:profile->GetOriginalProfile()];
   dispatch_async(dispatch_get_main_queue(), ^{
-    [g_delegate engine:g_engine extensionInstallPrompt:payload profile:owner tab:tab];
+    auto pending = InstallPrompts().find(request_id);
+    if (pending != InstallPrompts().end() && !pending->second->parent_destroyed) {
+      [g_delegate engine:g_engine extensionInstallPrompt:payload profile:owner tab:tab];
+    }
   });
   return true;
 }
@@ -119,12 +147,14 @@ void ResolveExtensionInstallPrompt(const std::string& request_id, bool accepted)
   if (it == InstallPrompts().end()) {
     return;
   }
-  PendingInstall pending = std::move(it->second);
+  auto pending = std::move(it->second);
   InstallPrompts().erase(it);
-  if (!pending.profile) {
+  if (!pending->profile) {
     return;
   }
-  InstallDone done = std::move(pending.done);
+  accepted &= !pending->parent_destroyed;
+  InstallDone done = std::move(pending->done);
+  pending.reset();
   using Payload = extensions::ExtensionInstallPromptClient::DoneCallbackPayload;
   using Result = extensions::ExtensionInstallPromptClient::Result;
   std::move(done).Run(Payload(accepted ? Result::ACCEPTED : Result::USER_CANCELED));

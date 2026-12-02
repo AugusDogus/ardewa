@@ -39,6 +39,66 @@ fn settings(
     (host, handle)
 }
 
+#[gpui::test]
+fn keeping_the_readable_theme_does_not_widen_the_profile_editor(cx: &mut TestAppContext) {
+    let (host, handle) = settings(cx, |host| {
+        host.dispatch(Action::UpdateSettings {
+            patch: SettingsPatch::new()
+                .set("appearance", "dark")
+                .set("spacesFollowAppearance", false),
+            from_sync: false,
+        });
+    });
+    let profile = host.store().snapshot().profile_order[0].clone();
+    let apply = |mode| {
+        let theme = serde_json::from_value(serde_json::json!({
+            "intensity": 1, "grain": 0, "translucency": 0, "mode": mode,
+            "stops": [{"color": {"r": 0.357, "g": 0.851, "b": 0.510, "a": 1}, "x": 0.28, "y": 0.6}]
+        }))
+        .expect("the bright green theme");
+        host.dispatch(Action::UpdateProfile {
+            profile: profile.clone(),
+            patch: ProfilePatch {
+                theme: Some(Some(Arc::new(theme))),
+                ..Default::default()
+            },
+        });
+    };
+    apply("light");
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    visual.run_until_parked();
+    let content = visual
+        .debug_bounds("settings-card")
+        .expect("the settings card");
+    visual.simulate_event(ScrollEvent {
+        position: content.center(),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-415.))),
+        ..ScrollEvent::default()
+    });
+    visual.run_until_parked();
+    let light = visual
+        .debug_bounds("theme-preview")
+        .expect("the light preview");
+    assert!(visual.debug_bounds("theme-mode-note").is_none());
+
+    apply("dark");
+    visual.run_until_parked();
+    let fallback = visual
+        .debug_bounds("theme-preview")
+        .expect("the fallback preview");
+    let editor = visual.debug_bounds("theme-editor").expect("the editor");
+    let note = visual
+        .debug_bounds("theme-mode-note")
+        .expect("the fallback note");
+    let page = visual
+        .debug_bounds("theme-preview-page")
+        .expect("the sample page");
+    assert_eq!(light.size.width, fallback.size.width);
+    assert!(fallback.right() <= editor.right() && note.right() <= editor.right());
+    assert!(page.left() > fallback.left() && page.right() < fallback.right());
+    assert!(note.top() > fallback.bottom());
+}
+
 fn add_profiles(host: &MockUiHost, names: &[&str]) {
     for name in names {
         host.dispatch(Action::CreateProfile {

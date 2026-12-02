@@ -1,5 +1,5 @@
 pub mod paths;
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests;
 
 use std::collections::{HashMap, HashSet};
@@ -96,11 +96,19 @@ impl Progress {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Document {
+    pub engine_tab: u64,
+    pub count: i32,
+    pub origin: String,
+}
+
 struct Arm {
     id: String,
     kind: Kind,
     tab: Option<String>,
     window: Option<String>,
+    document: Option<Document>,
     paths: Vec<String>,
     staged: Vec<String>,
     upload_folder: Option<String>,
@@ -247,6 +255,7 @@ pub struct Spec {
     pub kind: Kind,
     pub tab: Option<String>,
     pub window: Option<String>,
+    pub document: Option<Document>,
     pub paths: Vec<String>,
     pub once: bool,
     pub seconds: u64,
@@ -284,7 +293,8 @@ pub fn stage(spec: Spec, upload_root: Option<&str>) -> Result<Staged, Refusal> {
         return Err(Refusal::new("badId"));
     }
     let upload = spec.kind == Kind::Upload;
-    if upload && (spec.tab.is_none() || spec.window.is_none()) {
+    let document_ok = spec.document.as_ref().is_some_and(|d| !d.origin.is_empty());
+    if upload && (spec.tab.is_none() || spec.window.is_none() || !document_ok) {
         return Err(Refusal::new("noTab"));
     }
     if spec.paths.is_empty()
@@ -581,7 +591,46 @@ pub struct FileArms {
 pub struct PanelPlace<'a> {
     pub state: &'a BrowserState,
     pub window: &'a str,
+    pub tab: Option<&'a str>,
     pub fallback_root: Option<&'a str>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Chooser<'a> {
+    pub tab: &'a str,
+    pub engine_tab: u64,
+    pub window: Option<&'a str>,
+    pub multiple: bool,
+    pub files: bool,
+    pub origin: &'a str,
+    pub documents: i32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChooserMatch {
+    Answer,
+    OtherFrame,
+    Navigated,
+    Moved,
+}
+
+fn match_chooser(arm: &Arm, tab: &ardia_state::tabs::Tab, chooser: &Chooser<'_>) -> ChooserMatch {
+    if arm.window.as_deref() != Some(tab.window_id.as_str()) {
+        return ChooserMatch::Moved;
+    }
+    if chooser.window.is_none() || arm.window.as_deref() != chooser.window {
+        return ChooserMatch::Moved;
+    }
+    let Some(document) = &arm.document else {
+        return ChooserMatch::Navigated;
+    };
+    if document.engine_tab != chooser.engine_tab || document.count != chooser.documents {
+        return ChooserMatch::Navigated;
+    }
+    if chooser.origin.is_empty() || chooser.origin != document.origin {
+        return ChooserMatch::OtherFrame;
+    }
+    ChooserMatch::Answer
 }
 
 impl FileArms {
@@ -620,13 +669,13 @@ impl FileArms {
                 .iter()
                 .filter(|a| !a.forgotten && a.active())
                 .collect();
-            let busy = live.iter().find(|a| {
-                upload && a.kind == Kind::Upload && a.window.is_some() && a.window == spec.window
-            });
+            let busy = live
+                .iter()
+                .find(|a| upload && a.kind == Kind::Upload && a.tab.is_some() && a.tab == spec.tab);
             if let Some(busy) = busy {
                 Some(Refusal {
                     arm: Some(busy.id.clone()),
-                    ..Refusal::new("windowBusy")
+                    ..Refusal::new("tabBusy")
                 })
             } else if live.len() >= MAX_ARMS {
                 Some(Refusal::new("tooMany"))
@@ -646,6 +695,7 @@ impl FileArms {
             kind: spec.kind,
             tab: spec.tab,
             window: spec.window,
+            document: spec.document,
             paths: std::mem::take(&mut staged.resolved),
             staged: std::mem::take(&mut staged.staged),
             upload_folder: staged.upload_folder.take(),
@@ -784,6 +834,9 @@ impl FileArms {
         now: f64,
     ) -> Outcome<Option<Option<Vec<String>>>> {
         let mut out = Outcome::of(None);
+        if !ask.save {
+            return out;
+        }
         let state = place.state;
         let Some(window) = state.window(place.window).filter(|_| {
             crate::control_methods::eligible_kind(state, place.window) == Some("normal")
@@ -793,38 +846,23 @@ impl FileArms {
         let profile = state.engine_profile(&window.profile_id);
         let mut book = self.book.lock();
         book.sweep(now, &mut out.purge);
-        if ask.save {
-            let awaiting = book.awaiting(now, &profile);
-            if !(awaiting && !ask.message && !ask.accessory) {
-                return out;
-            }
+        if !(book.awaiting(now, &profile) && !ask.message && !ask.accessory) {
+            return out;
         }
-        let kind = if ask.save {
-            Kind::Download
-        } else {
-            Kind::Upload
-        };
         let mut ranked: Vec<(String, u8, f64)> = Vec::new();
-        let mut moved = Vec::new();
         for arm in book
             .arms
             .iter()
-            .filter(|a| !a.forgotten && a.active() && a.kind == kind)
+            .filter(|a| !a.forgotten && a.active() && a.kind == Kind::Download)
         {
             let mut rank = 1;
             if let Some(tab) = &arm.tab {
+                if place.tab.is_some_and(|asking| asking != tab.as_str()) {
+                    continue;
+                }
                 let Some(tab) = state.tab(tab).filter(|t| !t.is_incognito()) else {
                     continue;
                 };
-                if kind == Kind::Upload
-                    && arm
-                        .window
-                        .as_deref()
-                        .is_some_and(|w| w != tab.window_id.as_str())
-                {
-                    moved.push(arm.id.clone());
-                    continue;
-                }
                 if tab.profile_id != window.profile_id || tab.window_id.as_str() != place.window {
                     continue;
                 }
@@ -832,35 +870,184 @@ impl FileArms {
             }
             ranked.push((arm.id.clone(), rank, arm.armed_at));
         }
-        for id in moved {
-            if let Some(arm) = book.named(&id) {
-                arm.end("cleared", Some("tabMoved"), now, &mut out.purge);
-            }
-        }
         ranked.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.total_cmp(&a.2)));
-        let Some(first) = ranked.first() else {
+        let taken = ranked
+            .iter()
+            .position(|(_, _, armed_at)| book.take_target(now, &profile, armed_at * 1000.0));
+        let Some(taken) = taken else {
             book.account(now, &mut out.counts);
             return out;
         };
-        let mut pick = first.0.clone();
-        if ask.save {
-            let taken = ranked
-                .iter()
-                .position(|(_, _, armed_at)| book.take_target(now, &profile, armed_at * 1000.0));
-            let Some(taken) = taken else {
-                book.account(now, &mut out.counts);
-                return out;
-            };
-            pick = ranked[taken].0.clone();
-        }
-        let picks = if ask.save {
-            Self::download_picks(&mut book, &pick, ask, place.fallback_root, now)
-        } else {
-            Self::upload_picks(&mut book, &pick, ask, now, &mut out.purge)
-        };
+        let pick = ranked[taken].0.clone();
+        let picks = Self::download_picks(&mut book, &pick, ask, place.fallback_root, now);
         book.account(now, &mut out.counts);
         out.value = Some(picks);
         out
+    }
+
+    pub fn answer_chooser(
+        &self,
+        state: &BrowserState,
+        chooser: &Chooser<'_>,
+        now: f64,
+    ) -> Outcome<Option<Option<Vec<String>>>> {
+        let mut out = Outcome::of(None);
+        let Some(tab) = state.tab(chooser.tab).filter(|t| !t.is_incognito()) else {
+            return out;
+        };
+        if crate::control_methods::eligible_kind(state, tab.window_id.as_str()) != Some("normal") {
+            return out;
+        }
+        let mut book = self.book.lock();
+        book.sweep(now, &mut out.purge);
+        let found = book
+            .arms
+            .iter()
+            .filter(|a| !a.forgotten && a.active() && a.kind == Kind::Upload)
+            .filter(|a| a.tab.as_deref() == Some(chooser.tab))
+            .max_by(|a, b| a.armed_at.total_cmp(&b.armed_at))
+            .map(|a| {
+                (
+                    a.id.clone(),
+                    match_chooser(a, tab, chooser),
+                    a.consent.clone(),
+                )
+            });
+        let Some((id, matched, consent)) = found else {
+            book.account(now, &mut out.counts);
+            return out;
+        };
+        let ask = PanelAsk {
+            save: false,
+            multiple: chooser.multiple,
+            files: chooser.files,
+            message: false,
+            accessory: false,
+            name: String::new(),
+        };
+        match matched {
+            ChooserMatch::Answer => {
+                out.value = Some(Self::upload_picks(
+                    &mut book,
+                    &id,
+                    &ask,
+                    now,
+                    &mut out.purge,
+                ));
+            }
+            ChooserMatch::OtherFrame => {
+                out.counts
+                    .push(("cli_files_upload_chooser_refused", 1, consent));
+            }
+            ChooserMatch::Navigated | ChooserMatch::Moved => {
+                let reason = if matched == ChooserMatch::Moved {
+                    "tabMoved"
+                } else {
+                    "navigated"
+                };
+                if let Some(arm) = book.named(&id) {
+                    arm.end("cleared", Some(reason), now, &mut out.purge);
+                }
+                out.counts
+                    .push(("cli_files_upload_chooser_refused", 1, consent));
+            }
+        }
+        book.account(now, &mut out.counts);
+        out
+    }
+
+    pub fn end_for_new_documents(
+        &self,
+        documents: &dyn Fn(&str) -> Option<(u64, i32)>,
+        now: f64,
+    ) -> Outcome<()> {
+        let mut out = Outcome::of(());
+        let watched: Vec<(String, String, u64, i32)> = {
+            let book = self.book.lock();
+            book.arms
+                .iter()
+                .filter(|a| !a.forgotten && a.active() && a.kind == Kind::Upload)
+                .filter_map(|a| {
+                    let doc = a.document.as_ref()?;
+                    Some((a.id.clone(), a.tab.clone()?, doc.engine_tab, doc.count))
+                })
+                .collect()
+        };
+        let gone: Vec<String> = watched
+            .into_iter()
+            .filter(|(_, tab, engine_tab, count)| documents(tab) != Some((*engine_tab, *count)))
+            .map(|(id, _, _, _)| id)
+            .collect();
+        if gone.is_empty() {
+            return out;
+        }
+        let mut book = self.book.lock();
+        for id in &gone {
+            if let Some(arm) = book.named(id).filter(|a| a.active()) {
+                arm.end("cleared", Some("navigated"), now, &mut out.purge);
+            }
+        }
+        book.account(now, &mut out.counts);
+        out
+    }
+
+    pub fn end_for_unbound_tab(&self, tab: &str, now: f64) -> Outcome<()> {
+        let mut out = Outcome::of(());
+        let mut book = self.book.lock();
+        for arm in &mut book.arms {
+            if !arm.forgotten
+                && arm.active()
+                && arm.kind == Kind::Upload
+                && arm.tab.as_deref() == Some(tab)
+            {
+                arm.end("cleared", Some("navigated"), now, &mut out.purge);
+            }
+        }
+        book.account(now, &mut out.counts);
+        out
+    }
+
+    pub fn end_for_moved_tabs(&self, state: &BrowserState, now: f64) -> Outcome<()> {
+        let mut out = Outcome::of(());
+        let mut book = self.book.lock();
+        for arm in &mut book.arms {
+            if !arm.forgotten
+                && arm.active()
+                && arm.kind == Kind::Upload
+                && let Some(tab_id) = arm.tab.as_deref()
+                && let Some(tab) = state.tab(tab_id)
+                && arm.window.as_deref() != Some(tab.window_id.as_str())
+            {
+                arm.end("cleared", Some("tabMoved"), now, &mut out.purge);
+            }
+        }
+        book.account(now, &mut out.counts);
+        out
+    }
+
+    pub fn end_for_moved_tab(&self, tab: &str, window: &str, now: f64) -> Outcome<()> {
+        let mut out = Outcome::of(());
+        let mut book = self.book.lock();
+        for arm in &mut book.arms {
+            if !arm.forgotten
+                && arm.active()
+                && arm.kind == Kind::Upload
+                && arm.tab.as_deref() == Some(tab)
+                && arm.window.as_deref() != Some(window)
+            {
+                arm.end("cleared", Some("tabMoved"), now, &mut out.purge);
+            }
+        }
+        book.account(now, &mut out.counts);
+        out
+    }
+
+    pub fn watches_documents(&self) -> bool {
+        self.book
+            .lock()
+            .arms
+            .iter()
+            .any(|a| !a.forgotten && a.active() && a.kind == Kind::Upload && a.document.is_some())
     }
 
     fn upload_picks(

@@ -166,7 +166,7 @@ impl EffectMask {
         let Some(layer) = layer else {
             return;
         };
-        let continuous = NSString::from_str("continuous");
+        let circular = NSString::from_str("circular");
         let cut = (!holes.is_empty()).then(|| {
             let pieces = pieces_around(self.shown(size), holes.iter().copied());
             let [width, height] = size;
@@ -215,7 +215,7 @@ impl EffectMask {
                 }
             };
             let _: () = msg_send![&*layer, setCornerRadius: radius];
-            let _: () = msg_send![&*layer, setCornerCurve: &*continuous];
+            let _: () = msg_send![&*layer, setCornerCurve: &*circular];
             let _: () = msg_send![&*layer, setMaskedCorners: corners];
             let _: () = msg_send![&*layer, setMasksToBounds: Bool::new(radius > 0.)];
             let _: () = msg_send![&*layer, setMask: mask.as_deref()];
@@ -256,19 +256,29 @@ impl EffectPlacement {
             width,
             height,
         ];
-        if !frame.iter().all(|value| value.is_finite()) {
+        if !frame.iter().all(|value| value.is_finite()) || width <= 0. || height <= 0. {
             return None;
         }
-        let clip = region.is_clipped().then(|| {
+        let clip = if region.is_clipped() {
             let visible = region.visible_bounds();
+            let visible_width = points(visible.size.width);
             let visible_height = points(visible.size.height);
-            [
+            let rect = [
                 points(visible.origin.x) - x,
                 top + height - points(visible.origin.y) - visible_height,
-                points(visible.size.width),
+                visible_width,
                 visible_height,
-            ]
-        });
+            ];
+            if !rect.iter().all(|value| value.is_finite())
+                || visible_width <= 0.
+                || visible_height <= 0.
+            {
+                return None;
+            }
+            Some(rect)
+        } else {
+            None
+        };
         let radii = region.corner_radii;
         let radii = [
             radii.top_left,
@@ -399,6 +409,28 @@ impl EffectLayout {
             .map(|(id, _, placement)| (*id, placement.clone()))
             .collect()
     }
+
+    pub(super) fn order_entries(&self) -> Vec<(DrawOrder, u64, [f64; 4])> {
+        let mut entries = self
+            .regions
+            .iter()
+            .filter(|(_, _, placement)| placement.layer.is_none())
+            .map(|(id, order, placement)| {
+                let visible = match placement.mask {
+                    EffectMask::Shaped { clip, .. } => [
+                        placement.frame[0] + clip[0],
+                        placement.frame[1] + clip[1],
+                        clip[2],
+                        clip[3],
+                    ],
+                    _ => placement.frame,
+                };
+                (*order, *id, visible)
+            })
+            .collect::<Vec<_>>();
+        entries.sort_by_key(|(order, ..)| *order);
+        entries
+    }
 }
 
 #[derive(Clone)]
@@ -414,7 +446,13 @@ pub(super) struct EffectHost {
 
 impl EffectHost {
     pub(super) fn changes_shown(&self, layout: &EffectLayout) -> bool {
-        self.views.changes_shown(&layout.wanted_views())
+        self.views
+            .changes_where(&layout.wanted_views(), |prev, next| {
+                prev.frame != next.frame
+                    || prev.mask != next.mask
+                    || prev.holes != next.holes
+                    || prev.layer != next.layer
+            })
     }
 
     pub(super) fn sync(
@@ -425,14 +463,30 @@ impl EffectHost {
         containers: &[Container<'_>],
     ) -> Vec<(DrawOrder, Retained<NSView>)> {
         let wanted = layout.wanted_views();
-        let views = self.views.sync(
-            &wanted,
-            &mut EffectOps {
-                host,
-                gpui_view,
-                containers,
-            },
-        );
+        let mut ops = EffectOps {
+            host,
+            gpui_view,
+            containers,
+            changed: Vec::new(),
+        };
+        let views = self.views.sync(&wanted, &mut ops);
+        let mut seen: Vec<*const NSView> = Vec::new();
+        for view in &ops.changed {
+            if crate::main_thread_marker().is_none() || view.window().is_none() {
+                continue;
+            }
+            let ptr = Retained::as_ptr(view);
+            if !seen.contains(&ptr) {
+                seen.push(ptr);
+                view.layoutSubtreeIfNeeded();
+                let layer: Option<Retained<AnyObject>> = unsafe { msg_send![&**view, layer] };
+                if let Some(layer) = layer {
+                    unsafe {
+                        let _: () = msg_send![&*layer, layoutIfNeeded];
+                    }
+                }
+            }
+        }
         layout
             .regions
             .iter()
@@ -460,6 +514,7 @@ struct EffectOps<'a> {
     host: &'a NSView,
     gpui_view: &'a NSView,
     containers: &'a [Container<'a>],
+    changed: Vec<Retained<NSView>>,
 }
 
 impl EffectOps<'_> {
@@ -512,7 +567,10 @@ impl PoolOps<EffectView, EffectPlacement> for EffectOps<'_> {
             }
         }
         if previous.is_none_or(|previous| previous.frame != placement.frame) {
-            view.setFrame(rect(placement.frame));
+            let target = rect(placement.frame);
+            if view.frame() != target {
+                view.setFrame(target);
+            }
         }
         if let Some(effect) = view.downcast_ref::<NSVisualEffectView>() {
             if previous.is_none_or(|previous| previous.material != placement.material) {
@@ -544,6 +602,7 @@ impl PoolOps<EffectView, EffectPlacement> for EffectOps<'_> {
                 .apply(view, placement.size(), &placement.holes);
         }
         apply_layers(effect_view, placement, previous);
+        self.changed.push(view.clone());
     }
 
     fn is_placed(&mut self, view: &EffectView, placement: &EffectPlacement) -> bool {
@@ -553,6 +612,7 @@ impl PoolOps<EffectView, EffectPlacement> for EffectOps<'_> {
 
     fn show(&mut self, view: &EffectView) {
         view.view.setHidden(false);
+        self.changed.push(view.view.clone());
     }
 
     fn hide(&mut self, view: &EffectView) {
@@ -744,6 +804,7 @@ mod tests {
                 host: &host,
                 gpui_view: &gpui_view,
                 containers: &[],
+                changed: Vec::new(),
             }
             .create();
             Self {
@@ -759,6 +820,7 @@ mod tests {
                 host: &self.host,
                 gpui_view: &self.gpui_view,
                 containers: &[],
+                changed: Vec::new(),
             }
             .apply(&self.view, &placement, self.applied.as_ref());
             self.applied = Some(placement);
@@ -793,6 +855,7 @@ mod tests {
                 intensity: 0.3,
                 seed: 7,
             }),
+            display_p3: true,
         }
     }
 
@@ -856,6 +919,28 @@ mod tests {
         assert_eq!(name(&harness), None);
     }
 
+    #[test]
+    fn a_rounded_material_curves_its_corners_like_the_hole_gpui_cuts_for_it() {
+        let mut harness = Harness::new();
+        let mut placement = panel(VisualEffectMaterial::Raw(29));
+        placement.mask = EffectMask::Rounded {
+            radius: 10.,
+            corners: 15,
+        };
+        harness.apply(placement);
+        let layer: Option<Retained<AnyObject>> = unsafe { msg_send![&*harness.view.view, layer] };
+        let layer = layer.expect("a layer-backed view");
+        let curve: Retained<NSString> = unsafe { msg_send![&*layer, cornerCurve] };
+        let radius: f64 = unsafe { msg_send![&*layer, cornerRadius] };
+        assert_eq!(radius, 10.);
+        assert_eq!(
+            curve.to_string(),
+            "circular",
+            "GPUI's rounded rects and the cutout above the material are circular arcs; a continuous \
+             curve leaves slivers at each corner where the window's grey shows"
+        );
+    }
+
     fn sublayers(layer: &AnyObject) -> Vec<*const AnyObject> {
         let sublayers: Option<Retained<NSArray<AnyObject>>> =
             unsafe { msg_send![layer, sublayers] };
@@ -909,6 +994,42 @@ mod tests {
             assert!(!color_of(&stack.base).is_null());
             let frame: NSRect = msg_send![&*stack.grain, frame];
             assert_eq!(frame.size, NSSize::new(50., 30.));
+        }
+    }
+
+    fn gradient_space(harness: &Harness) -> String {
+        let stack = harness.view.layers.borrow();
+        let stack = stack.as_ref().expect("a layer stack");
+        let colors: Option<Retained<NSArray<AnyObject>>> =
+            unsafe { msg_send![&*stack.gradient, colors] };
+        let first = colors
+            .and_then(|colors| colors.firstObject())
+            .expect("the base gradient has colours");
+        let color: *const CGColor = Retained::as_ptr(&first).cast();
+        let space = CGColor::color_space(unsafe { color.as_ref() }).expect("a colour space");
+        objc2_core_graphics::CGColorSpace::name(Some(&space))
+            .expect("a named colour space")
+            .to_string()
+    }
+
+    #[test]
+    fn effect_layers_paint_their_gradients_in_the_colour_space_they_were_given() {
+        for (display_p3, space) in [
+            (false, "kCGColorSpaceExtendedSRGB"),
+            (true, "kCGColorSpaceExtendedDisplayP3"),
+        ] {
+            let mut harness = Harness::new();
+            let mut placement = panel(VisualEffectMaterial::Raw(29));
+            placement.layers = Some(Arc::new(VisualEffectLayers {
+                display_p3,
+                ..panel_layers()
+            }));
+            harness.apply(placement);
+            assert_eq!(
+                gradient_space(&harness),
+                space,
+                "a custom theme's sRGB colours stay sRGB in the hover sidebar"
+            );
         }
     }
 

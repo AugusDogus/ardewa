@@ -270,7 +270,7 @@ class ReleaseScriptTests(unittest.TestCase):
         self.assertEqual(self.run_release().returncode, 64)
         self.assertEqual(self.run_release('0.2.44', '--bogus').returncode, 64)
         self.assertIn('neither a stable', self.run_release('0.2.44-rc.1').stderr)
-        self.assertIn('MARKETING_VERSION', self.run_release('99.0.0').stderr)
+        self.assertIn('ARDIA_VERSION', self.run_release('99.0.0').stderr)
         self.assertIn('needs exact, nearest or a directory', self.run_release('99.0.0', '--engine').stderr)
 
     def test_script_is_valid_bash_without_comments(self):
@@ -350,9 +350,7 @@ class ReleaseOptionalRpmTests(unittest.TestCase):
         (repo / 'scripts/linux').mkdir()
         shutil.copy(LINUX / 'release.sh', repo / 'scripts/linux/release.sh')
         shutil.copy(REPO / 'scripts/lib/releases.sh', repo / 'scripts/lib/releases.sh')
-        pbx = repo / 'apps/browser/macos/Ardia.xcodeproj/project.pbxproj'
-        pbx.parent.mkdir(parents=True)
-        pbx.write_text(f'MARKETING_VERSION = {self.VERSION};\n')
+        (repo / 'version.env').write_text(f'ARDIA_VERSION={self.VERSION}\nARDIA_BUILD=1\nARDIA_MIN_MACOS=14.0\n')
         notes = repo / f'docs/release-notes/{self.VERSION}.md'
         notes.parent.mkdir(parents=True)
         notes.write_text('notes\n')

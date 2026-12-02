@@ -500,6 +500,7 @@ fn ask(lab: &Lab, run: &mut WebKitAskRun, notifications: bool) {
             main_frame: true,
             origin: Some(here),
             autofill: false,
+            page_url: None,
         };
         lab.app.install_webkit_notifications();
         lab.app.webkit_notification(&run.tab, &message);

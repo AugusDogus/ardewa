@@ -41,7 +41,91 @@ impl Tx<'_> {
                     .cloned()
                     .collect();
                 if block.len() > 1 {
-                    tab_ids = groups::place_block(&tab_ids, &block);
+                    let group_of = |t: &TabId| {
+                        self.s
+                            .groups
+                            .values()
+                            .filter(|g| g.tab_ids.contains(t))
+                            .max_by_key(|g| groups::depth(&self.s.groups, g.id.as_str()))
+                            .map(|g| g.id.clone())
+                    };
+                    let mut inside_group: Option<GroupId> = None;
+                    let mut mixed_groups = false;
+                    let mut has_outside = false;
+                    for t in &block {
+                        match group_of(t) {
+                            Some(gid) => match &inside_group {
+                                None => inside_group = Some(gid),
+                                Some(prev) if *prev != gid => mixed_groups = true,
+                                _ => {}
+                            },
+                            None => has_outside = true,
+                        }
+                    }
+                    let placed_around_group = if !mixed_groups
+                        && has_outside
+                        && let Some(gid) = inside_group
+                        && let Some(group) = self.s.groups.get(&gid)
+                    {
+                        let members: HashSet<&TabId> = group.tab_ids.iter().collect();
+                        let spots: Vec<usize> = tab_ids
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, t)| members.contains(t).then_some(i))
+                            .collect();
+                        let (Some(&low), Some(&high)) = (spots.first(), spots.last()) else {
+                            continue;
+                        };
+                        let block_set: HashSet<&TabId> = block.iter().collect();
+                        let touches_left = block_set.contains(&tab_ids[low]);
+                        let touches_right = block_set.contains(&tab_ids[high]);
+                        if touches_left != touches_right {
+                            let inside: Vec<TabId> = block
+                                .iter()
+                                .filter(|t| members.contains(t))
+                                .cloned()
+                                .collect();
+                            let outside: Vec<TabId> = block
+                                .iter()
+                                .filter(|t| !members.contains(t))
+                                .cloned()
+                                .collect();
+                            let mut rest: Vec<TabId> = tab_ids
+                                .iter()
+                                .filter(|t| !block_set.contains(t))
+                                .cloned()
+                                .collect();
+                            if touches_left {
+                                let anchor = tab_ids[low..=high]
+                                    .iter()
+                                    .find(|t| !block_set.contains(t))
+                                    .and_then(|t| rest.iter().position(|id| id == t))
+                                    .unwrap_or(0);
+                                let mut ordered = outside;
+                                ordered.extend(inside);
+                                rest.splice(anchor..anchor, ordered);
+                            } else {
+                                let anchor = tab_ids[low..=high]
+                                    .iter()
+                                    .rev()
+                                    .find(|t| !block_set.contains(t))
+                                    .and_then(|t| rest.iter().position(|id| id == t))
+                                    .map_or(rest.len(), |i| i + 1);
+                                let mut ordered = inside;
+                                ordered.extend(outside);
+                                rest.splice(anchor..anchor, ordered);
+                            }
+                            tab_ids = rest;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if !placed_around_group {
+                        tab_ids = groups::place_block(&tab_ids, &block);
+                    }
                 }
             }
         }
@@ -247,6 +331,7 @@ impl Tx<'_> {
         &mut self,
         window: &WindowId,
         tabs: &[TabId],
+        moved: Vec<TabId>,
     ) -> Result<(), ActionError> {
         let w = self.require_window(window)?;
         let wanted: HashSet<&TabId> = tabs.iter().collect();
@@ -271,6 +356,8 @@ impl Tx<'_> {
         if let Some(w) = self.window_mut(window) {
             w.tab_ids = arranged;
         }
+        self.sidebar_moves
+            .extend(moved.into_iter().filter(|t| wanted.contains(t)));
         self.reorder_window(window);
         Ok(())
     }

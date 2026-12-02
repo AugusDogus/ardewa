@@ -77,6 +77,7 @@ impl Tx<'_> {
         let parent_group = parent.and_then(|p| was.get(p)).cloned();
         let pinned = parent_group.as_ref().map_or(pinned, |p| p.pinned);
         let moving: HashSet<TabId> = g.tab_ids.iter().cloned().collect();
+        self.sidebar_moves.extend(g.tab_ids.iter().cloned());
         let staying: HashSet<GroupId> = parent_group
             .as_ref()
             .map(|p| {

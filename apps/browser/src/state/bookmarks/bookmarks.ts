@@ -268,8 +268,8 @@ export const createBookmarksSlice: StateCreator<BrowserState, [], [], BookmarksS
     const target = parentId && b.nodes[parentId]?.kind === "folder" ? parentId : roots.bar;
     const ids = drafts.map((d) => build(d, target));
     const parent = nodes[target] as BookmarkFolder;
-    const children = [...parent.children];
-    children.splice(Math.min(index ?? children.length, children.length), 0, ...ids);
+    const at = Math.min(index ?? parent.children.length, parent.children.length);
+    const children = [...parent.children.slice(0, at), ...ids, ...parent.children.slice(at)];
     nodes[target] = { ...parent, children };
     set({ bookmarks: { ...b, nodes } });
     return ids;

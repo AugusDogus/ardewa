@@ -167,7 +167,7 @@ mod mac {
     use std::time::Duration;
 
     use objc2::msg_send;
-    use objc2::rc::Retained;
+    use objc2::rc::{Retained, Weak};
     use objc2::runtime::{AnyClass, AnyObject};
     use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 
@@ -199,6 +199,8 @@ mod mac {
     }
 
     struct Watched {
+        native: Weak<AnyObject>,
+        registration: u64,
         window: WindowId,
         records_last_frame: bool,
         generation: u64,
@@ -209,6 +211,8 @@ mod mac {
     }
 
     struct Aux {
+        native: Weak<AnyObject>,
+        registration: u64,
         key: &'static str,
         generation: u64,
         tokens: Vec<Retained<AnyObject>>,
@@ -218,9 +222,97 @@ mod mac {
     struct Book {
         watched: HashMap<usize, Watched>,
         aux: HashMap<usize, Aux>,
-        last_placed: Option<usize>,
+        last_placed: Option<(usize, Weak<AnyObject>)>,
+        next_registration: u64,
         defaults: Option<Retained<AnyObject>>,
         defaults_dir: Option<std::path::PathBuf>,
+    }
+
+    fn next_registration(book: &mut Book) -> u64 {
+        book.next_registration = book.next_registration.wrapping_add(1);
+        book.next_registration
+    }
+
+    fn prune_dead() {
+        let mut stale_tokens = Vec::new();
+        BOOK.with(|book| {
+            let mut book = book.borrow_mut();
+            if book
+                .last_placed
+                .as_ref()
+                .is_some_and(|(_, weak)| weak.load().is_none())
+            {
+                book.last_placed = None;
+            }
+            let dead_watched: Vec<usize> = book
+                .watched
+                .iter()
+                .filter(|(_, w)| w.native.load().is_none())
+                .map(|(k, _)| *k)
+                .collect();
+            for key in dead_watched {
+                if let Some(w) = book.watched.remove(&key) {
+                    stale_tokens.extend(w.tokens);
+                }
+            }
+            let dead_aux: Vec<usize> = book
+                .aux
+                .iter()
+                .filter(|(_, a)| a.native.load().is_none())
+                .map(|(k, _)| *k)
+                .collect();
+            for key in dead_aux {
+                if let Some(a) = book.aux.remove(&key) {
+                    stale_tokens.extend(a.tokens);
+                }
+            }
+        });
+        remove(stale_tokens);
+    }
+
+    extern "C" fn invoke_on_main<F: FnOnce() + Send + 'static>(context: *mut c_void) {
+        let mut slot = unsafe { Box::from_raw(context.cast::<Option<F>>()) };
+        if let Some(work) = slot.take() {
+            work();
+        }
+    }
+
+    fn run_on_main<F: FnOnce() + Send + 'static>(work: F) {
+        if on_main_thread() {
+            work();
+            return;
+        }
+        let context = Box::into_raw(Box::new(Some(work))).cast::<c_void>();
+        unsafe {
+            dispatch_after_f(0, &raw const _dispatch_main_q, context, invoke_on_main::<F>);
+        }
+    }
+
+    fn weak_window(window: *mut AnyObject) -> Option<Weak<AnyObject>> {
+        let retained = unsafe { Retained::retain(window) }?;
+        Some(Weak::from_retained(&retained))
+    }
+
+    fn load_watched(key: usize) -> Option<Retained<AnyObject>> {
+        let weak = BOOK.with(|book| book.borrow().watched.get(&key).map(|w| w.native.clone()))?;
+        match weak.load() {
+            Some(window) => Some(window),
+            None => {
+                forget(key);
+                None
+            }
+        }
+    }
+
+    fn load_aux(key: usize) -> Option<Retained<AnyObject>> {
+        let weak = BOOK.with(|book| book.borrow().aux.get(&key).map(|a| a.native.clone()))?;
+        match weak.load() {
+            Some(window) => Some(window),
+            None => {
+                forget_aux(key);
+                None
+            }
+        }
     }
 
     thread_local! {
@@ -438,28 +530,58 @@ mod mac {
             })
     }
 
-    unsafe fn cascade_source() -> Option<*mut AnyObject> {
+    unsafe fn cascade_source() -> Option<Retained<AnyObject>> {
         unsafe {
             let key: *mut AnyObject = msg_send![app(), keyWindow];
             let main: *mut AnyObject = msg_send![app(), mainWindow];
-            let last = BOOK
-                .with(|book| book.borrow().last_placed)
-                .map_or(std::ptr::null_mut(), |p| p as *mut AnyObject);
-            if let Some(found) = [key, main, last].into_iter().find(|w| is_main_window(*w)) {
-                return Some(found);
+            for candidate in [key, main] {
+                if is_main_window(candidate)
+                    && let Some(retained) = Retained::retain(candidate)
+                {
+                    return Some(retained);
+                }
             }
-            let mains: Vec<usize> = BOOK.with(|book| {
+            let last = BOOK.with(|book| book.borrow().last_placed.clone());
+            if let Some((last_key, weak)) = last {
+                match weak.load() {
+                    Some(retained) if is_main_window(Retained::as_ptr(&retained).cast_mut()) => {
+                        return Some(retained);
+                    }
+                    Some(_) => {}
+                    None => {
+                        BOOK.with(|book| {
+                            let mut book = book.borrow_mut();
+                            if book
+                                .last_placed
+                                .as_ref()
+                                .is_some_and(|(k, _)| *k == last_key)
+                            {
+                                book.last_placed = None;
+                            }
+                        });
+                    }
+                }
+            }
+            let mains: Vec<(usize, Weak<AnyObject>)> = BOOK.with(|book| {
                 book.borrow()
                     .watched
                     .iter()
                     .filter(|(_, w)| w.records_last_frame)
-                    .map(|(key, _)| *key)
+                    .map(|(key, w)| (*key, w.native.clone()))
                     .collect()
             });
-            mains.into_iter().map(|p| p as *mut AnyObject).find(|w| {
-                let visible: bool = msg_send![*w, isVisible];
-                visible
-            })
+            for (key, weak) in mains {
+                match weak.load() {
+                    Some(window) => {
+                        let visible: bool = msg_send![&*window, isVisible];
+                        if visible {
+                            return Some(window);
+                        }
+                    }
+                    None => forget(key),
+                }
+            }
+            None
         }
     }
 
@@ -488,7 +610,7 @@ mod mac {
                     let _: () = msg_send![window, setFrame: kept, display: false];
                 }
             } else if let Some(source) = cascade_source() {
-                let from: NSRect = msg_send![source, frame];
+                let from: NSRect = msg_send![&*source, frame];
                 let sized = NSRect::new(NSPoint::new(0.0, 0.0), from.size);
                 let _: () = msg_send![window, setFrame: sized, display: false];
                 let top_left = NSPoint::new(from.origin.x, from.origin.y + from.size.height);
@@ -506,6 +628,7 @@ mod mac {
         if !crate::acted_full_screen::plausible_object(handle) || !on_main_thread() {
             return None;
         }
+        prune_dead();
         let window = handle.0.cast::<AnyObject>();
         let small = placement.kind == WindowKind::LittleArdia;
         let fit = unsafe {
@@ -516,8 +639,8 @@ mod mac {
                 None
             }
         };
-        if !small {
-            BOOK.with(|book| book.borrow_mut().last_placed = Some(window as usize));
+        if !small && let Some(weak) = weak_window(window) {
+            BOOK.with(|book| book.borrow_mut().last_placed = Some((window as usize, weak)));
         }
         fit
     }
@@ -528,13 +651,12 @@ mod mac {
         block: &block2::RcBlock<dyn Fn(*mut AnyObject)>,
     ) -> Option<Retained<AnyObject>> {
         unsafe {
-            let queue: *mut AnyObject = msg_send![objc2::class!(NSOperationQueue), mainQueue];
             let name = NSString::from_str(name);
             let token: *mut AnyObject = msg_send![
                 center(),
                 addObserverForName: &*name,
                 object: window,
-                queue: queue,
+                queue: std::ptr::null_mut::<AnyObject>(),
                 usingBlock: &**block
             ];
             Retained::retain(token)
@@ -551,6 +673,7 @@ mod mac {
 
     struct Due {
         window: usize,
+        registration: u64,
         generation: u64,
         aux: bool,
     }
@@ -572,10 +695,9 @@ mod mac {
         let due = unsafe { Box::from_raw(context.cast::<Due>()) };
         if due.aux {
             let current = BOOK.with(|book| {
-                book.borrow()
-                    .aux
-                    .get(&due.window)
-                    .is_some_and(|aux| aux.generation == due.generation)
+                book.borrow().aux.get(&due.window).is_some_and(|aux| {
+                    aux.registration == due.registration && aux.generation == due.generation
+                })
             });
             if current {
                 save_aux(due.window);
@@ -583,25 +705,29 @@ mod mac {
             return;
         }
         let current = BOOK.with(|book| {
-            book.borrow()
-                .watched
-                .get(&due.window)
-                .is_some_and(|w| w.generation == due.generation && w.unreported)
+            book.borrow().watched.get(&due.window).is_some_and(|w| {
+                w.registration == due.registration && w.generation == due.generation && w.unreported
+            })
         });
         if current {
             report(due.window);
         }
     }
 
-    fn changed(key: usize, change: FrameChange) {
-        let window = key as *mut AnyObject;
-        let live: bool = unsafe { msg_send![window, inLiveResize] };
+    fn changed(key: usize, registration: u64, change: FrameChange) {
+        let Some(window) = load_watched(key) else {
+            return;
+        };
+        let live: bool = unsafe { msg_send![&*window, inLiveResize] };
         let Some(delay) = super::report_delay(change, live) else {
             return;
         };
         let generation = BOOK.with(|book| {
             let mut book = book.borrow_mut();
             let watched = book.watched.get_mut(&key)?;
+            if watched.registration != registration {
+                return None;
+            }
             watched.generation += 1;
             watched.unreported = true;
             Some(watched.generation)
@@ -611,6 +737,7 @@ mod mac {
                 delay,
                 Due {
                     window: key,
+                    registration,
                     generation,
                     aux: false,
                 },
@@ -619,7 +746,9 @@ mod mac {
     }
 
     fn report(key: usize) {
-        let window = key as *mut AnyObject;
+        let Some(window) = load_watched(key) else {
+            return;
+        };
         let Some((id, records_last_frame, fit, sink)) = BOOK.with(|book| {
             let mut book = book.borrow_mut();
             let watched = book.watched.get_mut(&key)?;
@@ -634,15 +763,17 @@ mod mac {
             return;
         };
         let (frame, full_screen, has_parent) = unsafe {
-            let frame: NSRect = msg_send![window, frame];
-            let style: usize = msg_send![window, styleMask];
-            let parent: *mut AnyObject = msg_send![window, parentWindow];
+            let frame: NSRect = msg_send![&*window, frame];
+            let style: usize = msg_send![&*window, styleMask];
+            let parent: *mut AnyObject = msg_send![&*window, parentWindow];
             (frame, style & FULL_SCREEN_MASK != 0, !parent.is_null())
         };
         if !super::reportable(full_screen, has_parent) {
             return;
         }
-        if records_last_frame && let Some(text) = unsafe { descriptor(window) } {
+        if records_last_frame
+            && let Some(text) = unsafe { descriptor(Retained::as_ptr(&window).cast_mut()) }
+        {
             save_string(super::LAST_FRAME_KEY, &text);
         }
         let size = [frame.size.width, frame.size.height];
@@ -665,11 +796,23 @@ mod mac {
     fn forget(key: usize) {
         BOOK.with(|book| {
             let mut book = book.borrow_mut();
-            if book.last_placed == Some(key) {
+            if book.last_placed.as_ref().is_some_and(|(k, _)| *k == key) {
                 book.last_placed = None;
             }
         });
         unwatch(key);
+    }
+
+    fn forget_registration(key: usize, registration: u64) {
+        let matches = BOOK.with(|book| {
+            book.borrow()
+                .watched
+                .get(&key)
+                .is_some_and(|w| w.registration == registration)
+        });
+        if matches {
+            forget(key);
+        }
     }
 
     pub fn watch(
@@ -682,9 +825,14 @@ mod mac {
         if !crate::acted_full_screen::plausible_object(handle) || !on_main_thread() {
             return;
         }
+        prune_dead();
         let native = handle.0.cast::<AnyObject>();
+        let Some(weak) = weak_window(native) else {
+            return;
+        };
         let key = native as usize;
         unwatch(key);
+        let registration = BOOK.with(|book| next_registration(&mut book.borrow_mut()));
         let mut tokens = Vec::new();
         for (name, change) in [
             ("NSWindowDidMoveNotification", FrameChange::Moved),
@@ -695,19 +843,33 @@ mod mac {
             ("NSWindowDidResizeNotification", FrameChange::Resized),
         ] {
             let block: block2::RcBlock<dyn Fn(*mut AnyObject)> =
-                block2::RcBlock::new(move |_note: *mut AnyObject| changed(key, change));
+                block2::RcBlock::new(move |_note: *mut AnyObject| {
+                    run_on_main(move || changed(key, registration, change));
+                });
             tokens.extend(observe(native, name, &block));
         }
         let closing: block2::RcBlock<dyn Fn(*mut AnyObject)> =
             block2::RcBlock::new(move |_note: *mut AnyObject| {
-                flush_key(key);
-                forget(key);
+                run_on_main(move || {
+                    let matches = BOOK.with(|book| {
+                        book.borrow()
+                            .watched
+                            .get(&key)
+                            .is_some_and(|w| w.registration == registration)
+                    });
+                    if matches {
+                        flush_key(key);
+                        forget_registration(key, registration);
+                    }
+                });
             });
         tokens.extend(observe(native, "NSWindowWillCloseNotification", &closing));
         BOOK.with(|book| {
             book.borrow_mut().watched.insert(
                 key,
                 Watched {
+                    native: weak,
+                    registration,
                     window,
                     records_last_frame: super::records_last_frame(kind),
                     generation: 0,
@@ -722,6 +884,7 @@ mod mac {
             Duration::ZERO,
             Due {
                 window: key,
+                registration,
                 generation: 0,
                 aux: false,
             },
@@ -729,6 +892,9 @@ mod mac {
     }
 
     fn flush_key(key: usize) -> bool {
+        if load_watched(key).is_none() {
+            return false;
+        }
         let pending = BOOK.with(|book| {
             book.borrow()
                 .watched
@@ -761,6 +927,7 @@ mod mac {
         if !on_main_thread() {
             return;
         }
+        prune_dead();
         let keys: Vec<usize> = BOOK.with(|book| book.borrow().watched.keys().copied().collect());
         for key in keys {
             flush_key(key);
@@ -768,10 +935,13 @@ mod mac {
     }
 
     fn save_aux(key: usize) {
+        let Some(window) = load_aux(key) else {
+            return;
+        };
         let Some(name) = BOOK.with(|book| book.borrow().aux.get(&key).map(|aux| aux.key)) else {
             return;
         };
-        if let Some(text) = unsafe { descriptor(key as *mut AnyObject) } {
+        if let Some(text) = unsafe { descriptor(Retained::as_ptr(&window).cast_mut()) } {
             save_string(name, &text);
         }
     }
@@ -779,6 +949,18 @@ mod mac {
     fn forget_aux(key: usize) {
         let tokens = BOOK.with(|book| book.borrow_mut().aux.remove(&key).map(|aux| aux.tokens));
         remove(tokens.unwrap_or_default());
+    }
+
+    fn forget_aux_registration(key: usize, registration: u64) {
+        let matches = BOOK.with(|book| {
+            book.borrow()
+                .aux
+                .get(&key)
+                .is_some_and(|aux| aux.registration == registration)
+        });
+        if matches {
+            forget_aux(key);
+        }
     }
 
     unsafe fn visible_size(window: *mut AnyObject) -> Option<[f64; 2]> {
@@ -899,8 +1081,13 @@ mod mac {
         if native.is_null() || !on_main_thread() {
             return;
         }
+        prune_dead();
+        let Some(weak) = weak_window(native) else {
+            return;
+        };
         let key = native as usize;
         forget_aux(key);
+        let registration = BOOK.with(|book| next_registration(&mut book.borrow_mut()));
         unsafe {
             if let Some((design, _)) = super::aux_sizes(kind) {
                 let content =
@@ -933,35 +1120,53 @@ mod mac {
         ] {
             let block: block2::RcBlock<dyn Fn(*mut AnyObject)> =
                 block2::RcBlock::new(move |_note: *mut AnyObject| {
-                    let generation = BOOK.with(|book| {
-                        let mut book = book.borrow_mut();
-                        let aux = book.aux.get_mut(&key)?;
-                        aux.generation += 1;
-                        Some(aux.generation)
+                    run_on_main(move || {
+                        let generation = BOOK.with(|book| {
+                            let mut book = book.borrow_mut();
+                            let aux = book.aux.get_mut(&key)?;
+                            if aux.registration != registration {
+                                return None;
+                            }
+                            aux.generation += 1;
+                            Some(aux.generation)
+                        });
+                        if let Some(generation) = generation {
+                            after(
+                                super::AUX_FRAME_SAVE_DELAY,
+                                Due {
+                                    window: key,
+                                    registration,
+                                    generation,
+                                    aux: true,
+                                },
+                            );
+                        }
                     });
-                    if let Some(generation) = generation {
-                        after(
-                            super::AUX_FRAME_SAVE_DELAY,
-                            Due {
-                                window: key,
-                                generation,
-                                aux: true,
-                            },
-                        );
-                    }
                 });
             tokens.extend(observe(native, name, &block));
         }
         let closing: block2::RcBlock<dyn Fn(*mut AnyObject)> =
             block2::RcBlock::new(move |_note: *mut AnyObject| {
-                save_aux(key);
-                forget_aux(key);
+                run_on_main(move || {
+                    let matches = BOOK.with(|book| {
+                        book.borrow()
+                            .aux
+                            .get(&key)
+                            .is_some_and(|aux| aux.registration == registration)
+                    });
+                    if matches {
+                        save_aux(key);
+                        forget_aux_registration(key, registration);
+                    }
+                });
             });
         tokens.extend(observe(native, "NSWindowWillCloseNotification", &closing));
         BOOK.with(|book| {
             book.borrow_mut().aux.insert(
                 key,
                 Aux {
+                    native: weak,
+                    registration,
                     key: name,
                     generation: 0,
                     tokens,

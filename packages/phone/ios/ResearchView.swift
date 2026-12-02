@@ -196,7 +196,7 @@ struct ResearchView: View {
     if !session.sources.isEmpty {
       return session.sources.map { Chip(id: $0.url.absoluteString, number: $0.id, url: $0.url, site: $0.siteName, title: $0.title) }
     }
-    return session.links.prefix(ResearchSearch.resultLimit).map { link in
+    return session.links.filter { ResearchAddressPolicy.allows($0.url) }.prefix(ResearchSearch.resultLimit).map { link in
       Chip(id: link.url.absoluteString, number: nil, url: link.url, site: link.url.host()?.replacingOccurrences(of: "www.", with: "") ?? "", title: link.title)
     }
   }
@@ -224,7 +224,10 @@ struct ResearchView: View {
   private func chipLabel(_ chip: Chip) -> some View {
     VStack(alignment: .leading, spacing: Spacing.hairline) {
       HStack(spacing: 6) {
-        FaviconImage(iconURL: nil, pageURL: chip.url.absoluteString, size: 16)
+        MonogramTile(pageURL: chip.url.absoluteString)
+          .frame(width: 16, height: 16)
+          .clipShape(.rect(cornerRadius: 16 * 0.26, style: .continuous))
+          .accessibilityHidden(true)
         Text(chip.site)
           .font(.caption.weight(.semibold))
           .lineLimit(1)

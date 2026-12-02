@@ -13,6 +13,17 @@ pub const LABEL_CELL_INSET: f32 = 2.0;
 static TABULAR_DIGITS: LazyLock<FontFeatures> =
     LazyLock::new(|| FontFeatures(Arc::new(vec![("tnum".into(), 1)])));
 
+#[cfg(test)]
+thread_local! {
+    static PAINTED_LABELS: std::cell::RefCell<Vec<(Bounds<Pixels>, Hsla)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_painted_labels() -> Vec<(Bounds<Pixels>, Hsla)> {
+    PAINTED_LABELS.with(|labels| std::mem::take(&mut *labels.borrow_mut()))
+}
+
 pub struct FadeLabel {
     text: SharedString,
     color: Hsla,
@@ -163,6 +174,8 @@ impl Element for FadeLabel {
         let Some(ShapedLabel { line, fades }) = line.take() else {
             return;
         };
+        #[cfg(test)]
+        PAINTED_LABELS.with(|labels| labels.borrow_mut().push((bounds, self.color)));
         let line_height = self.line_height;
         let text_inset = self.text_inset;
         let draw = |window: &mut Window, cx: &mut App| {

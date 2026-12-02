@@ -693,8 +693,8 @@ Paths go in as `-D` parameters, never into the profile's text.
   reads only itself), any other app's temp files, `/Applications`, `/etc` beyond the files above, pathname sockets,
   shared memory, IOKit, Apple Events, Launch Services, launchd jobs, preference writes and notifications.
 
-`PluginSandboxEscapeTests.swift` proves each line from inside a sandbox, and `mac.yml`'s Swift job runs it on pull
-requests that touch `PluginCore`, `PluginProcess.swift`, `plugin-*` or the import readers.
+The React Native app's `PluginSandboxEscapeTests.swift` proved each line from inside a sandbox; it is in git history,
+and the GPUI app's plugin host (`packages/plugin-broker`, `crates/ardia-app/src/plugins`) carries the rules now.
 
 ### programs
 
@@ -1255,11 +1255,8 @@ The control socket's protocol 4 adds `plugins`, `plugins.enable` (`{"waiting": t
 - `lib/pluginPageBar.ts` and `state/plugins/{siteSwitches,typedAddresses,pageBarDocuments,pageBar,pageBarPanes,hostActions,pageBarCommits}.ts`:
   the `siteSwitches` and `pageBar` contributions' host side; `components/plugins/PluginPageBar.tsx`, `PageBarButtons.tsx`,
   `SiteSwitchRows.tsx` draw them.
-- `platform/plugins.ts` binds `ArdiaPlugins` (`packages/shell/ios/PluginsModule.swift`, `PluginProcess.swift`,
-  `PluginHost.swift`, `PluginHostFetch.swift`, `PluginPageView.swift`, `PluginSchemeHandler.swift`, `PluginCore/`
-  (`PluginSandbox`, `PluginFiles`, `PluginFetchPolicy`, `PluginStorage`, `PluginProcessTree`, `PluginRuns`,
-  `PluginLifecycle`, `PluginPage*`), tested by `packages/shell/plugin-tests` with `swift test`), and
-  `packages/shell/plugin-host` is the host.
+- `platform/plugins.ts` binds `ArdiaPlugins`, which the desktop hosts serve; on the Mac the GPUI app serves plugins
+  itself (`crates/ardia-app/src/plugins`) with `packages/plugin-broker`'s host.
 - UI: `components/settings/panes/Plugins.tsx`, `components/plugins/` (`PluginPage`, `PluginSidePanel`,
   `PluginOverlays`, `PluginToolbarItems`, `PluginSidebarViews`, the native node renderer, the consent sheets).
 - The example plugin used by the tests: `tests/fixtures/plugins/example/`.

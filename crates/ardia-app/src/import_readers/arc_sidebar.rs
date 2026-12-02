@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
 use std::path::Path;
 
 use serde_json::{Map, Value};
@@ -18,20 +17,18 @@ pub struct ArcSidebar {
 
 pub fn bounded_read(file: &Path, within: &Path, limit: u64) -> Option<Vec<u8>> {
     let root = within.canonicalize().ok()?;
-    let meta = std::fs::symlink_metadata(file).ok()?;
-    if !meta.file_type().is_file() || meta.len() > limit {
+    let crate::opened_file::Opened::File(opened, meta) =
+        crate::opened_file::open(file, crate::opened_file::Links::Refuse)
+    else {
+        return None;
+    };
+    if !meta.is_file() || meta.len() > limit {
         return None;
     }
-    if !file.canonicalize().ok()?.starts_with(&root) {
+    if !crate::opened_file::opened_path(&opened)?.starts_with(&root) {
         return None;
     }
-    let mut out = Vec::new();
-    std::fs::File::open(file)
-        .ok()?
-        .take(limit + 1)
-        .read_to_end(&mut out)
-        .ok()?;
-    (out.len() as u64 <= limit).then_some(out)
+    crate::opened_file::read_limited(opened, limit)
 }
 
 pub fn load(arc_folder: &Path) -> Option<ArcSidebar> {
@@ -131,7 +128,8 @@ fn tab(item: &Map<String, Value>, pinned: bool) -> Option<ImportedTab> {
         last_active: tab
             .get("timeLastActiveAt")
             .and_then(Value::as_f64)
-            .map(|t| (t + 978_307_200.0) * 1000.0),
+            .map(|t| (t + 978_307_200.0) * 1000.0)
+            .filter(|ms| ms.is_finite()),
         ..ImportedTab::default()
     })
 }
@@ -179,6 +177,7 @@ impl<'a> Items<'a> {
     }
 
     fn listed(&self, id: &str) -> Vec<&'a str> {
+        let mut seen = HashSet::new();
         self.get(id)
             .and_then(|item| item.get("childrenIds"))
             .and_then(Value::as_array)
@@ -186,6 +185,7 @@ impl<'a> Items<'a> {
             .flatten()
             .filter_map(Value::as_str)
             .filter_map(|child| self.by_id.get_key_value(child).map(|(k, _)| *k))
+            .filter(|child| seen.insert(*child))
             .collect()
     }
 
@@ -251,6 +251,9 @@ fn tree<'a>(
                 Some(role),
             ));
         } else if list.is_some() {
+            if depth + 1 >= 64 || seen.contains(child) {
+                continue;
+            }
             let kids = tree(child, items, seen, depth + 1);
             out.push(folder(
                 custom_title(item).unwrap_or_else(|| "Folder".into()),
@@ -258,6 +261,9 @@ fn tree<'a>(
                 None,
             ));
         } else if is_split(item) {
+            if depth + 1 >= 64 || seen.contains(child) {
+                continue;
+            }
             let panes = tree(child, items, seen, depth + 1);
             if panes.len() >= 2 && panes.iter().all(|p| p.url.is_some()) {
                 out.push(folder(
@@ -323,7 +329,8 @@ fn emoji(icon: Option<&Value>) -> Option<String> {
     }
     icon.get("emoji")
         .and_then(Value::as_u64)
-        .and_then(|n| char::from_u32(n as u32))
+        .and_then(|n| u32::try_from(n).ok())
+        .and_then(char::from_u32)
         .map(String::from)
 }
 
@@ -554,5 +561,238 @@ mod tests {
             ]
         );
         assert!(favorites.iter().all(|t| t.split_id.is_none() && t.pinned));
+    }
+
+    #[test]
+    fn malformed_cyclic_and_deep_sidebars_never_panic_or_duplicate_folders() {
+        let mut items: Vec<Value> = vec![
+            serde_json::json!("PIN"),
+            serde_json::json!({
+                "id": "PIN",
+                "childrenIds": ["F1", "F1", "F1", "T1", "T1", "D0", "MISSING"]
+            }),
+            serde_json::json!("F1"),
+            serde_json::json!({
+                "id": "F1",
+                "parentID": "PIN",
+                "title": "Loop A",
+                "childrenIds": ["F1", "F2", "T1"],
+                "data": { "list": {} }
+            }),
+            serde_json::json!("F2"),
+            serde_json::json!({
+                "id": "F2",
+                "parentID": "F1",
+                "title": "Loop B",
+                "childrenIds": ["F1", "F2"],
+                "data": { "list": {} }
+            }),
+            serde_json::json!("T1"),
+            serde_json::json!({
+                "id": "T1",
+                "parentID": "F1",
+                "data": {
+                    "tab": {
+                        "savedURL": "https://loop.example/",
+                        "savedTitle": "Loop Tab",
+                        "timeLastActiveAt": 1e308
+                    }
+                }
+            }),
+        ];
+        for depth in 0..75usize {
+            let id = format!("D{depth}");
+            let child = if depth + 1 < 75 {
+                vec![format!("D{}", depth + 1)]
+            } else {
+                vec!["DEEP-TAB".to_owned()]
+            };
+            items.push(serde_json::json!(id));
+            items.push(serde_json::json!({
+                "id": id,
+                "parentID": if depth == 0 { "PIN".to_owned() } else { format!("D{}", depth - 1) },
+                "title": format!("Level {depth}"),
+                "childrenIds": child,
+                "data": { "list": {} }
+            }));
+        }
+        items.push(serde_json::json!("DEEP-TAB"));
+        items.push(serde_json::json!({
+            "id": "DEEP-TAB",
+            "parentID": "D74",
+            "data": { "tab": { "savedURL": "https://deep.example/", "savedTitle": "Deep" } }
+        }));
+        let doc = serde_json::json!({
+            "sidebar": {
+                "containers": [
+                    { "global": {} },
+                    {
+                        "items": items,
+                        "spaces": [
+                            {
+                                "id": "S-LOOP",
+                                "title": "Cyclic",
+                                "profile": { "default": true },
+                                "containerIDs": ["pinned", "PIN"],
+                                "customInfo": {
+                                    "iconType": { "emoji": 0x1_0000_0041u64 }
+                                }
+                            }
+                        ]
+                    }
+                ]
+            }
+        });
+        let parsed = parse(&serde_json::to_vec(&doc).unwrap()).unwrap();
+        assert_eq!(parsed.spaces.len(), 1);
+        let space = &parsed.spaces[0];
+        assert_eq!(space.emoji, None);
+        let loop_folders: Vec<&PinNode> = space
+            .pinned
+            .iter()
+            .filter(|n| n.title == "Loop A")
+            .collect();
+        assert_eq!(loop_folders.len(), 1);
+        assert_eq!(loop_folders[0].children.len(), 2);
+        assert!(loop_folders[0].children[0].children.is_empty());
+        assert_eq!(space.tabs.len(), 0);
+        assert!(
+            parse(b"{}").is_err()
+                && parse(b"{").is_err()
+                && parse(br#"{"sidebar":{"containers":[]}}"#)
+                    .unwrap()
+                    .spaces
+                    .is_empty()
+        );
+        let tab_item = doc["sidebar"]["containers"][1]["items"][7]
+            .as_object()
+            .unwrap();
+        assert_eq!(tab(tab_item, true).unwrap().last_active, None);
+
+        let mut shared_items = Vec::new();
+        for depth in 0..63usize {
+            let id = format!("C{depth}");
+            let kids = if depth == 0 {
+                vec!["C1".to_owned(), "SHALLOW".to_owned()]
+            } else if depth + 1 < 63 {
+                vec![format!("C{}", depth + 1)]
+            } else {
+                vec!["P1".to_owned(), "P2".to_owned()]
+            };
+            shared_items.push(serde_json::json!(id));
+            shared_items.push(serde_json::json!({
+                "id": id,
+                "title": id,
+                "childrenIds": kids,
+                "data": { "list": {} }
+            }));
+        }
+        for (id, kids) in [
+            ("P1", vec!["LEAF"]),
+            ("P2", vec!["LEAF"]),
+            ("SHALLOW", vec!["LEAF"]),
+            ("LEAF", vec!["LEAF-TAB"]),
+        ] {
+            shared_items.push(serde_json::json!(id));
+            shared_items.push(serde_json::json!({
+                "id": id,
+                "title": id,
+                "childrenIds": kids,
+                "data": { "list": {} }
+            }));
+        }
+        shared_items.push(serde_json::json!("LEAF-TAB"));
+        shared_items.push(serde_json::json!({
+            "id": "LEAF-TAB",
+            "data": { "tab": { "savedURL": "https://leaf.example/", "savedTitle": "Leaf" } }
+        }));
+        let shared_doc = serde_json::json!({
+            "sidebar": {
+                "containers": [
+                    { "global": {} },
+                    {
+                        "items": shared_items,
+                        "spaces": [{
+                            "id": "S-DEPTH",
+                            "title": "Depth",
+                            "profile": { "default": true },
+                            "containerIDs": ["pinned", "C0"]
+                        }]
+                    }
+                ]
+            }
+        });
+        let shared_parsed = parse(&serde_json::to_vec(&shared_doc).unwrap()).unwrap();
+        let top = &shared_parsed.spaces[0].pinned;
+        let mut cursor = top;
+        for _ in 0..62 {
+            cursor = &cursor[0].children;
+        }
+        assert_eq!(cursor.len(), 2);
+        assert_eq!(cursor[0].children.len(), 0);
+        assert_eq!(cursor[1].children.len(), 0);
+        assert_eq!(top[1].title, "SHALLOW");
+        assert_eq!(top[1].children.len(), 1);
+        assert_eq!(top[1].children[0].children.len(), 1);
+        assert_eq!(
+            top[1].children[0].children[0].url.as_deref(),
+            Some("https://leaf.example/")
+        );
+    }
+
+    #[test]
+    fn large_multi_space_sidebar_parses_cleanly() {
+        let mut items = Vec::new();
+        let mut spaces = Vec::new();
+        for s in 0..12usize {
+            let pin_id = format!("PIN-{s}");
+            let unpin_id = format!("UNPIN-{s}");
+            let mut pin_kids = Vec::new();
+            let mut unpin_kids = Vec::new();
+            for i in 0..80usize {
+                let tid = format!("PT-{s}-{i}");
+                pin_kids.push(tid.clone());
+                items.push(serde_json::json!(tid));
+                items.push(serde_json::json!({
+                    "id": tid,
+                    "parentID": pin_id,
+                    "data": { "tab": { "savedURL": format!("https://pin-{s}-{i}.example/"), "savedTitle": format!("Pin {i}") } }
+                }));
+                let uid = format!("UT-{s}-{i}");
+                unpin_kids.push(uid.clone());
+                items.push(serde_json::json!(uid));
+                items.push(serde_json::json!({
+                    "id": uid,
+                    "parentID": unpin_id,
+                    "data": { "tab": { "savedURL": format!("https://open-{s}-{i}.example/"), "savedTitle": format!("Open {i}") } }
+                }));
+            }
+            items.push(serde_json::json!(pin_id));
+            items.push(serde_json::json!({ "id": pin_id, "childrenIds": pin_kids }));
+            items.push(serde_json::json!(unpin_id));
+            items.push(serde_json::json!({ "id": unpin_id, "childrenIds": unpin_kids }));
+            let profile = if s < 4 {
+                serde_json::json!({ "default": true })
+            } else {
+                serde_json::json!({ "custom": { "_0": { "directoryBasename": format!("Profile {}", s / 4) } } })
+            };
+            spaces.push(serde_json::json!({
+                "id": format!("SPACE-{s}"),
+                "title": format!("Space {s}"),
+                "profile": profile,
+                "containerIDs": ["pinned", pin_id, "unpinned", unpin_id],
+            }));
+        }
+        let doc = serde_json::json!({
+            "sidebar": { "containers": [ { "global": {} }, { "items": items, "spaces": spaces } ] }
+        });
+        let parsed = parse(&serde_json::to_vec(&doc).unwrap()).unwrap();
+        assert_eq!(parsed.spaces.len(), 12);
+        assert!(
+            parsed
+                .spaces
+                .iter()
+                .all(|s| s.pinned.len() == 80 && s.tabs.len() == 80)
+        );
     }
 }

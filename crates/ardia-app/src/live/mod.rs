@@ -1047,15 +1047,34 @@ fn worker(hub: std::sync::Weak<LiveHub>, jobs: Receiver<crate::counted::Counted<
                 }
             });
         }
-        if now >= next_tick {
+        let has_folders = !live.snapshot().folder_order.is_empty();
+        if has_folders && now >= next_tick {
             next_tick = now + TICK.as_millis() as i64;
             live.refresh_folders(live.due_folders(None), false);
         }
-        let wait_until = next_timer.unwrap_or(next_tick).min(next_tick);
+        let idle = !has_folders && next_timer.is_none();
+        if idle {
+            live.forget_shared_fetches();
+        }
         drop(live);
-        let wait =
-            Duration::from_millis((wait_until - now_ms()).clamp(1, TICK.as_millis() as i64) as u64);
-        match jobs.recv_timeout(wait) {
+        let received = if idle {
+            match jobs.recv() {
+                Ok(job) => Ok(job),
+                Err(_) => return,
+            }
+        } else {
+            let wait_until = match (has_folders, next_timer) {
+                (true, Some(timer)) => timer.min(next_tick),
+                (true, None) => next_tick,
+                (false, Some(timer)) => timer,
+                (false, None) => unreachable!(),
+            };
+            let wait = Duration::from_millis(
+                (wait_until - now_ms()).clamp(1, TICK.as_millis() as i64) as u64,
+            );
+            jobs.recv_timeout(wait)
+        };
+        match received {
             Ok(job) => job.run(|job| match job {
                 Job::Refresh {
                     folder,
@@ -1106,7 +1125,7 @@ impl crate::coordinator::AppCoordinator {
         }
         let created = LiveHub::new(
             self.data_dir(),
-            SecretStore::for_launch(),
+            SecretStore::for_instance(self.config.data_dir.as_deref(), self.config.scratch),
             crate::net::shared_when_first_used(),
             Endpoints::from_env(),
             Some(Arc::clone(&self.store)),

@@ -215,6 +215,22 @@ fn engine_scope(engine: &SearchEngine) -> SearchScope {
     }
 }
 
+fn find_custom_engine<'a>(
+    text: &str,
+    normalized: &str,
+    engines: &'a [SearchEngine],
+) -> Option<&'a SearchEngine> {
+    let exact = text.trim().to_lowercase();
+    engines
+        .iter()
+        .find(|e| e.custom && e.keyword.trim().to_lowercase() == exact)
+        .or_else(|| {
+            engines
+                .iter()
+                .find(|e| e.custom && normalize(&e.keyword) == normalized)
+        })
+}
+
 pub fn find_scope(text: &str, sources: &ScopeSources<'_>) -> Option<SearchScope> {
     if let Some(provider) = provider_scope(text, sources.providers) {
         return Some(provider);
@@ -225,11 +241,7 @@ pub fn find_scope(text: &str, sources: &ScopeSources<'_>) -> Option<SearchScope>
     }
     let parsed = host_of(&format!("https://{t}"));
     let host = if parsed.is_empty() { t.clone() } else { parsed };
-    if let Some(engine) = sources
-        .engines
-        .iter()
-        .find(|e| e.custom && e.keyword.to_lowercase() == t)
-    {
+    if let Some(engine) = find_custom_engine(text, &t, sources.engines) {
         return Some(engine_scope(engine));
     }
     for engine in sources.engines.iter().filter(|e| !e.custom) {
@@ -297,8 +309,23 @@ pub fn offered_site_search(
     if t.is_empty() || t.chars().any(char::is_whitespace) {
         return None;
     }
-    provider_scope(typed, sources.providers)
-        .or_else(|| find_scope(&format!("{typed}{completion}"), sources))
+    if let Some(provider) = provider_scope(typed, sources.providers) {
+        return Some(provider);
+    }
+    let normalized = normalize(typed);
+    if let Some(engine) = find_custom_engine(typed, &normalized, sources.engines) {
+        return Some(engine_scope(engine));
+    }
+    let completed = find_scope(&format!("{typed}{completion}"), sources);
+    if let Some(direct) = find_scope(typed, sources)
+        && direct.kind != ScopeKind::History
+        && completed
+            .as_ref()
+            .is_none_or(|scope| scope.kind == ScopeKind::History)
+    {
+        return Some(direct);
+    }
+    completed
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -343,7 +370,9 @@ pub fn keyword_scope(text: &str, sources: &ScopeSources<'_>) -> Option<SearchSco
         .engines
         .iter()
         .find(|e| Some(&e.id) == scope.engine_id.as_ref())?;
-    (engine.keyword.to_lowercase() == text.to_lowercase()).then_some(scope)
+    (engine.keyword.trim().to_lowercase() == text.trim().to_lowercase()
+        || normalize(&engine.keyword) == normalize(text))
+    .then_some(scope)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -558,6 +587,85 @@ mod tests {
             Some(SiteSearchKey::Accept {
                 text: "github.com".into()
             })
+        );
+    }
+
+    #[test]
+    fn custom_and_builtin_site_search_beat_history_inline_completion() {
+        let mut engines = built_in_engines();
+        let hosts = vec!["maps.app.goo.gl".to_owned(), "docs.rs".to_owned()];
+        let builtin_sources = sources(&engines, &hosts);
+        let offered_builtin =
+            offered_site_search("maps", ".app.goo.gl", &builtin_sources).expect("built-in maps");
+        assert_eq!(offered_builtin.kind, ScopeKind::Site);
+        assert_eq!(offered_builtin.name, "Google Maps");
+        assert_eq!(
+            offered_site_search("docs", ".rs", &builtin_sources).map(|s| (s.kind, s.host)),
+            Some((ScopeKind::History, "docs.rs".into()))
+        );
+
+        engines.push(SearchEngine {
+            id: "custom-maps".into(),
+            name: "My Maps".into(),
+            keyword: "maps".into(),
+            url: "https://www.google.com/maps/search/%s".into(),
+            suggest_url: None,
+            custom: true,
+            extension: None,
+        });
+        let custom_sources = sources(&engines, &hosts);
+        let offered_custom =
+            offered_site_search("maps", ".app.goo.gl", &custom_sources).expect("custom maps");
+        assert_eq!(offered_custom.kind, ScopeKind::Engine);
+        assert_eq!(offered_custom.name, "My Maps");
+        assert_eq!(offered_custom.engine_id.as_deref(), Some("custom-maps"));
+        assert_eq!(
+            scoped_search_url(&offered_custom, "coffee", &engines[0]),
+            "https://www.google.com/maps/search/coffee"
+        );
+    }
+
+    #[test]
+    fn exact_custom_keyword_beats_earlier_normalized_custom_keyword() {
+        let mut engines = built_in_engines();
+        engines.push(SearchEngine {
+            id: "www-docs".into(),
+            name: "WWW Docs".into(),
+            keyword: "www.docs.rs".into(),
+            url: "https://www.docs.rs/search?q=%s".into(),
+            suggest_url: None,
+            custom: true,
+            extension: None,
+        });
+        engines.push(SearchEngine {
+            id: "exact-docs".into(),
+            name: "Exact Docs".into(),
+            keyword: "docs.rs".into(),
+            url: "https://docs.rs/releases/search?query=%s".into(),
+            suggest_url: None,
+            custom: true,
+            extension: None,
+        });
+        let s = sources(&engines, &[]);
+        assert_eq!(
+            find_scope("docs.rs", &s).and_then(|scope| scope.engine_id),
+            Some("exact-docs".into())
+        );
+        assert_eq!(
+            offered_site_search("docs.rs", "/serde", &s).and_then(|scope| scope.engine_id),
+            Some("exact-docs".into())
+        );
+        assert_eq!(
+            find_scope("www.docs.rs", &s).and_then(|scope| scope.engine_id),
+            Some("www-docs".into())
+        );
+        assert_eq!(
+            offered_site_search("www.docs.rs", "/serde", &s).and_then(|scope| scope.engine_id),
+            Some("www-docs".into())
+        );
+        assert_eq!(
+            find_scope("https://docs.rs/", &s).and_then(|scope| scope.engine_id),
+            Some("www-docs".into())
         );
     }
 }

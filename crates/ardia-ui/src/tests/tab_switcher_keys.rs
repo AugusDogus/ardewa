@@ -78,13 +78,16 @@ fn escape_or_a_click_outside_closes_the_switcher_without_switching(cx: &mut Test
 }
 
 #[gpui::test]
-fn releasing_control_takes_the_pick_wherever_the_keyboard_is(cx: &mut TestAppContext) {
+fn releasing_control_takes_the_pick_even_while_an_unrelated_option_key_is_held(
+    cx: &mut TestAppContext,
+) {
     let browser = browser_with_tabs(cx);
     let before = browser.active();
     open(&browser, cx);
     let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
     visual.simulate_modifiers_change(gpui::Modifiers {
         control: true,
+        alt: true,
         ..gpui::Modifiers::none()
     });
     visual.run_until_parked();
@@ -93,7 +96,10 @@ fn releasing_control_takes_the_pick_wherever_the_keyboard_is(cx: &mut TestAppCon
         "the switcher stays while ⌃ is held"
     );
     let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
-    visual.simulate_modifiers_change(gpui::Modifiers::none());
+    visual.simulate_modifiers_change(gpui::Modifiers {
+        alt: true,
+        ..gpui::Modifiers::none()
+    });
     visual.run_until_parked();
     browser.redraw(cx);
     assert!(
@@ -101,6 +107,263 @@ fn releasing_control_takes_the_pick_wherever_the_keyboard_is(cx: &mut TestAppCon
         "releasing ⌃ takes the pick and closes the switcher"
     );
     assert_ne!(browser.active(), before, "the picked tab is shown");
+}
+
+#[gpui::test]
+fn an_option_switcher_binding_stays_open_until_option_is_released(cx: &mut TestAppContext) {
+    let browser = browser_with_tabs(cx);
+    browser.act(
+        cx,
+        ardia_state::Action::SetShortcut {
+            id: ardia_state::ctrl_tab_keys::SWITCHER_FORWARD.to_owned(),
+            shortcut: ardia_state::shortcuts::Shortcut::parse_glyphs("⌥K"),
+        },
+    );
+    let before = browser.active();
+    let is_open = || crate::sidebar::tab_switcher::is_open(browser.window.as_str());
+    browser.keys(cx, "alt-k");
+    assert!(is_open());
+
+    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    visual.simulate_modifiers_change(gpui::Modifiers {
+        alt: true,
+        control: true,
+        ..gpui::Modifiers::none()
+    });
+    visual.run_until_parked();
+    assert!(is_open());
+    visual.simulate_modifiers_change(gpui::Modifiers {
+        control: true,
+        ..gpui::Modifiers::none()
+    });
+    visual.run_until_parked();
+    assert!(!is_open());
+    assert_ne!(browser.active(), before);
+}
+
+#[gpui::test]
+fn a_mouse_switcher_shortcut_follows_the_mouse_chord_instead_of_the_keyboard_binding(
+    cx: &mut TestAppContext,
+) {
+    let browser = browser_with_tabs(cx);
+    let before = browser.active();
+    let switch_by_mouse = |cx: &mut TestAppContext| {
+        browser
+            .handle
+            .update(cx, |_, window, cx| {
+                let action = crate::keybindings::mouse_action_for(
+                    ardia_state::ctrl_tab_keys::SWITCHER_FORWARD,
+                    1 << 19,
+                );
+                window.dispatch_action(action, cx);
+            })
+            .expect("browser window");
+    };
+    switch_by_mouse(cx);
+    let is_open = || crate::sidebar::tab_switcher::is_open(browser.window.as_str());
+    assert!(is_open());
+
+    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    visual.simulate_modifiers_change(gpui::Modifiers {
+        alt: true,
+        ..gpui::Modifiers::none()
+    });
+    visual.run_until_parked();
+    assert!(is_open());
+    visual.simulate_modifiers_change(gpui::Modifiers::none());
+    visual.run_until_parked();
+    assert!(!is_open());
+    assert_ne!(browser.active(), before);
+
+    let before = browser.active();
+    VisualTestContext::from_window(browser.handle.into(), cx).deactivate_window();
+    cx.run_until_parked();
+    switch_by_mouse(cx);
+    assert!(!is_open());
+    assert_ne!(browser.active(), before);
+}
+
+fn bind_switcher(browser: &Browser, cx: &mut TestAppContext, forward: &str, backward: &str) {
+    for (id, glyphs) in [
+        ("tabSwitcher:forward", forward),
+        ("tabSwitcher:backward", backward),
+    ] {
+        browser.act(
+            cx,
+            ardia_state::Action::SetShortcut {
+                id: id.into(),
+                shortcut: ardia_state::shortcuts::Shortcut::parse_glyphs(glyphs),
+            },
+        );
+    }
+    browser.redraw(cx);
+}
+
+fn option_held(visual: &mut VisualTestContext, held: bool) {
+    visual.simulate_modifiers_change(gpui::Modifiers {
+        alt: held,
+        ..gpui::Modifiers::none()
+    });
+    visual.run_until_parked();
+}
+
+#[gpui::test]
+fn a_switcher_bound_to_option_stays_up_while_option_is_held_and_commits_on_release(
+    cx: &mut TestAppContext,
+) {
+    let browser = browser_with_tabs(cx);
+    bind_switcher(&browser, cx, "⌥›", "›");
+    let before = browser.active();
+    let window = browser.window.as_str();
+    let keys = if cfg!(target_os = "macos") {
+        "alt-$->›"
+    } else {
+        "alt-›"
+    };
+
+    browser.keys(cx, keys);
+    assert!(
+        crate::sidebar::tab_switcher::is_open(window),
+        "⌥› opens the switcher"
+    );
+    let first = crate::sidebar::tab_switcher::peek(window)
+        .expect("open")
+        .index;
+
+    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    option_held(&mut visual, true);
+    assert!(
+        crate::sidebar::tab_switcher::is_open(window),
+        "the switcher stays while ⌥ is held"
+    );
+
+    browser.keys(cx, keys);
+    let second = crate::sidebar::tab_switcher::peek(window)
+        .expect("still open")
+        .index;
+    assert_ne!(first, second, "a second ⌥› steps to the next tab");
+    assert_eq!(
+        browser.active(),
+        before,
+        "nothing is picked while ⌥ is held"
+    );
+
+    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    option_held(&mut visual, false);
+    browser.redraw(cx);
+    assert!(
+        !crate::sidebar::tab_switcher::is_open(window),
+        "releasing ⌥ closes the switcher"
+    );
+    assert_ne!(browser.active(), before, "and takes the pick");
+}
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn a_plain_binding_gives_the_focused_page_first_refusal(cx: &mut TestAppContext) {
+    let browser = browser_with_tabs(cx);
+    bind_switcher(&browser, cx, "⌥›", "ß");
+    cx.update(|app| {
+        let context = gpui::KeyContext::parse(crate::keybindings::BROWSER_CONTEXT).unwrap();
+        let keymap = app.key_bindings();
+        let bindings = keymap.borrow();
+        let match_for = |key| {
+            bindings
+                .bindings_for_input(
+                    &[gpui::Keystroke::parse(key).unwrap()],
+                    std::slice::from_ref(&context),
+                )
+                .0
+                .into_iter()
+                .next()
+                .expect("a browser binding")
+        };
+        assert!(
+            match_for("alt-s->ß")
+                .action()
+                .as_any()
+                .is::<crate::keybindings::RunCommand>()
+        );
+        assert!(
+            match_for("alt-$->›")
+                .action()
+                .as_any()
+                .is::<crate::keybindings::RunReservedCommand>()
+        );
+    });
+}
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn an_exact_chord_wins_over_the_glyph_it_types(cx: &mut TestAppContext) {
+    let browser = browser_with_tabs(cx);
+    bind_switcher(&browser, cx, "⌥›", "⌥$");
+    let window = browser.window.as_str();
+
+    browser.keys(cx, "alt-$");
+    let exact = crate::sidebar::tab_switcher::peek(window).expect("exact binding");
+    browser.keys(cx, "escape");
+    browser.keys(cx, "alt-$->›");
+    let translated = crate::sidebar::tab_switcher::peek(window).expect("same exact binding");
+    assert_eq!(translated.index, exact.index);
+}
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn an_uppercase_option_glyph_matches_its_normalized_binding(cx: &mut TestAppContext) {
+    let browser = browser_with_tabs(cx);
+    bind_switcher(&browser, cx, "⌥⇧Ø", "⌃⇧⇥");
+    let window = browser.window.as_str();
+
+    browser.keys(cx, "alt-shift-o->Ø");
+    assert!(crate::sidebar::tab_switcher::is_open(window));
+    assert!(browser.view(cx, |view| view.switcher_modifiers.option));
+}
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn a_shifted_glyph_matches_when_macos_folds_shift_into_punctuation(cx: &mut TestAppContext) {
+    let browser = browser_with_tabs(cx);
+    bind_switcher(&browser, cx, "⌥›", "⌥⇧‹");
+    let window = browser.window.as_str();
+    let key = gpui::Keystroke::parse("alt-#->‹").unwrap();
+
+    cx.dispatch_keystroke(browser.handle.into(), key.clone());
+    assert!(!crate::sidebar::tab_switcher::is_open(window));
+    cx.dispatch_keystroke(
+        browser.handle.into(),
+        gpui::Keystroke {
+            shift_consumed: true,
+            ..key
+        },
+    );
+    assert!(crate::sidebar::tab_switcher::is_open(window));
+    assert!(browser.view(cx, |view| view.switcher_modifiers.option));
+}
+
+#[gpui::test]
+fn a_switcher_bound_to_command_still_commits_when_command_goes_up_with_option_down(
+    cx: &mut TestAppContext,
+) {
+    let browser = browser_with_tabs(cx);
+    bind_switcher(&browser, cx, "⌘›", "⌘⇧›");
+    let before = browser.active();
+    let window = browser.window.as_str();
+
+    browser.keys(cx, "cmd-›");
+    assert!(
+        crate::sidebar::tab_switcher::is_open(window),
+        "⌘› opens the switcher"
+    );
+
+    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    option_held(&mut visual, true);
+    browser.redraw(cx);
+    assert!(
+        !crate::sidebar::tab_switcher::is_open(window),
+        "⌥ doesn't hold a switcher that ⌘ opened: ⌘ is up, so it commits"
+    );
+    assert_ne!(browser.active(), before, "and takes the pick");
 }
 
 #[gpui::test]

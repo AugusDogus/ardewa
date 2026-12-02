@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "chrome/browser/ardia/ac_engine.h"
+#include "chrome/browser/ardia/ac_storage_clears.h"
 
 void ac_cookies_import(ardia::Call& call);
 
@@ -48,7 +49,8 @@ base::DictValue WebKit(std::string name,
                        std::string value,
                        std::string domain,
                        std::string same_site,
-                       bool secure = true) {
+                       bool secure = true,
+                       double created = kWebKitCreated) {
   return base::DictValue()
       .Set("name", std::move(name))
       .Set("value", std::move(value))
@@ -58,7 +60,7 @@ base::DictValue WebKit(std::string name,
       .Set("httpOnly", false)
       .Set("sameSite", std::move(same_site))
       .Set("sourceScheme", std::string(secure ? "secure" : "nonSecure"))
-      .Set("created", kWebKitCreated);
+      .Set("created", created);
 }
 
 struct Carry {
@@ -74,13 +76,13 @@ base::ListValue Entries(Entry... entries) {
   return list;
 }
 
-Carry CarryBack(std::vector<CanonicalCookie> chromium, base::ListValue list) {
+Carry CarryBack(std::vector<CanonicalCookie> chromium, base::ListValue list, bool replace_older = true) {
   Profile profile;
   network::mojom::CookieManager& manager = profile.partition.cookie_manager;
   manager.cookies = std::move(chromium);
   Carry carry;
   {
-    ardia::Call call(&profile, base::DictValue().Set("cookies", std::move(list)).Set("replaceOlder", true),
+    ardia::Call call(&profile, base::DictValue().Set("cookies", std::move(list)).Set("replaceOlder", replace_older),
                      &carry.outcome);
     ac_cookies_import(call);
   }
@@ -196,6 +198,169 @@ void RejectedWriteCountsNothingKept() {
   Expect(outcome.result.FindInt("sameSiteKept").value_or(-1) == 0, scenario, "none counted as kept");
 }
 
+void NewestOfABatchWins(bool newest_last) {
+  const std::string scenario =
+      std::string("two WebKit copies of one cookie in one carry, newest ") + (newest_last ? "last" : "first");
+  base::DictValue older = WebKit("sid", "older", "example.com", "lax", true, kWebKitCreated);
+  base::DictValue newer = WebKit("sid", "newer", "example.com", "lax", true, kWebKitCreated + 60'000);
+  Carry carry = CarryBack({Chromium("sid", "c1", "example.com", CookieSameSite::LAX_MODE)},
+                          newest_last ? Entries(std::move(older), std::move(newer))
+                                      : Entries(std::move(newer), std::move(older)));
+  ExpectCookie(carry, scenario, "sid", "newer", "example.com", CookieSameSite::LAX_MODE);
+  Expect(carry.sets == 1, scenario, "one write, wrote " + std::to_string(carry.sets));
+  Expect(Count(carry, "replaced") == 1, scenario, "one replaced, " + std::to_string(Count(carry, "replaced")));
+  Expect(Count(carry, "existing") == 1, scenario, "the older copy counts as existing");
+}
+
+void NewestOfABatchWinsWithNothingStored(bool replace_older) {
+  const std::string scenario =
+      std::string("three copies of a cookie Chromium doesn't have, replaceOlder ") + (replace_older ? "on" : "off");
+  Carry carry = CarryBack({},
+                          Entries(WebKit("fresh", "older", "example.com", "lax", true, kWebKitCreated),
+                                  WebKit("fresh", "newer", "example.com", "lax", true, kWebKitCreated + 60'000),
+                                  WebKit("fresh", "oldest", "example.com", "lax", true, kWebKitCreated - 60'000)),
+                          replace_older);
+  ExpectCookie(carry, scenario, "fresh", "newer", "example.com", CookieSameSite::LAX_MODE);
+  Expect(carry.sets == 1, scenario, "one write, wrote " + std::to_string(carry.sets));
+  Expect(Count(carry, "imported") == 1, scenario, "one imported");
+  Expect(Count(carry, "existing") == 2, scenario, "the older copies count as existing");
+}
+
+void EqualTimesKeepTheFirstCopy(bool dated) {
+  const std::string scenario =
+      std::string("two ") + (dated ? "dated" : "undated") + " copies of one cookie with the same time";
+  Carry carry = CarryBack({},
+                          Entries(WebKit("sid", "first", "example.com", "lax", true, dated ? kWebKitCreated : 0),
+                                  WebKit("sid", "second", "example.com", "lax", true, dated ? kWebKitCreated : 0)),
+                          false);
+  ExpectCookie(carry, scenario, "sid", "first", "example.com", CookieSameSite::LAX_MODE);
+}
+
+void AClearWhileChromiumsCookiesAreReadStopsThatSite(bool every_site) {
+  const std::string scenario = std::string("a ") + (every_site ? "Clear Browsing Data" : "Clear Site Data") +
+                               " while the carry reads Chromium's cookies";
+  Profile profile;
+  network::mojom::CookieManager& manager = profile.partition.cookie_manager;
+  manager.before_answer = [&] {
+    ardia::StorageClears& clears = ardia::StateFor<ardia::StorageClears>(&profile);
+    if (every_site) {
+      clears.BeganEverySite();
+      clears.EndedEverySite();
+    } else {
+      clears.BeganSite("example.com");
+      clears.EndedSite("example.com");
+    }
+  };
+  ardia::Outcome outcome;
+  {
+    ardia::Call call(&profile,
+                     base::DictValue()
+                         .Set("cookies", Entries(WebKit("sid", "w", "login.example.com", "lax"),
+                                                 WebKit("other", "w", "other.net", "lax")))
+                         .Set("replaceOlder", true),
+                     &outcome);
+    ac_cookies_import(call);
+  }
+  Expect(outcome.result.FindInt("stoppedByClear") == (every_site ? 2 : 1), scenario,
+         "the cleared site's cookies are stopped, " +
+             std::to_string(outcome.result.FindInt("stoppedByClear").value_or(-1)));
+  const bool other_written = std::ranges::any_of(manager.cookies, [](const CanonicalCookie& c) {
+    return c.Name() == "other";
+  });
+  Expect(other_written == !every_site, scenario, "another site's cookie is written only when its site wasn't cleared");
+  Expect(std::ranges::none_of(manager.cookies, [](const CanonicalCookie& c) { return c.Name() == "sid"; }), scenario,
+         "the cleared site's cookie isn't written");
+}
+
+void ACookieImportedWhileASiteIsClearingWaits() {
+  const std::string scenario = "a carry that starts while Clear Site Data is still running";
+  Profile profile;
+  ardia::StateFor<ardia::StorageClears>(&profile).BeganSite("example.com");
+  Carry carry;
+  network::mojom::CookieManager& manager = profile.partition.cookie_manager;
+  {
+    ardia::Call call(&profile,
+                     base::DictValue().Set("cookies", Entries(WebKit("sid", "w", "example.com", "lax"))),
+                     &carry.outcome);
+    ac_cookies_import(call);
+  }
+  Expect(manager.cookies.empty(), scenario, "nothing is written while the site is clearing");
+  Expect(Count(carry, "stoppedByClear") == 1, scenario, "it counts as stopped");
+}
+
+base::DictValue PartitionedWebKit(std::string name,
+                                  std::string value,
+                                  std::string domain,
+                                  std::string top_level_site) {
+  base::DictValue entry = WebKit(std::move(name), std::move(value), std::move(domain), "none", true);
+  entry.Set("partitionKey", base::DictValue()
+                                .Set("topLevelSite", std::move(top_level_site))
+                                .Set("crossSite", true));
+  return entry;
+}
+
+void APartitionedCookieStopsWhenItsTopLevelSiteClears() {
+  const std::string scenario = "a partitioned cookie whose top-level site clears while cookies are read";
+  Profile profile;
+  network::mojom::CookieManager& manager = profile.partition.cookie_manager;
+  manager.before_answer = [&] {
+    ardia::StorageClears& clears = ardia::StateFor<ardia::StorageClears>(&profile);
+    clears.BeganSite("example.com");
+    clears.EndedSite("example.com");
+  };
+  ardia::Outcome outcome;
+  {
+    ardia::Call call(&profile,
+                     base::DictValue()
+                         .Set("cookies",
+                              Entries(PartitionedWebKit("embed", "w", "other.net", "https://example.com"),
+                                      WebKit("plain", "w", "other.net", "lax")))
+                         .Set("replaceOlder", true),
+                     &outcome);
+    ac_cookies_import(call);
+  }
+  Expect(outcome.result.FindInt("stoppedByClear") == 1, scenario,
+         "the partitioned cookie is stopped, " +
+             std::to_string(outcome.result.FindInt("stoppedByClear").value_or(-1)));
+  Expect(std::ranges::none_of(manager.cookies, [](const CanonicalCookie& c) { return c.Name() == "embed"; }),
+         scenario, "the partitioned cookie isn't written");
+  Expect(std::ranges::any_of(manager.cookies, [](const CanonicalCookie& c) { return c.Name() == "plain"; }),
+         scenario, "an unpartitioned cookie on other.net is still written");
+}
+
+void NonCanonicalPartitionKeyIsRejected() {
+  const std::string scenario = "a partitioned cookie with a non-canonical subdomain top-level site";
+  Carry carry = CarryBack({}, Entries(PartitionedWebKit("embed", "w", "other.net", "https://sub.example.com")));
+  Expect(Count(carry, "rejected") == 1, scenario, "the non-canonical partition key is rejected");
+  Expect(carry.after.empty(), scenario, "nothing is written");
+}
+
+void APartitionedCookieStopsWhileItsTopLevelSiteIsClearing() {
+  const std::string scenario = "a partitioned cookie imported while its top-level site is clearing";
+  Profile profile;
+  ardia::StateFor<ardia::StorageClears>(&profile).BeganSite("example.com");
+  Carry carry;
+  network::mojom::CookieManager& manager = profile.partition.cookie_manager;
+  {
+    ardia::Call call(&profile,
+                     base::DictValue().Set("cookies",
+                                           Entries(PartitionedWebKit("embed", "w", "other.net", "https://example.com"))),
+                     &carry.outcome);
+    ac_cookies_import(call);
+  }
+  Expect(manager.cookies.empty(), scenario, "nothing is written while the top-level site is clearing");
+  Expect(Count(carry, "stoppedByClear") == 1, scenario, "it counts as stopped");
+}
+
+void ADatedCopyBeatsAnUndatedOne() {
+  const std::string scenario = "an undated copy and a dated copy of one cookie";
+  Carry carry = CarryBack({Chromium("sid", "c1", "example.com", CookieSameSite::LAX_MODE)},
+                          Entries(WebKit("sid", "dated", "example.com", "lax"),
+                                  WebKit("sid", "undated", "example.com", "lax", true, 0)));
+  ExpectCookie(carry, scenario, "sid", "dated", "example.com", CookieSameSite::LAX_MODE);
+  Expect(Count(carry, "replaced") == 1, scenario, "one replaced");
+}
+
 }
 
 int main() {
@@ -206,6 +371,19 @@ int main() {
   WhatWebKitCanTellGoesThrough();
   NewCookieKeepsWebKitsSameSite();
   RejectedWriteCountsNothingKept();
+  NewestOfABatchWins(true);
+  NewestOfABatchWins(false);
+  NewestOfABatchWinsWithNothingStored(true);
+  NewestOfABatchWinsWithNothingStored(false);
+  ADatedCopyBeatsAnUndatedOne();
+  EqualTimesKeepTheFirstCopy(true);
+  EqualTimesKeepTheFirstCopy(false);
+  AClearWhileChromiumsCookiesAreReadStopsThatSite(false);
+  AClearWhileChromiumsCookiesAreReadStopsThatSite(true);
+  ACookieImportedWhileASiteIsClearingWaits();
+  APartitionedCookieStopsWhenItsTopLevelSiteClears();
+  APartitionedCookieStopsWhileItsTopLevelSiteIsClearing();
+  NonCanonicalPartitionKeyIsRejected();
   if (failures) {
     std::printf("%d failures\n", failures);
     return 1;

@@ -968,3 +968,49 @@ test("a tab opened behind joins the ⌃Tab order only once it is shown, so ⌃Ta
   assert.deepEqual(order(), ["link", "a", "b"]);
   assert.equal(S().tabs[link].unseen, undefined);
 });
+
+test("a tab opened behind stays after the tab it came from once you switch to another tab (#1523)", (t) => {
+  reset();
+  let now = Date.now();
+  t.mock.method(Date, "now", () => (now += 1000));
+  const [w, x, b] = setup("x", "b");
+  S().activate(b);
+  S().activate(x);
+  const a = open(w, "a", x, false);
+  const link = open(w, "link", a);
+  const order = () => organize.recentTabIds(S(), w, now).map((id) => short(S().tabs[id].url));
+  assert.deepEqual(order(), ["a", "link", "x", "b"]);
+  S().activate(b);
+  assert.equal(S().tabs[link].openerId, null, "switching to an unrelated tab forgets the opener");
+  assert.deepEqual(order(), ["b", "a", "link", "x"], "the link still comes right after the tab it came from, before older tabs");
+});
+
+test("a tab opened behind stays after the tab it came from once you type a new address there (#1523)", (t) => {
+  reset();
+  let now = Date.now();
+  t.mock.method(Date, "now", () => (now += 1000));
+  const [w, a, b] = setup("a", "b");
+  S().activate(b);
+  S().activate(a);
+  const link = open(w, "link", a);
+  const order = () => organize.recentTabIds(S(), w, now).map((id) => short(S().tabs[id].url));
+  S().navigate(a, "https://typed.com", { userInitiated: true });
+  assert.equal(S().tabs[link].openerId, null, "a typed address forgets the opener");
+  assert.deepEqual(order(), ["a", "link", "b"]);
+});
+
+test("a tab opened behind whose source tab is closed goes last in the ⌃Tab order (#1523)", (t) => {
+  reset();
+  let now = Date.now();
+  t.mock.method(Date, "now", () => (now += 1000));
+  const [w, x, b, c] = setup("x", "b", "c");
+  S().activate(c);
+  S().activate(b);
+  S().activate(x);
+  const link = open(w, "link", x);
+  S().activate(b);
+  S().closeTab(x);
+  const order = organize.recentTabIds(S(), w, now).map((id) => short(S().tabs[id].url));
+  assert.deepEqual(order, ["b", "c", "link"]);
+  assert.ok(S().tabs[link]);
+});

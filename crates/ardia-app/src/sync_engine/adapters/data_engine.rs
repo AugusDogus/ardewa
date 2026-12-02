@@ -19,6 +19,9 @@ pub trait DataEngine: Send + Sync {
     fn history_ready(&self, _profile: &ProfileId) -> bool {
         true
     }
+    fn profile_open(&self, _profile: &ProfileId) -> bool {
+        true
+    }
 }
 
 #[derive(Default)]
@@ -72,6 +75,21 @@ pub fn call_secret(
             Some(Zeroizing::new(secret.expose().to_string()))
         }
     }
+}
+
+pub fn profile_open(cx: &CycleContext, profile: &ProfileId) -> bool {
+    if let Some(engine) = hooked(cx) {
+        return engine.profile_open(profile);
+    }
+    if !cx.host.has_main() {
+        return true;
+    }
+    let profile = profile.clone();
+    cx.host
+        .on_main(Duration::from_secs(5), move |coordinator| {
+            coordinator.engine_profile(&profile).is_some()
+        })
+        .unwrap_or(true)
 }
 
 pub fn history_ready(cx: &CycleContext, profile: &ProfileId) -> bool {
@@ -150,6 +168,7 @@ pub mod fake {
         pub answer: Mutex<Option<Responder>>,
         pub secrets: Mutex<VecDeque<Option<String>>>,
         pub failing: Mutex<Vec<String>>,
+        pub closed: Mutex<Vec<ProfileId>>,
     }
 
     impl FakeEngine {
@@ -159,6 +178,7 @@ pub mod fake {
                 answer: Mutex::new(None),
                 secrets: Mutex::new(VecDeque::new()),
                 failing: Mutex::new(Vec::new()),
+                closed: Mutex::new(Vec::new()),
             })
         }
 
@@ -175,6 +195,10 @@ pub mod fake {
     }
 
     impl DataEngine for FakeEngine {
+        fn profile_open(&self, profile: &ProfileId) -> bool {
+            !self.closed.lock().contains(profile)
+        }
+
         fn call(&self, _profile: &ProfileId, name: &str, args: Value) -> Option<Value> {
             self.calls.lock().push((name.to_owned(), args.clone()));
             if self.failing.lock().iter().any(|failing| failing == name) {

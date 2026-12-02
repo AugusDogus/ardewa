@@ -16,7 +16,7 @@ theme, key window, nesting depth, tab count, active page), picked by a pairwise 
   --full      every keyboard entry point from the keymap, every fold, every material probe, plus every
               motion_check case across the layout variants, in N parallel shards (default 8), merged and
               compared against the same baseline.
-  --live      the old React Native app and the GPUI port side by side on HOST (default mbp2) under the
+  --live      the old React Native app and the GPUI port side by side on HOST (default mini) under the
               pointer lock: same seeded session, same real input, window captures with real glass over a
               colour backdrop, region metrics and pair images in OUT/live. Needs --old and --new test copies
               on HOST, each with its own bundle id and LSEnvironment ARDIA_DATA_DIR. The seeded session comes
@@ -44,7 +44,7 @@ out="/tmp/config-matrix/$(date +%Y%m%d-%H%M%S)"
 full=0
 live=0
 shards=8
-host=mbp2
+host=mini
 old=""
 new=""
 only=""

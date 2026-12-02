@@ -30,6 +30,10 @@ pub struct Keystroke {
     /// this binding was pressed.
     /// e.g. for s this is "s", for option-s "ß", and cmd-s None
     pub key_char: Option<String>,
+
+    #[allow(missing_docs)]
+    #[serde(default)]
+    pub shift_consumed: bool,
 }
 
 /// Represents a keystroke that can be used in keybindings and displayed to the user.
@@ -234,6 +238,7 @@ impl Keystroke {
             modifiers,
             key,
             key_char,
+            shift_consumed: false,
         })
     }
 

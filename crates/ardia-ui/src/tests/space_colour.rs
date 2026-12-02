@@ -168,3 +168,70 @@ fn clicking_a_far_profile_dot_fades_through_each_profile_it_passes(cx: &mut Test
         "the fade starts from the profile it left, not from the middle profile"
     );
 }
+
+fn pages_seen(
+    browser: &Browser,
+    cx: &mut TestAppContext,
+    switch: impl FnOnce(&Browser, &mut TestAppContext),
+) -> Vec<f32> {
+    switch(browser, cx);
+    let mut seen = Vec::new();
+    for _ in 0..40 {
+        browser.redraw(cx);
+        seen.extend(crate::sidebar::pager::pager_position(
+            browser.window.as_str(),
+            motion_clock::now(),
+        ));
+        motion_clock::advance(Duration::from_millis(16));
+    }
+    settle(browser, cx);
+    seen
+}
+
+fn profile_switch_keys(browser: &Browser, profile: &ProfileId) -> String {
+    let command = format!("switchProfile:{profile}");
+    let shortcut = browser
+        .state()
+        .shortcut_map(ardia_state::shortcuts::Platform::current())
+        .primary(&command)
+        .copied()
+        .expect("a profile shortcut");
+    crate::keybindings::keystroke(&shortcut).expect("a gpui keystroke")
+}
+
+#[gpui::test]
+fn a_profile_shortcut_slides_the_sidebar_to_the_profiles_page(cx: &mut TestAppContext) {
+    let (browser, order) = three_profiles(cx);
+    let keys = profile_switch_keys(&browser, &order[1]);
+    let seen = pages_seen(&browser, cx, |browser, cx| browser.keys(cx, &keys));
+    motion_clock::run_freely();
+    assert_eq!(
+        browser
+            .state()
+            .window(browser.window.as_str())
+            .map(|w| w.profile_id.clone()),
+        Some(order[1].clone())
+    );
+    let between = seen.iter().filter(|p| **p > 0.1 && **p < 0.9).count();
+    assert!(
+        between >= 4,
+        "the sidebar slides from the first page to the second over several frames (seen {seen:?})"
+    );
+}
+
+#[gpui::test]
+fn with_reduced_motion_a_profile_shortcut_shows_the_page_at_once(cx: &mut TestAppContext) {
+    let (browser, order) = three_profiles(cx);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let keys = profile_switch_keys(&browser, &order[1]);
+    let seen = pages_seen(&browser, cx, |browser, cx| browser.keys(cx, &keys));
+    motion_clock::run_freely();
+    assert_eq!(
+        browser
+            .state()
+            .window(browser.window.as_str())
+            .map(|w| w.profile_id.clone()),
+        Some(order[1].clone())
+    );
+    assert!(seen.is_empty(), "the sidebar doesn't slide (seen {seen:?})");
+}

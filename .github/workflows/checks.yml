@@ -5,11 +5,12 @@ on:
     paths: &inputs
       - ".gitattributes"
       - "apps/browser/**"
-      - "apps/desktop/**"
+      - "crates/**"
       - "apps/site/**"
       - "apps/phone/**"
       - "apps/ios/**"
       - "apps/cli/**"
+      - "apps/docs/**"
       - "packages/**"
       - "engine/**"
       - "scripts/**"
@@ -74,7 +75,6 @@ jobs:
             code:
               - ".gitattributes"
               - "apps/browser/**"
-              - "apps/desktop/**"
               - "apps/phone/scripts/**"
               - "apps/site/src/assets/**"
               - "apps/site/src/scripts/meadowApp.ts"
@@ -100,8 +100,6 @@ jobs:
               - ".github/workflows/checks.yml"
             browser:
               - "apps/browser/**"
-              - "apps/desktop/src/**"
-              - "apps/desktop/package.json"
               - "apps/site/public/switches.json"
               - "packages/**"
               - "engine/ardiacore/src/**"
@@ -117,7 +115,6 @@ jobs:
               - "docs/plugin.schema.json"
               - "docs/plugins.md"
               - "docs/privacy.md"
-              - ".github/workflows/windows.yml"
               - "package.json"
               - "pnpm-lock.yaml"
               - "pnpm-workspace.yaml"
@@ -127,32 +124,29 @@ jobs:
               - "patches/**"
               - ".github/workflows/checks.yml"
             repo:
+              - "packages/core/src/appUrls.ts"
+              - "apps/browser/src/**"
+              - "crates/**"
               - "scripts/**"
               - "extras/**"
               - "apps/ios/**"
               - "apps/site/**"
               - "apps/cli/**"
-              - "apps/desktop/scripts/**"
+              - "apps/docs/**"
               - "apps/browser/scripts/consentReach.mjs"
               - "apps/browser/scripts/perf/**"
               - "apps/phone/scripts/**"
               - "apps/phone/package.json"
               - "apps/browser/official-plugins.json"
               - "apps/browser/official-plugins-history.json"
-              - "apps/browser/macos/Ardia.xcodeproj/project.pbxproj"
-              - "apps/browser/macos/Ardia-macOS/Info.plist"
-              - "packages/ardiacore/ios/ArdiaLaunchConfig.mm"
               - "packages/sync/ios/Core/LegacyMigration.swift"
-              - "packages/shell/ios/PluginCore/PluginSandbox.swift"
-              - "packages/shell/ios/PluginProcess.swift"
-              - "packages/shell/plugin-tests/**"
               - "packages/import/ios/Core/ZipArchive.swift"
               - "packages/ardiacore/ios/page_script.js"
               - "packages/ardiacore/prebuilt-engines.tsv"
               - "packages/ardiacore/prebuilt-engines-linux.tsv"
               - "packages/ardiacore/scripts/**"
               - "packages/shaders/scripts/meadow.mjs"
-              - "packages/shaders/ios/Meadow/**"
+              - "packages/shaders/assets/meadow/**"
               - "apps/browser/src/conventions-baseline.json"
               - "apps/browser/scripts/conventions/**"
               - "packages/ardiacore/src/engine/generated/manifest.json"
@@ -180,7 +174,7 @@ jobs:
               - ".github/workflows/checks.yml"
 
   check:
-    name: typecheck, tests and Mac bundle
+    name: typecheck and tests
     needs: changes
     if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.code == 'true') }}
     concurrency:
@@ -203,27 +197,12 @@ jobs:
       - name: Tests that need no Mac, the browser's aside
         if: ${{ !cancelled() }}
         run: pnpm run test:portable:packages --filter=!@ardia/browser
-      - name: The tests of the Mac packages that need no Mac
+      - name: The packages' portable tests
         if: ${{ !cancelled() }}
         run: pnpm run test:portable:mac
       - name: Store simulator, the CI seed set
         if: ${{ !cancelled() }}
         run: pnpm --filter @ardia/browser sim
-      - name: Bundle the Mac app's JavaScript as a release build does
-        id: bundle
-        if: ${{ !cancelled() }}
-        working-directory: apps/browser
-        run: |
-          npx react-native bundle --platform macos --entry-file index.js --dev false --minify false --reset-cache --bundle-output "$RUNNER_TEMP/main.jsbundle" --assets-dest "$RUNNER_TEMP/assets"
-          ls -l "$RUNNER_TEMP/main.jsbundle"
-      - name: Compile the bundle with Hermes
-        if: ${{ !cancelled() && steps.bundle.outcome == 'success' }}
-        run: |
-          hermesc=$(find node_modules -path '*linux64-bin/hermesc' -type f | head -1)
-          [ -n "$hermesc" ] || { echo "::error::no Linux hermesc under node_modules"; exit 1; }
-          echo "compiling with $hermesc"
-          "$hermesc" -emit-binary -O -out "$RUNNER_TEMP/main.hbc" "$RUNNER_TEMP/main.jsbundle"
-          ls -l "$RUNNER_TEMP/main.hbc"
 
   browser:
     name: browser tests, share ${{ matrix.shard }} of 6
@@ -294,7 +273,7 @@ jobs:
         run: node --run test:root
       - name: Vouch and stale tests
         if: ${{ !cancelled() }}
-        run: node --test .github/vouch/vouch.test.cjs .github/vouch/engine.test.cjs .github/stale/stale.test.cjs .github/cla/cla.test.cjs
+        run: node --test .github/vouch/vouch.test.cjs .github/vouch/engine.test.cjs .github/stale/stale.test.cjs .github/cla/cla.test.cjs .github/land/gate.test.cjs .github/land/json-merge.test.cjs .github/land/merge-main.test.cjs .github/land/shepherd.test.cjs
 
   phone:
     name: phone typecheck and node tests

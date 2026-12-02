@@ -25,6 +25,7 @@ type ProbedFolder = (Option<String>, SyncFolderState, bool);
 #[derive(Default)]
 pub struct FolderProbe {
     known: Option<ProbedFolder>,
+    wanted: Option<Option<String>>,
     stale: bool,
     probing: bool,
 }
@@ -33,6 +34,19 @@ impl FolderProbe {
     pub fn mark_stale(&mut self) {
         self.stale = true;
     }
+
+    pub fn settled(&self, folder: Option<&str>) -> bool {
+        !self.probing
+            && !self.stale
+            && self
+                .known
+                .as_ref()
+                .is_some_and(|(probed, _, _)| probed.as_deref() == folder)
+    }
+}
+
+pub fn folder_probe_settled(coordinator: &AppCoordinator, folder: Option<&str>) -> bool {
+    coordinator.bridge.lock().sync_folder_probe.settled(folder)
 }
 
 fn probe_folder(folder: Option<&str>) -> (SyncFolderState, bool) {
@@ -40,50 +54,94 @@ fn probe_folder(folder: Option<&str>) -> (SyncFolderState, bool) {
     (folder_state(folder), exists)
 }
 
+fn spawn_folder_probe_with<F>(coordinator: &AppCoordinator, target: Option<String>, probe_fn: F)
+where
+    F: Fn(Option<&str>) -> (SyncFolderState, bool) + Clone + Send + 'static,
+{
+    let me = coordinator.weak();
+    let carried = crate::counted::carried();
+    let next_fn = probe_fn.clone();
+    let spawned = std::thread::Builder::new()
+        .name("ardia-sync-folder".into())
+        .spawn(move || {
+            let _counting = carried.enter();
+            let (state, exists) = probe_fn(target.as_deref());
+            let Some(coordinator) = me.upgrade() else {
+                return;
+            };
+            let (changed, next_target) = {
+                let mut bridge = coordinator.bridge.lock();
+                let probe = &mut bridge.sync_folder_probe;
+                let next = (target.clone(), state, exists);
+                let changed = probe.known.as_ref() != Some(&next);
+                probe.known = Some(next);
+                let retry = probe.stale
+                    || probe
+                        .wanted
+                        .as_ref()
+                        .is_some_and(|wanted| *wanted != target);
+                if retry {
+                    probe.stale = false;
+                    let next_target = probe.wanted.clone().unwrap_or(target);
+                    (changed, Some(next_target))
+                } else {
+                    probe.probing = false;
+                    (changed, None)
+                }
+            };
+            if changed {
+                coordinator.signal.emit(HostTopics::SYNC);
+            }
+            if let Some(again) = next_target {
+                spawn_folder_probe_with(&coordinator, again, next_fn);
+            }
+        });
+    if spawned.is_err() {
+        let mut bridge = coordinator.bridge.lock();
+        bridge.sync_folder_probe.probing = false;
+        bridge.sync_folder_probe.stale = true;
+    }
+}
+
+fn probed_folder_with<F>(
+    coordinator: &AppCoordinator,
+    folder: Option<&str>,
+    fallback: (SyncFolderState, bool),
+    probe_fn: F,
+) -> (SyncFolderState, bool)
+where
+    F: Fn(Option<&str>) -> (SyncFolderState, bool) + Clone + Send + 'static,
+{
+    let (result, spawn_target) = {
+        let mut bridge = coordinator.bridge.lock();
+        let probe = &mut bridge.sync_folder_probe;
+        probe.wanted = Some(folder.map(str::to_owned));
+        let known = probe
+            .known
+            .as_ref()
+            .filter(|(probed, _, _)| probed.as_deref() == folder)
+            .map(|(_, state, exists)| (state.clone(), *exists));
+        let spawn_target = if (known.is_none() || probe.stale) && !probe.probing {
+            probe.probing = true;
+            probe.stale = false;
+            Some(folder.map(str::to_owned))
+        } else {
+            None
+        };
+        (known.unwrap_or(fallback), spawn_target)
+    };
+    if let Some(target) = spawn_target {
+        spawn_folder_probe_with(coordinator, target, probe_fn);
+    }
+    result
+}
+
 pub fn probed_folder(
     coordinator: &AppCoordinator,
     folder: Option<&str>,
     fallback: (SyncFolderState, bool),
 ) -> (SyncFolderState, bool) {
-    let mut bridge = coordinator.bridge.lock();
-    let probe = &mut bridge.sync_folder_probe;
-    let known = probe
-        .known
-        .as_ref()
-        .filter(|(probed, _, _)| probed.as_deref() == folder)
-        .map(|(_, state, exists)| (state.clone(), *exists));
-    if (known.is_none() || probe.stale) && !probe.probing {
-        probe.probing = true;
-        probe.stale = false;
-        let folder = folder.map(str::to_owned);
-        let me = coordinator.weak();
-        let carried = crate::counted::carried();
-        let spawned = std::thread::Builder::new()
-            .name("ardia-sync-folder".into())
-            .spawn(move || {
-                let _counting = carried.enter();
-                let (state, exists) = probe_folder(folder.as_deref());
-                let Some(coordinator) = me.upgrade() else {
-                    return;
-                };
-                let changed = {
-                    let mut bridge = coordinator.bridge.lock();
-                    let probe = &mut bridge.sync_folder_probe;
-                    probe.probing = false;
-                    let next = (folder, state, exists);
-                    let changed = probe.known.as_ref() != Some(&next);
-                    probe.known = Some(next);
-                    changed
-                };
-                if changed {
-                    coordinator.signal.emit(HostTopics::SYNC);
-                }
-            });
-        if spawned.is_err() {
-            bridge.sync_folder_probe.probing = false;
-        }
-    }
-    known.unwrap_or(fallback)
+    probed_folder_with(coordinator, folder, fallback, probe_folder)
 }
 
 pub fn read_status(data_dir: &Path) -> SyncStatus {
@@ -181,8 +239,13 @@ impl AppCoordinator {
             });
             return;
         };
-        if std::mem::replace(&mut self.bridge.lock().sync_refreshing, true) {
-            return;
+        {
+            let mut bridge = self.bridge.lock();
+            if bridge.sync_refreshing {
+                bridge.sync_refresh_queued = true;
+                return;
+            }
+            bridge.sync_refreshing = true;
         }
         let me = self.weak();
         let carried = crate::counted::carried();
@@ -193,24 +256,46 @@ impl AppCoordinator {
                 let status = read_status(&data_dir);
                 if let Some(coordinator) = me.upgrade() {
                     coordinator.post(move |coordinator| {
-                        coordinator.bridge.lock().sync_refreshing = false;
+                        let again = {
+                            let mut bridge = coordinator.bridge.lock();
+                            bridge.sync_refreshing = false;
+                            std::mem::take(&mut bridge.sync_refresh_queued)
+                        };
                         coordinator.set_sync_status(status);
+                        if again {
+                            coordinator.refresh_sync();
+                        }
                     });
                 }
             });
         if let Err(problem) = spawned {
-            self.bridge.lock().sync_refreshing = false;
+            let mut bridge = self.bridge.lock();
+            bridge.sync_refreshing = false;
+            bridge.sync_refresh_queued = false;
             log::warn!("the sync status couldn't be read: {problem}");
         }
     }
 
     pub(crate) fn write_sync_type(&self, data_type: &str, on: bool) {
+        self.write_sync_type_then(data_type, on, None);
+    }
+
+    pub(crate) fn write_sync_type_then(
+        &self,
+        data_type: &str,
+        on: bool,
+        ack: Option<crate::sync_engine::ui_bridge::ChoiceAck>,
+    ) {
         if !ardia_state::sync::DATA_TYPES.contains(&data_type) {
+            if let Some(ack) = ack {
+                ack.answer(false);
+            }
             return;
         }
-        crate::sync_engine::ui_bridge::choose(
+        crate::sync_engine::ui_bridge::choose_then(
             self,
             crate::sync_engine::ui_bridge::SyncChoice::Type(data_type.to_owned(), on),
+            ack,
         );
     }
 
@@ -234,27 +319,8 @@ impl AppCoordinator {
                 .map(|link| link.profile_id.clone())
                 .collect(),
         };
-        let state = self.store.snapshot();
-        for profile in &synced {
-            if state
-                .profiles
-                .get(profile)
-                .is_some_and(|found| found.sync_tabs != on)
-            {
-                let _ = self.store.dispatch(ardia_state::Action::UpdateProfile {
-                    profile: profile.clone(),
-                    patch: ardia_state::actions::ProfilePatch {
-                        sync_tabs: Some(on),
-                        ..ardia_state::actions::ProfilePatch::default()
-                    },
-                });
-            }
-        }
         for profile in synced {
-            crate::sync_engine::ui_bridge::choose(
-                self,
-                crate::sync_engine::ui_bridge::SyncChoice::OpenTabs(profile, on),
-            );
+            self.write_profile_tabs_synced(profile, on);
         }
     }
 
@@ -313,5 +379,145 @@ mod tests {
         assert_eq!(status.folder_state, SyncFolderState::Missing);
         assert_eq!(status.errors.len(), 1);
         assert_eq!(folder_state(Some("  ")), SyncFolderState::Unset);
+    }
+
+    #[test]
+    fn folder_probe_is_only_settled_when_idle_fresh_and_matching() {
+        let mut probe = FolderProbe::default();
+        assert!(!probe.settled(Some("/vault")));
+        probe.known = Some((Some("/vault".to_owned()), SyncFolderState::Reachable, true));
+        assert!(probe.settled(Some("/vault")));
+        assert!(!probe.settled(Some("/other")));
+        probe.probing = true;
+        assert!(!probe.settled(Some("/vault")));
+        probe.probing = false;
+        probe.mark_stale();
+        assert!(!probe.settled(Some("/vault")));
+    }
+
+    fn test_coordinator() -> std::sync::Arc<AppCoordinator> {
+        let store = std::sync::Arc::new(ardia_state::BrowserStore::in_memory(
+            ardia_state::BrowserState::from_session(
+                ardia_state::persistence::session::SessionData::fresh(
+                    ardia_state::persistence::session::LoadOptions::default(),
+                ),
+                1_795_000_000_000,
+            ),
+            ardia_state::ids::IdGen::with_launch("syncstatus"),
+        ));
+        let engine: std::sync::Arc<dyn ardia_engine::BrowserEngine> =
+            std::sync::Arc::new(ardia_engine::MockBrowserEngine::started());
+        AppCoordinator::new(store, engine, crate::CoordinatorConfig::default())
+    }
+
+    fn wait_settled(coordinator: &AppCoordinator, folder: Option<&str>) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !folder_probe_settled(coordinator, folder) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for folder probe to settle on {folder:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_stale_mark_during_an_in_flight_probe_reruns_and_stores_the_latest_result() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex, mpsc};
+        let app = test_coordinator();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let probe_fn = {
+            let calls = Arc::clone(&calls);
+            let release_rx = Arc::clone(&release_rx);
+            move |_folder: Option<&str>| {
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(std::time::Duration::from_secs(5));
+                    (SyncFolderState::Reachable, true)
+                } else {
+                    (SyncFolderState::Missing, false)
+                }
+            }
+        };
+        let first = probed_folder_with(
+            &app,
+            Some("/vault"),
+            (SyncFolderState::Unset, false),
+            probe_fn,
+        );
+        assert_eq!(first, (SyncFolderState::Unset, false));
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("first probe entered");
+        assert!(!folder_probe_settled(&app, Some("/vault")));
+        app.bridge.lock().sync_folder_probe.mark_stale();
+        release_tx.send(()).unwrap();
+        wait_settled(&app, Some("/vault"));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let latest = probed_folder(&app, Some("/vault"), (SyncFolderState::Unset, true));
+        assert_eq!(latest, (SyncFolderState::Missing, false));
+    }
+
+    #[test]
+    fn switching_folders_during_an_in_flight_probe_checks_the_new_folder() {
+        use std::sync::{Arc, Mutex, mpsc};
+        let app = test_coordinator();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let seen = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let probe_fn = {
+            let seen = Arc::clone(&seen);
+            let release_rx = Arc::clone(&release_rx);
+            move |folder: Option<&str>| {
+                let owned = folder.map(str::to_owned);
+                let first = {
+                    let mut log = seen.lock().unwrap();
+                    log.push(owned);
+                    log.len() == 1
+                };
+                if first {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(std::time::Duration::from_secs(5));
+                    (SyncFolderState::Missing, false)
+                } else {
+                    (SyncFolderState::Reachable, true)
+                }
+            }
+        };
+        let _ = probed_folder_with(
+            &app,
+            Some("/first"),
+            (SyncFolderState::Unset, false),
+            probe_fn.clone(),
+        );
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("first probe entered");
+        let _ = probed_folder_with(
+            &app,
+            Some("/second"),
+            (SyncFolderState::Unset, false),
+            probe_fn,
+        );
+        release_tx.send(()).unwrap();
+        wait_settled(&app, Some("/second"));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![Some("/first".to_owned()), Some("/second".to_owned())]
+        );
+        let latest = probed_folder(&app, Some("/second"), (SyncFolderState::Unset, false));
+        assert_eq!(latest, (SyncFolderState::Reachable, true));
     }
 }

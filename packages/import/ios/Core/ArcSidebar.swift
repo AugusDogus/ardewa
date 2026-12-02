@@ -178,7 +178,9 @@ public struct ArcSidebar: Equatable {
   static func tab(_ item: [String: Any], pinned: Bool) -> ImportedTab? {
     guard let tab = (item["data"] as? [String: Any])?["tab"] as? [String: Any],
           let url = tab["savedURL"] as? String, !url.isEmpty else { return nil }
-    let last = (tab["timeLastActiveAt"] as? NSNumber).map { ($0.doubleValue + 978_307_200) * 1000 }
+    let last = (tab["timeLastActiveAt"] as? NSNumber)
+      .map { ($0.doubleValue + 978_307_200) * 1000 }
+      .flatMap { $0.isFinite ? $0 : nil }
     return ImportedTab(url: url, title: tab["savedTitle"] as? String ?? "", pinned: pinned,
                        customTitle: customTitle(item), lastActive: last)
   }
@@ -203,7 +205,8 @@ public struct ArcSidebar: Equatable {
     subscript(id: String) -> [String: Any]? { byId[id] }
 
     func listed(_ id: String) -> [String] {
-      (byId[id]?["childrenIds"] as? [String] ?? []).filter { byId[$0] != nil }
+      var seen = Set<String>()
+      return (byId[id]?["childrenIds"] as? [String] ?? []).filter { byId[$0] != nil && seen.insert($0).inserted }
     }
 
     func children(_ id: String) -> [String] {
@@ -232,9 +235,11 @@ public struct ArcSidebar: Equatable {
         guard seen.insert(id).inserted else { continue }
         out.append(.folder(customTitle(item) ?? "Pull Requests", [], role: role))
       } else if data["list"] != nil {
+        guard depth + 1 < 64, !seen.contains(id) else { continue }
         let kids = tree(of: id, items: items, seen: &seen, depth: depth + 1)
         out.append(.folder(customTitle(item) ?? "Folder", kids))
       } else if isSplit(item) {
+        guard depth + 1 < 64, !seen.contains(id) else { continue }
         let panes = tree(of: id, items: items, seen: &seen, depth: depth + 1)
         if panes.count >= 2, panes.allSatisfy({ $0.type == .url }) {
           out.append(.folder(customTitle(item) ?? "", panes, role: splitRole))

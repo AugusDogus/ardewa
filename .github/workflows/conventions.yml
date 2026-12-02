@@ -26,3 +26,5 @@ jobs:
           node-version: 24
       - name: Conventions, comments, sleeps and dated skips in every file the repository owns
         run: node apps/browser/src/conventions.test.mjs
+      - name: GPUI route parity, layout, timer and smoke invariants
+        run: node --test scripts/gpui-invariants.test.mjs scripts/gpui-ux-invariants.test.mjs

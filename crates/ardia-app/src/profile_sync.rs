@@ -4,7 +4,7 @@ use ardia_state::{Action, ProfileId};
 use serde_json::Value;
 
 use crate::coordinator::AppCoordinator;
-use crate::sync_engine::ui_bridge::{SyncChoice, choose};
+use crate::sync_engine::ui_bridge::{ChoiceAck, SyncChoice, choose_then};
 
 const RETIRE: &str = "retire";
 const TABS_RETIRE: &str = "tabsRetire";
@@ -40,18 +40,47 @@ pub fn mark_open_tabs_synced(doc: &mut SyncDoc, profile: &ProfileId, on: bool) -
 
 impl AppCoordinator {
     pub(crate) fn write_profile_synced(&self, profile: ProfileId, on: bool) {
-        choose(self, SyncChoice::Profile(profile, on));
+        self.write_profile_synced_then(profile, on, None);
+    }
+
+    pub(crate) fn write_profile_synced_then(
+        &self,
+        profile: ProfileId,
+        on: bool,
+        ack: Option<ChoiceAck>,
+    ) {
+        choose_then(self, SyncChoice::Profile(profile, on), ack);
     }
 
     pub(crate) fn write_profile_tabs_synced(&self, profile: ProfileId, on: bool) {
-        let _ = self.store.dispatch(Action::UpdateProfile {
+        self.write_profile_tabs_synced_then(profile, on, None);
+    }
+
+    pub(crate) fn write_profile_tabs_synced_then(
+        &self,
+        profile: ProfileId,
+        on: bool,
+        ack: Option<ChoiceAck>,
+    ) {
+        keep_profile_tabs_pref(&self.store, &profile, on);
+        choose_then(self, SyncChoice::OpenTabs(profile, on), ack);
+    }
+}
+
+fn keep_profile_tabs_pref(store: &ardia_state::BrowserStore, profile: &ProfileId, on: bool) {
+    let differs = store
+        .snapshot()
+        .profiles
+        .get(profile)
+        .is_some_and(|found| found.sync_tabs != on);
+    if differs {
+        let _ = store.dispatch(Action::UpdateProfile {
             profile: profile.clone(),
             patch: ProfilePatch {
                 sync_tabs: Some(on),
                 ..ProfilePatch::default()
             },
         });
-        choose(self, SyncChoice::OpenTabs(profile, on));
     }
 }
 
@@ -102,6 +131,55 @@ mod tests {
             &ProfileId::new("home"),
             true
         ));
+    }
+
+    #[test]
+    fn an_open_tabs_choice_moves_the_profile_the_cycle_reads_and_answers_from_its_commit() {
+        let _quiet = crate::telemetry::test_client::quiet_unless_counting();
+        let _scope = crate::control_scope::ControlScope::isolated();
+        let store = std::sync::Arc::new(ardia_state::BrowserStore::in_memory(
+            ardia_state::BrowserState::from_session(
+                ardia_state::persistence::session::SessionData::fresh(
+                    ardia_state::persistence::session::LoadOptions::default(),
+                ),
+                1_795_000_000_000,
+            ),
+            ardia_state::ids::IdGen::with_launch("open-tabs-refused"),
+        ));
+        let engine: std::sync::Arc<dyn ardia_engine::BrowserEngine> =
+            std::sync::Arc::new(ardia_engine::MockBrowserEngine::started());
+        let app = AppCoordinator::new(
+            store.clone(),
+            engine,
+            crate::coordinator::CoordinatorConfig::default(),
+        );
+        let (profile, before) = {
+            let state = store.snapshot();
+            let (id, found) = state
+                .profiles
+                .iter()
+                .find(|(id, _)| !id.is_incognito())
+                .unwrap();
+            (id.clone(), found.sync_tabs)
+        };
+        let (sent, answered) = std::sync::mpsc::channel();
+        app.write_profile_tabs_synced_then(
+            profile.clone(),
+            !before,
+            Some(ChoiceAck::new(move |landed| {
+                let _ = sent.send(landed);
+            })),
+        );
+        assert_eq!(
+            store.snapshot().profiles[&profile].sync_tabs,
+            !before,
+            "the switch answers on the press"
+        );
+        assert_eq!(
+            answered.try_recv(),
+            Ok(false),
+            "the socket hears that nothing saved the retirement marker"
+        );
     }
 
     #[test]

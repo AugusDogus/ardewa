@@ -331,7 +331,7 @@ pub fn changed(values: &[(String, Value)], settings: &Settings) -> Vec<(String, 
         .collect()
 }
 
-fn launch_action_problem(entry: &str) -> Option<String> {
+pub(crate) fn launch_action_problem(entry: &str) -> Option<String> {
     let (command, arg) = match entry.split_once(':') {
         Some((command, arg)) => (command, Some(arg)),
         None => (entry, None),

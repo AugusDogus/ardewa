@@ -155,6 +155,7 @@ fn files_chosen_for_a_closed_private_window_are_dropped() {
 }
 
 #[test]
+#[cfg(unix)]
 fn files_for_a_closed_regular_window_open_in_the_front_window_as_before() {
     let h = Harness::new();
     let front = h.window();
@@ -234,11 +235,12 @@ fn the_tabs_menu_says_move_out_of_pinned_for_a_pinned_tab_and_unpins_a_tile() {
         .dispatch_action(Action::ActivateTab { tab: tab.clone() })
         .unwrap();
     let retitled = |h: &Harness| {
-        h.app
-            .menu_titles(&h.state())
-            .into_iter()
-            .find(|(command, _)| *command == "togglePinnedRow")
-            .map(|(_, title)| title)
+        let title = h
+            .app
+            .menu_marks(&h.state())
+            .title("togglePinnedRow", None)
+            .map(str::to_owned);
+        title.filter(|title| !title.starts_with("Move to Pinned in "))
     };
     assert_eq!(retitled(&h), None);
     h.app.run_command("togglePinnedRow", None).unwrap();
@@ -251,7 +253,7 @@ fn the_tabs_menu_says_move_out_of_pinned_for_a_pinned_tab_and_unpins_a_tile() {
             .as_ref()
             .is_some_and(|pin| !pin.is_tile())
     );
-    assert_eq!(retitled(&h), Some("Move out of Pinned"));
+    assert_eq!(retitled(&h).as_deref(), Some("Move out of Pinned"));
     h.app.run_command("togglePinnedRow", None).unwrap();
     h.pump();
     assert_eq!(h.state().tab(tab.as_str()).unwrap().pin, None);
@@ -266,7 +268,7 @@ fn the_tabs_menu_says_move_out_of_pinned_for_a_pinned_tab_and_unpins_a_tile() {
             .as_ref()
             .is_some_and(|pin| pin.is_tile())
     );
-    assert_eq!(retitled(&h), Some("Move out of Pinned"));
+    assert_eq!(retitled(&h).as_deref(), Some("Move out of Pinned"));
     h.app.run_command("togglePinnedRow", None).unwrap();
     h.pump();
     assert_eq!(

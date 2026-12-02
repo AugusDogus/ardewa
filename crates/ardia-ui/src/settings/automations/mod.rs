@@ -204,10 +204,11 @@ fn on_input(
             match event {
                 InputEvent::Changed { .. } => cx.notify(),
                 InputEvent::Submit(_) => connect::submit(view, field, window, cx),
+                InputEvent::Cancel => view.dismiss_top(window, cx),
                 _ => {}
             }
         }
-        (_, InputEvent::Cancel) => close_sheet(view, cx),
+        (_, InputEvent::Cancel) => view.dismiss_top(window, cx),
         _ => {}
     }
 }

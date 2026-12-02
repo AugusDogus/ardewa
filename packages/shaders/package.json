@@ -2,12 +2,11 @@
   "name": "@ardia/shaders",
   "version": "0.0.0",
   "private": true,
-  "description": "Metal shaders: Dia-style new-tab area light and grained OKLab window backdrop",
+  "description": "The Meadow and window backdrop shaders' web halves and the Meadow page the desktop shells and Windows show",
   "main": "src/index.tsx",
   "types": "src/index.tsx",
   "scripts": {
     "typecheck": "tsrs -p .",
-    "shaders:check": "node scripts/check-shaders.mjs",
     "test": "node scripts/meadow.mjs --check",
     "meadow": "node scripts/meadow.mjs"
   },

@@ -21,11 +21,13 @@ apple_version_of() {
   echo "${1%%-*}"
 }
 
-mac_marketing_version() {
+app_version_setting() {
   local root
   root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-  sed -n 's/.*MARKETING_VERSION = "\{0,1\}\([^";]*\)"\{0,1\};/\1/p' "$root/apps/browser/macos/Ardia.xcodeproj/project.pbxproj" | sort -u
+  sed -n "s/^$1=//p" "$root/version.env"
 }
+
+app_version() { app_version_setting ARDIA_VERSION; }
 
 appcast() { python3 -I "$APPCAST_PY" "$@"; }
 

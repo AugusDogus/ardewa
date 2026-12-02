@@ -105,6 +105,8 @@ pub struct ScopeRuntime {
     pub(crate) recovering: HashSet<String>,
     pub(crate) reapplied: u64,
     pub(crate) owed: Vec<super::apply_batches::ApplyBatch>,
+    pub(crate) steps_dropped: u64,
+    pub(crate) applies_waited: u64,
     session_writes_at_start: Option<(Vec<String>, Vec<u64>)>,
     rebases_finished: u64,
     stamps_refused: u64,
@@ -238,11 +240,60 @@ impl ScopeState {
     }
 
     pub fn rest_value(&self) -> Value {
-        let mut value = self.to_value();
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ScopeRest<'a> {
+            unapplied: &'a Vec<String>,
+            vv: &'a BTreeMap<String, u64>,
+            extra: &'a BTreeMap<String, Vec<u64>>,
+            files: &'a IndexMap<String, FileMeta>,
+            damaged: &'a IndexMap<String, Millis>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pending_since: &'a Option<IndexMap<String, Millis>>,
+            seq: u64,
+            outbox: &'a Vec<Op>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            journal: &'a Option<Vec<LogFile>>,
+            seen: &'a BTreeMap<String, Millis>,
+            joined: bool,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            await_remote: &'a Option<bool>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            await_since: &'a Option<Millis>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            rebase: &'a Option<Vec<String>>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            rebase_id: &'a Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            apply_as: &'a Option<IndexMap<String, String>>,
+            snapshot_at: Millis,
+            pending: u64,
+            #[serde(flatten)]
+            other: &'a Fields,
+        }
+        let rest = ScopeRest {
+            unapplied: &self.unapplied,
+            vv: &self.vv,
+            extra: &self.extra,
+            files: &self.files,
+            damaged: &self.damaged,
+            pending_since: &self.pending_since,
+            seq: self.seq,
+            outbox: &self.outbox,
+            journal: &self.journal,
+            seen: &self.seen,
+            joined: self.joined,
+            await_remote: &self.await_remote,
+            await_since: &self.await_since,
+            rebase: &self.rebase,
+            rebase_id: &self.rebase_id,
+            apply_as: &self.apply_as,
+            snapshot_at: self.snapshot_at,
+            pending: self.pending,
+            other: &self.other,
+        };
+        let mut value = serde_json::to_value(&rest).unwrap_or(Value::Null);
         if let Value::Object(map) = &mut value {
-            map.shift_remove("records");
-            map.shift_remove("base");
-            map.shift_remove("applying");
             super::apply_batches::rest_with_applying(self, map);
         }
         value
@@ -750,6 +801,7 @@ pub struct ApplyRecords<'a> {
     held: &'a dyn Fn() -> bool,
     landed: std::cell::RefCell<HashSet<String>>,
     deferred: std::cell::RefCell<HashSet<String>>,
+    local_metadata: std::cell::RefCell<Fields>,
 }
 
 impl<'a> ApplyRecords<'a> {
@@ -769,6 +821,7 @@ impl<'a> ApplyRecords<'a> {
             held,
             landed: Default::default(),
             deferred: Default::default(),
+            local_metadata: Default::default(),
         }
     }
 
@@ -803,6 +856,12 @@ impl<'a> ApplyRecords<'a> {
     pub fn deferred_keys(&self) -> HashSet<String> {
         self.deferred.borrow().clone()
     }
+
+    pub fn set_local_metadata(&self, field: &str, value: Value) {
+        self.local_metadata
+            .borrow_mut()
+            .insert(field.to_owned(), value);
+    }
 }
 
 pub trait Adapter {
@@ -814,6 +873,10 @@ pub trait Adapter {
         changed: &IndexSet<String>,
         records: &ApplyRecords,
     ) -> bool;
+    fn apply_waits(&self) -> bool {
+        false
+    }
+
     fn edited_at(&self, _value: &Value) -> Option<Millis> {
         None
     }
@@ -859,6 +922,7 @@ pub struct ScopeOptions<'a> {
     pub persist: Option<Box<Persist<'a>>>,
     pub hold_apply: Option<&'a dyn Fn() -> bool>,
     pub persist_applying: Option<Box<super::apply_batches::PersistApplying<'a>>>,
+    pub before_apply: Option<Box<dyn FnMut() + 'a>>,
     pub before_durable: Option<Box<BeforeDurable<'a>>>,
     pub launch: String,
     pub monotonic: fn() -> f64,
@@ -902,6 +966,7 @@ impl Default for ScopeOptions<'_> {
             persist: None,
             hold_apply: None,
             persist_applying: None,
+            before_apply: None,
             before_durable: None,
             launch: this_launch().to_owned(),
             monotonic: steady_ms,
@@ -1797,14 +1862,27 @@ fn apply_adapter(
         })
         .clone();
     let rebasing_now = rebasing(state, adapter);
-    let (ok, landed, deferred_here) = if held() {
-        (false, HashSet::new(), HashSet::new())
+    let (ok, landed, deferred_here, local_metadata) = if held() {
+        (false, HashSet::new(), HashSet::new(), Fields::new())
     } else {
         let mut records = ApplyRecords::new(state, now, horizon, mode == "joined", held);
         records.rebasing = rebasing_now;
         let ok = adapter.apply(&view, &mine, &records);
-        (ok, records.landed.borrow().clone(), records.deferred_keys())
+        let landed = records.landed.borrow().clone();
+        (
+            ok,
+            landed,
+            records.deferred_keys(),
+            records.local_metadata.into_inner(),
+        )
     };
+    for (field, value) in local_metadata {
+        if value.is_null() {
+            state.other.shift_remove(&field);
+        } else {
+            state.other.insert(field, value);
+        }
+    }
     for key in deferred_here {
         if mine.contains(&key) {
             deferred.insert(key);
@@ -1858,6 +1936,8 @@ pub struct CycleResult {
     pub reapplied: u64,
     pub session_base_writes: u64,
     pub stamps_refused: u64,
+    pub steps_dropped: u64,
+    pub applies_waited: u64,
 }
 
 pub struct SyncScopeArgs<'a, 'b> {
@@ -1948,6 +2028,7 @@ pub fn sync_scope(args: SyncScopeArgs) -> Result<CycleResult, TransportError> {
     let mut unapplied: Vec<String> = Vec::new();
     let mut held_apply = false;
     let mut journal_failed = false;
+    let mut waited_this_cycle = false;
     let hold = |options: &ScopeOptions| options.held();
     for (i, adapter) in adapters.iter_mut().enumerate() {
         let late = if publishes_late(state, adapter.as_ref()) && held {
@@ -1975,11 +2056,25 @@ pub fn sync_scope(args: SyncScopeArgs) -> Result<CycleResult, TransportError> {
         held_apply = held_apply || hold(&options);
         let rebase_waits = held && rebasing(state, adapter.as_ref());
         let mut deferred = HashSet::new();
-        let ahead = if held_apply || rebase_waits {
-            super::apply_batches::WriteAhead {
-                batch: None,
-                failed: false,
-            }
+        let has_mine = keys.iter().any(|k| k.starts_with(&prefix));
+        let adapter_waits = !held_apply && !rebase_waits && has_mine && adapter.apply_waits();
+        if adapter_waits {
+            waited_this_cycle = true;
+            let joined_now = state.joined;
+            state
+                .apply_as
+                .get_or_insert_with(IndexMap::new)
+                .entry(prefix.clone())
+                .or_insert_with(|| {
+                    if joined_now {
+                        "joined".into()
+                    } else {
+                        "joining".into()
+                    }
+                });
+        }
+        let ahead = if held_apply || rebase_waits || adapter_waits {
+            super::apply_batches::WriteAhead::none()
         } else {
             let pending: Vec<String> = keys.iter().cloned().collect();
             super::apply_batches::write_ahead(
@@ -1991,7 +2086,12 @@ pub fn sync_scope(args: SyncScopeArgs) -> Result<CycleResult, TransportError> {
                 &mut options,
             )
         };
-        let cancelled = ahead.batch.is_some() && {
+        let cancelled = (ahead.batch.is_some() || (!ahead.failed && !ahead.held.is_empty())) && {
+            if ahead.batch.is_none()
+                && let Some(before) = options.before_apply.as_mut()
+            {
+                before();
+            }
             let raced = publish_adapter(
                 state,
                 adapter.as_mut(),
@@ -2012,6 +2112,7 @@ pub fn sync_scope(args: SyncScopeArgs) -> Result<CycleResult, TransportError> {
         let applied = !held_apply
             && !rebase_waits
             && !cancelled
+            && !adapter_waits
             && apply_adapter(
                 state,
                 adapter.as_mut(),
@@ -2021,7 +2122,15 @@ pub fn sync_scope(args: SyncScopeArgs) -> Result<CycleResult, TransportError> {
                 &held_fn,
                 &mut deferred,
             );
-        super::apply_batches::finish_batch(state, ahead.batch, applied, (options.monotonic)());
+        let done_at = (options.monotonic)();
+        super::apply_batches::finish_batch_with_deferred(
+            state,
+            ahead.batch,
+            applied,
+            &deferred,
+            done_at,
+        );
+        super::apply_batches::finish_held(state, &ahead.held, applied, &keys, &deferred, done_at);
         if applied && deferred.is_empty() && !held {
             note_rebased(state, adapter.as_ref());
         }
@@ -2029,8 +2138,11 @@ pub fn sync_scope(args: SyncScopeArgs) -> Result<CycleResult, TransportError> {
         if !applied {
             unapplied.extend(keys.iter().filter(|k| k.starts_with(&prefix)).cloned());
         } else {
-            unapplied.extend(deferred);
+            unapplied.extend(keys.iter().filter(|k| deferred.contains(*k)).cloned());
         }
+    }
+    if waited_this_cycle {
+        state.runtime.applies_waited += 1;
     }
     let prefixes: Vec<String> = adapters.iter().map(|a| a.prefix().to_owned()).collect();
     unapplied.extend(
@@ -2078,5 +2190,80 @@ pub fn sync_scope(args: SyncScopeArgs) -> Result<CycleResult, TransportError> {
         reapplied: super::apply_batches::take_reapplied(state),
         session_base_writes: session_base_writes_since_start(state),
         stamps_refused: std::mem::take(&mut state.runtime.stamps_refused),
+        steps_dropped: super::apply_batches::take_steps_dropped(state),
+        applies_waited: std::mem::take(&mut state.runtime.applies_waited),
     })
+}
+
+#[cfg(test)]
+mod rest_value_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn rest_value_matches_full_serialization_without_records_base_or_applying() {
+        let mut state = ScopeState::default();
+        state.put_record(
+            "t:1",
+            SyncRecord {
+                h: "000000000000100:0000:dev-a".into(),
+                v: json!({"url": "https://example.com", "title": "Example"}),
+                o: ("dev-a".into(), 1),
+            },
+        );
+        state.put_base("t:1", "{\"url\":\"https://example.com\"}".into());
+        state.unapplied.push("t:2".into());
+        state.vv.insert("dev-a".into(), 7);
+        state.extra.insert("dev-b".into(), vec![9, 11]);
+        state.files.insert(
+            "s-1".into(),
+            FileMeta {
+                d: "dev-a".into(),
+                k: FileKind::Snapshot,
+                s: Some(1),
+                vv: None,
+                at: 200,
+                b: Some(256),
+            },
+        );
+        state.damaged.insert("bad".into(), 300);
+        state
+            .pending_since
+            .get_or_insert_with(IndexMap::new)
+            .insert("p".into(), 400);
+        state.seq = 42;
+        state.seen.insert("dev-a".into(), 500);
+        state.joined = true;
+        state.await_remote = Some(false);
+        state.await_since = Some(600);
+        state.rebase = Some(vec!["t:".into()]);
+        state.rebase_id = Some("r-1".into());
+        state.apply_as = Some(IndexMap::from([("t:".into(), "a".into())]));
+        state.applying = Some(vec![super::super::apply_batches::ApplyBatch {
+            id: 3,
+            p: "t:".into(),
+            l: "launch-1".into(),
+            at: 700,
+            done: None,
+            r: None,
+            f: None,
+            ok: None,
+            cut: None,
+            k: IndexMap::from([("t:1".into(), (None, Some("1".into())))]),
+            settled: HashSet::new(),
+            superseded: HashSet::new(),
+        }]);
+        state.snapshot_at = 800;
+        state.pending = 2;
+        state.other.insert("scopeGen".into(), json!("gen-1"));
+
+        let mut expected = state.to_value();
+        if let Value::Object(map) = &mut expected {
+            map.shift_remove("records");
+            map.shift_remove("base");
+            map.shift_remove("applying");
+            super::super::apply_batches::rest_with_applying(&state, map);
+        }
+        assert_eq!(state.rest_value(), expected);
+    }
 }

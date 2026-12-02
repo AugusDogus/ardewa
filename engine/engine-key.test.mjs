@@ -186,6 +186,11 @@ const files = {
   'apps/browser/windows/Ardia/Ardia.ico': 'ico\n',
   'apps/browser/windows/Ardia/App.cpp': 'not in the engine\n',
   'README.md': 'fixture\n',
+  'engine/engine-key.test-paths': 'engine/*/tests/**\npackages/core-rs/tests/**\n',
+  'engine/ardiacore-linux/tests/test_layer.py': 'linux layer test\n',
+  'engine/ardiacore-desktop/tests/test_desktop.py': 'desktop layer test\n',
+  'packages/core-rs/tests/chromium/core_unittest.cc': 'core-rs test\n',
+  [`${ardia}/tests/harness.h`]: 'a test harness inside the shared layer source\n',
 }
 
 function fixture() {
@@ -302,6 +307,10 @@ const cases = [
   ['the ArdiaCore launch switches the Windows build rewrites', 'engine/ardiacore/src/ardia/core/ac_launch_switches.cc', { macos: true, linux: false, win: true }],
   ['an ArdiaCore source the Windows build never copies', 'engine/ardiacore/src/ardia/core/ac_mac_only.cc', { macos: true, linux: false, win: false }],
   ['the shared layer apply.sh, which Windows never runs', 'engine/chromium/apply.sh', { macos: true, linux: true, win: false }],
+  ['a Linux layer test, which engine-key.test-paths names', 'engine/ardiacore-linux/tests/test_layer.py', { macos: false, linux: false, win: false }],
+  ['a desktop layer test, which engine-key.test-paths names', 'engine/ardiacore-desktop/tests/test_desktop.py', { macos: false, linux: false, win: false }],
+  ['a core-rs test, which engine-key.test-paths names', 'packages/core-rs/tests/chromium/core_unittest.cc', { macos: false, linux: false, win: false }],
+  ['a tests folder deeper in a layer source, which no pattern names', `${ardia}/tests/harness.h`, { macos: true, linux: true, win: true }],
 ]
 
 const appendable = new Set(['engine/patches/series.py', 'engine/engine-key.py', `${win}/series_win.py`, `${win}/key-inputs.json`, 'engine/ardiacore-linux/apply.sh', 'engine/ardiacore-linux/copies.tsv', `${ardia}/BUILD.gn`])
@@ -335,6 +344,7 @@ const dirtyCases = [
   ['a new untracked file in the Windows sources', (fx) => fx.write(`${win}/src/ardia/win/new.cc`, 'new\n'), { macos: false, linux: false, win: true }],
   ['an uncommitted edit to the Windows input check', (fx) => appendFileSync(join(fx.root, win, 'check_inputs.py'), 'more\n'), { macos: false, linux: false, win: false }],
   ['an uncommitted edit to a Windows patch series-win does not name', (fx) => appendFileSync(join(fx.root, win, 'patches/chromium-win-unlisted.patch'), 'more\n'), { macos: false, linux: false, win: false }],
+  ['an uncommitted edit to a Linux layer test', (fx) => appendFileSync(join(fx.root, 'engine/ardiacore-linux/tests/test_layer.py'), 'more\n'), { macos: false, linux: false, win: false }],
 ]
 
 for (const [name, edit, expected] of dirtyCases) {
@@ -351,6 +361,27 @@ for (const [name, edit, expected] of dirtyCases) {
     }),
   )
 }
+
+test(
+  'a commit without engine-key.test-paths keeps its key: a layer test still moves the Linux key there',
+  withFixture(({ root, change, commit }) => {
+    rmSync(join(root, 'engine/engine-key.test-paths'))
+    const before = commit('no test-paths, as before the rule')
+    assertKeys(before, change('engine/ardiacore-linux/tests/test_layer.py', 'changed\n'), { macos: false, linux: true, win: false })
+  }),
+)
+
+test(
+  'engine-key.test-paths takes only relative patterns with ** at their end',
+  withFixture(({ write, git, run }) => {
+    write('engine/engine-key.test-paths', 'engine/**/tests\n')
+    git('add', '-A')
+    git('commit', '-q', '-m', 'a ** in the middle')
+    const refused = run(['--platform', 'linux'])
+    assert.notEqual(refused.status, 0)
+    assert.match(refused.stderr, /engine\/\*\*\/tests is not a relative path pattern with \*\* only at its end/)
+  }),
+)
 
 test(
   'a series line for one platform leaves the other platform key alone',
@@ -706,6 +737,16 @@ function frozenScript() {
   return { script: join(scratch, 'engine-key.py'), cleanup: () => rmSync(scratch, { recursive: true, force: true }) }
 }
 
+function treeWithout(path, rev = 'HEAD') {
+  const index = join(mkdtempSync(join(tmpdir(), 'engine-key-index-')), 'index')
+  const env = { ...gitEnv, GIT_INDEX_FILE: index }
+  execFileSync('git', ['read-tree', rev], { cwd: repo, env })
+  execFileSync('git', ['rm', '-q', '--cached', '--ignore-unmatch', '--', path], { cwd: repo, env })
+  const tree = execFileSync('git', ['write-tree'], { cwd: repo, env, encoding: 'utf8' }).trim()
+  rmSync(dirname(index), { recursive: true, force: true })
+  return tree
+}
+
 function pinnedRevisions() {
   const revisions = new Set()
   for (const table of ['packages/ardiacore/prebuilt-engines.tsv', 'packages/ardiacore/prebuilt-engines-linux.tsv']) {
@@ -729,11 +770,13 @@ test(
     const frozen = frozenScript()
     try {
       const current = join(repo, 'engine/engine-key.py')
-      const jobs = revisions.flatMap((rev) => ['macos', 'linux'].flatMap((platform) => [[current, platform, rev], [frozen.script, platform, rev]]))
-      const got = await pool(jobs, availableParallelism(), ([script, platform, rev]) => keyOf(script, platform, rev))
+      const hasRule = (rev) => spawnSync('git', ['cat-file', '-e', `${rev}:engine/engine-key.test-paths`], { cwd: repo, env: gitEnv }).status === 0
+      const keyed = new Map(revisions.map((rev) => [rev, hasRule(rev) ? treeWithout('engine/engine-key.test-paths', rev) : rev]))
+      const jobs = revisions.flatMap((rev) => ['macos', 'linux'].flatMap((platform) => [[current, platform, keyed.get(rev), rev], [frozen.script, platform, rev, rev]]))
+      const got = await pool(jobs, availableParallelism(), ([script, platform, keyedRev]) => keyOf(script, platform, keyedRev))
       const wrong = []
       for (let at = 0; at < jobs.length; at += 2) {
-        if (got[at] !== got[at + 1] || !/^[0-9a-f]{40}$/.test(got[at])) wrong.push(`${jobs[at][2]} ${jobs[at][1]}: ${got[at + 1]} -> ${got[at]}`)
+        if (got[at] !== got[at + 1] || !/^[0-9a-f]{40}$/.test(got[at])) wrong.push(`${jobs[at][3]} ${jobs[at][1]}: ${got[at + 1]} -> ${got[at]}`)
       }
       assert.deepEqual(wrong, [])
     } finally {
@@ -749,12 +792,15 @@ test(
     const frozen = frozenScript()
     try {
       const current = join(repo, 'engine/engine-key.py')
+      const patterns = execFileSync('git', ['show', 'HEAD:engine/engine-key.test-paths'], { cwd: repo, env: gitEnv, encoding: 'utf8' }).split('\n').filter(Boolean)
+      const withoutRule = treeWithout('engine/engine-key.test-paths')
       for (const platform of ['macos', 'linux']) {
-        const [mine, theirs] = [await keyOf(current, platform, 'HEAD'), await keyOf(frozen.script, platform, 'HEAD')]
+        const [mine, theirs] = [await keyOf(current, platform, withoutRule), await keyOf(frozen.script, platform, 'HEAD')]
         assert.match(mine, /^[0-9a-f]{40}$/, `${platform} key of HEAD`)
-        assert.equal(mine, theirs, `${platform} key of HEAD`)
+        assert.equal(mine, theirs, `${platform} key of HEAD without engine-key.test-paths is the two-platform key`)
+        assert.match(await keyOf(current, platform, 'HEAD'), /^[0-9a-f]{40}$/, `${platform} key of HEAD`)
         const pathsOf = (script) => execFileSync('python3', ['-I', script, '--platform', platform, '--paths'], { cwd: repo, env: gitEnv, encoding: 'utf8' })
-        assert.equal(pathsOf(current), pathsOf(frozen.script), `${platform} --paths`)
+        assert.equal(pathsOf(current), pathsOf(frozen.script) + patterns.map((pattern) => `:(exclude,glob)${pattern}\n`).join(''), `${platform} --paths`)
       }
     } finally {
       frozen.cleanup()

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { androidVersion, macMarketingVersion } from "../../scripts/android-version.ts";
+import { androidVersion, appVersion } from "../../scripts/android-version.ts";
 import { compareAndroidReleases, parseAndroidRelease } from "../lib/androidRelease.ts";
 import { installedReleaseVersion, newerTaggedVersions } from "../lib/appUpdate.ts";
 
@@ -28,9 +28,9 @@ test("versions the code can't hold are refused", () => {
   for (const bad of ["0.2", "v0.2.47", "0.2.47-beta.1", "0.100.0", "0.2.1000", "0.2.47-nightly.0", "0.2.47-nightly.999", "21.0.0", "0.2.47-nightly.01", "1.0.04", "01.0.0"]) assert.throws(() => androidVersion(bad), bad);
 });
 
-test("without a version the Mac app's MARKETING_VERSION is the one, as for iPhone", () => {
+test("without a version version.env's ARDIA_VERSION is the one, as for iPhone", () => {
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
-  assert.doesNotThrow(() => androidVersion(macMarketingVersion(root)));
+  assert.doesNotThrow(() => androidVersion(appVersion(root)));
 });
 
 test("the code is main's release-channel formula, so the Expo app updates over a Compose build released from main", () => {

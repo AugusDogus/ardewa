@@ -248,13 +248,69 @@ mod mac {
         })
     }
 
-    struct MainOnly<T>(T);
+    pub(super) struct Destination {
+        pub(super) accept: Box<dyn FnOnce(Option<PathBuf>, bool)>,
+        pub(super) fallback: PathBuf,
+        pub(super) name: String,
+    }
 
-    unsafe impl<T> Send for MainOnly<T> {}
+    pub(super) fn park_destination(waiting: Destination) -> Option<u64> {
+        if DESTINATIONS_CLOSED.with(Cell::get) {
+            (waiting.accept)(None, false);
+            return None;
+        }
+        let id = NEXT_DESTINATION.with(|next| {
+            let id = next.get() + 1;
+            next.set(id);
+            id
+        });
+        DESTINATIONS.with(|parked| parked.borrow_mut().insert(id, waiting));
+        Some(id)
+    }
 
-    impl<T> MainOnly<T> {
-        fn into_inner(self) -> T {
-            self.0
+    pub(super) fn give_destination(id: u64, folder: Option<PathBuf>, ask: bool) {
+        if MainThreadMarker::new().is_none() {
+            crate::counted::main_queue::later_under(
+                crate::counted::token(),
+                std::time::Duration::ZERO,
+                move || give_destination(id, folder, ask),
+            );
+            return;
+        }
+        let place = DESTINATIONS.with(|parked| {
+            parked.borrow().get(&id).map(|waiting| {
+                (
+                    folder.unwrap_or_else(|| waiting.fallback.clone()),
+                    waiting.name.clone(),
+                )
+            })
+        });
+        let Some((folder, name)) = place else {
+            return;
+        };
+        if !ask || background() {
+            finish_destination(id, Some(folder.join(&name)), false);
+        } else {
+            ask_where(
+                folder,
+                name,
+                Box::new(move |chosen| finish_destination(id, chosen, true)),
+            );
+        }
+    }
+
+    pub(super) fn finish_destination(id: u64, target: Option<PathBuf>, replacing: bool) {
+        let waiting = DESTINATIONS.with(|parked| parked.borrow_mut().remove(&id));
+        if let Some(waiting) = waiting {
+            (waiting.accept)(target, replacing);
+        }
+    }
+
+    pub fn answer_waiting_destinations() {
+        DESTINATIONS_CLOSED.with(|closed| closed.set(true));
+        let parked = DESTINATIONS.with(|parked| std::mem::take(&mut *parked.borrow_mut()));
+        for (_, waiting) in parked {
+            (waiting.accept)(None, false);
         }
     }
 
@@ -263,6 +319,9 @@ mod mac {
         static DELEGATE: RefCell<Option<Retained<DownloadDelegate>>> = const { RefCell::new(None) };
         static TICK_QUEUED: Cell<bool> = const { Cell::new(false) };
         static RESUME_HOSTS: RefCell<HashMap<(String, bool), Retained<WKWebView>>> = RefCell::new(HashMap::new());
+        static DESTINATIONS: RefCell<HashMap<u64, Destination>> = RefCell::new(HashMap::new());
+        static NEXT_DESTINATION: Cell<u64> = const { Cell::new(0) };
+        static DESTINATIONS_CLOSED: Cell<bool> = const { Cell::new(false) };
     }
 
     fn resume_host(profile: &str, private: bool) -> Option<Retained<WKWebView>> {
@@ -568,7 +627,7 @@ mod mac {
         suggested: &str,
         handler: RcBlock<dyn Fn(*mut NSURL)>,
     ) {
-        let Some(key) = key_of(download) else {
+        let Some(key) = key_of(download).filter(|_| !DESTINATIONS_CLOSED.with(Cell::get)) else {
             handler.call((std::ptr::null_mut(),));
             return;
         };
@@ -647,22 +706,16 @@ mod mac {
             return;
         };
         let name_for_panel = name;
-        let accept = MainOnly(accept);
+        let Some(parked) = park_destination(Destination {
+            accept: Box::new(accept),
+            fallback,
+            name: name_for_panel,
+        }) else {
+            return;
+        };
         (services.resolve)(
             profile,
-            Box::new(move |folder, ask| {
-                let accept = accept.into_inner();
-                let folder = folder.unwrap_or(fallback);
-                if !ask || background() {
-                    accept(Some(folder.join(&name_for_panel)), false);
-                } else {
-                    ask_where(
-                        folder,
-                        name_for_panel,
-                        Box::new(move |chosen| accept(chosen, true)),
-                    );
-                }
-            }),
+            Box::new(move |folder, ask| give_destination(parked, folder, ask)),
         );
     }
 
@@ -1119,7 +1172,7 @@ mod mac {
 }
 
 #[cfg(target_os = "macos")]
-pub use mac::{adopt, command, count, release_private_hosts};
+pub use mac::{adopt, answer_waiting_destinations, command, count, release_private_hosts};
 
 #[cfg(not(target_os = "macos"))]
 pub fn command(_: &str, _: &str) {}
@@ -1149,6 +1202,49 @@ mod tests {
                     "v@:@@@^v",
                 ),
             ],
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_download_destination_is_never_answered_off_the_main_thread_and_is_cancelled_at_quit() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        type Answered = Rc<RefCell<Vec<(Option<PathBuf>, bool)>>>;
+        let got: Answered = Rc::new(RefCell::new(Vec::new()));
+        let waiting = |got: &Answered| {
+            let seen = Rc::clone(got);
+            super::mac::Destination {
+                accept: Box::new(move |target, replacing| {
+                    seen.borrow_mut().push((target, replacing))
+                }),
+                fallback: PathBuf::from("/tmp"),
+                name: "f.zip".into(),
+            }
+        };
+        let id = super::mac::park_destination(waiting(&got)).unwrap();
+        super::mac::give_destination(id, Some(PathBuf::from("/tmp/x")), true);
+        assert!(
+            got.borrow().is_empty(),
+            "a test thread isn't the main thread, so the answer waits for it"
+        );
+        super::mac::answer_waiting_destinations();
+        assert_eq!(
+            *got.borrow(),
+            vec![(None, false)],
+            "a waiting download is cancelled at quit"
+        );
+        super::mac::finish_destination(id, Some(PathBuf::from("/tmp/late")), true);
+        assert_eq!(
+            got.borrow().len(),
+            1,
+            "a save panel answering after quit does nothing"
+        );
+        assert_eq!(super::mac::park_destination(waiting(&got)), None);
+        assert_eq!(
+            got.borrow().last(),
+            Some(&(None, false)),
+            "a download asking after quit is cancelled at once"
         );
     }
 

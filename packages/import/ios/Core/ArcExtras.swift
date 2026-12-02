@@ -139,11 +139,13 @@ public enum ArcExtras {
           let tab = (item["data"] as? [String: Any])?["tab"] as? [String: Any],
           let url = tab["savedURL"] as? String, url.utf8.count <= maximumURL, URL.isWebURL(url),
           let at = (entry["archivedAt"] as? NSNumber)?.doubleValue else { return nil }
+    let archivedAt = (at + appleEpochSeconds) * 1000
+    guard archivedAt.isFinite, abs(archivedAt) < 9.0e15 else { return nil }
     let source = (entry["source"] as? [String: Any])?["space"] as? [String: Any]
     let id = (source?["_0"] as? String).flatMap { spaces[$0] != nil ? $0 : nil }
     return ArcArchivedTab(url: url, title: String((tab["savedTitle"] as? String ?? "").prefix(maximumTitle)),
                           customTitle: ArcSidebar.customTitle(item).map { String($0.prefix(maximumTitle)) },
-                          archivedAt: (at + appleEpochSeconds) * 1000, spaceId: id, spaceName: id.flatMap { spaces[$0] },
+                          archivedAt: archivedAt, spaceId: id, spaceName: id.flatMap { spaces[$0] },
                           auto: entry["reason"] as? String == "auto")
   }
 

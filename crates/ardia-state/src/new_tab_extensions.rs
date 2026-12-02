@@ -268,6 +268,10 @@ impl<T> NewTabExtensions<T> {
         self.lists.contains_key(profile)
     }
 
+    pub fn forget_list(&mut self, profile: &ProfileId) {
+        self.lists.remove(profile);
+    }
+
     pub fn choice(&self, settings: &Settings, place: Option<&NewTabPlace>) -> NewTabChoice {
         new_tab_choice(settings, place, &self.lists)
     }
@@ -304,6 +308,15 @@ impl<T> NewTabExtensions<T> {
 
     pub fn waiting(&self) -> usize {
         self.waiters.len()
+    }
+
+    pub fn has_waiter(&self, profile: &ProfileId) -> bool {
+        self.waiters.iter().any(|waiter| &waiter.profile == profile)
+    }
+
+    pub fn forget_profile(&mut self, profile: &ProfileId) {
+        self.lists.remove(profile);
+        self.waiters.retain(|waiter| &waiter.profile != profile);
     }
 }
 

@@ -10,11 +10,12 @@ source lives outside the repo; when it changes, the files below are exported fro
 
 | File | What it is |
 |---|---|
-| `apps/browser/macos/Ardia-macOS/AppIcon.icon` | The icon, as Icon Composer layers (`<part>-light`, `-dark`, `-tinted`) and three fills: parchment, ink green (dark) and a neutral mid grey (tinted), so the system tint colours the plate. `apps/phone/ios/App/AppIcon.icon` keeps the same fills |
-| `apps/browser/macos/Ardia-macOS/Assets.xcassets/AppIcon.appiconset/*` | `ictool` renders of `AppIcon.icon` at each size, for an older Xcode |
-| `apps/browser/macos/Ardia-macOS/Assets.xcassets/AppIcon-<id>.imageset` | The Settings › App Icon choices (midnight, daylight, plum, ocean, mono, noir): finished 512 px `ictool` renders that `packages/shell/ios/AppIcons.swift` shows as they are |
-| `apps/browser/macos/Ardia-macOS/Assets.xcassets/AppIcon-<id>-flat.imageset` | The flat row of the same choices (default, midnight, daylight, plum, ocean, mono, noir): the `Final/flat/light` hills, sun and plate in each choice's colours, rendered by `ictool` from SVG layers at 1024 px and set on 512 px like the painted ones (412 px tile, a 30% black shadow blurred 7 px and dropped 3 px) |
+| `crates/ardia-app/resources/AppIcon.icon` | The icon, as Icon Composer layers (`<part>-light`, `-dark`, `-tinted`) and three fills: parchment, ink green (dark) and a neutral mid grey (tinted), so the system tint colours the plate. `apps/phone/ios/App/AppIcon.icon` keeps the same fills |
+| `crates/ardia-app/resources/AppIcon.appiconset/*` | `ictool` renders of `AppIcon.icon` at each size, for an older Xcode |
+| `crates/ardia-app/resources/app-icons/<id>.png` | The Settings › App Icon choices (midnight, daylight, plum, ocean, mono, noir): finished 512 px `ictool` renders that `crates/ardia-app/src/app_icon_choice.rs` shows as they are |
+| `crates/ardia-app/resources/app-icons/<id>-flat.png` | The flat row of the same choices (default, midnight, daylight, plum, ocean, mono, noir): the `Final/flat/light` hills, sun and plate in each choice's colours, rendered by `ictool` from SVG layers at 1024 px and set on 512 px like the painted ones (412 px tile, a 30% black shadow blurred 7 px and dropped 3 px) |
 | `apps/browser/assets/app-icon.png` | A 512 px `ictool` render, for onboarding and the check-in banner |
+| `apps/phone/ios/App/Assets.xcassets/AppIcon-<id>.appiconset`, `AppIconPreview-<id>.imageset`, `apps/phone/android/app/src/main/res/**/ic_launcher_<id>*`, `apps/phone/assets/appIcons/<id>.png` | The phones' App Icon choices, the Mac's fourteen. Not exported by hand: `python3 docs/brand/ardia/phone_app_icons.py` derives them from the two rows above and the iPhone icon's 1024 px layers (a painted choice is those layers with the colour map that turns the default painting into the Mac's render of that choice; a flat one is the Mac render's three shapes traced at 1024 px), and prints how closely each square picture matches the Mac's render (within 2 of 255 rms; Android's minimal icons then take their painted twin's plate). Run it again whenever a Mac choice or the painting changes; `apps/phone/scripts/appIconSet.test.mjs` fails while the phones and the Mac list different icons |
 
 `python3 docs/brand/ardia/build.py` (numpy, Pillow, SciPy) builds every size into `output/brand/ardia/final/`. Where they go:
 

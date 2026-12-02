@@ -78,6 +78,7 @@ pub fn write_visible(
 pub struct RealFs;
 
 pub const MAX_READ: u64 = 2_147_483_648;
+pub const MAX_WRITE: u64 = 1_073_741_824;
 
 pub fn too_large(problem: &io::Error) -> bool {
     problem.kind() == io::ErrorKind::FileTooLarge
@@ -201,6 +202,42 @@ fn full_fsync(file: &std::fs::File) -> io::Result<()> {
     file.sync_all()
 }
 
+#[cfg(windows)]
+fn flush_dir(dir: &Path) -> io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const ACCESS_DENIED: i32 = 5;
+    const INVALID_FUNCTION: i32 = 1;
+    const INVALID_PARAMETER: i32 = 87;
+    let flushed = std::fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(dir)
+        .and_then(|folder| folder.sync_all());
+    match flushed {
+        Err(problem)
+            if matches!(
+                problem.raw_os_error(),
+                Some(ACCESS_DENIED | INVALID_FUNCTION | INVALID_PARAMETER)
+            ) =>
+        {
+            Err(not_supported())
+        }
+        other => other,
+    }
+}
+
+#[cfg(windows)]
+fn open_to_flush(path: &Path) -> io::Result<std::fs::File> {
+    std::fs::OpenOptions::new().write(true).open(path)
+}
+
+#[cfg(not(windows))]
+fn open_to_flush(path: &Path) -> io::Result<std::fs::File> {
+    std::fs::File::open(path)
+}
+
+#[cfg(not(windows))]
 fn flush_dir(dir: &Path) -> io::Result<()> {
     match std::fs::File::open(dir).and_then(|d| full_fsync(&d)) {
         Err(problem) if problem.raw_os_error().is_some_and(full_flush_may_fall_back) => {
@@ -211,7 +248,34 @@ fn flush_dir(dir: &Path) -> io::Result<()> {
 }
 
 struct FileLock {
-    _file: std::fs::File,
+    file: std::fs::File,
+}
+
+impl FileLock {
+    fn acquire(path: &Path) -> io::Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Self { file }),
+            Err(std::fs::TryLockError::WouldBlock) => Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "another Ardia holds this sync store",
+            )),
+            Err(std::fs::TryLockError::Error(problem)) => Err(problem),
+        }
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
 }
 
 impl Durable for RealFs {
@@ -253,7 +317,7 @@ impl Durable for RealFs {
     }
 
     fn fsync(&self, path: &Path) -> io::Result<()> {
-        full_fsync(&std::fs::File::open(path)?)
+        full_fsync(&open_to_flush(path)?)
     }
 
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
@@ -279,26 +343,7 @@ impl Durable for RealFs {
     }
 
     fn lock(&self, path: &Path) -> io::Result<Box<dyn Send + Sync>> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(path)?;
-        #[cfg(unix)]
-        {
-            use std::os::fd::AsRawFd;
-            let held = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-            if held != 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "another Ardia holds this sync store",
-                ));
-            }
-        }
-        Ok(Box::new(FileLock { _file: file }))
+        Ok(Box::new(FileLock::acquire(path)?))
     }
 
     fn ubiquitous(&self, dir: &Path) -> bool {
@@ -346,6 +391,23 @@ mod tests {
         assert!(fs.lock(&path).is_ok());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn an_inherited_lock_descriptor_does_not_hold_the_store_after_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sync/LOCK");
+        let first = FileLock::acquire(&path).unwrap();
+        let inherited = first.file.try_clone().unwrap();
+        assert_eq!(
+            RealFs.lock(&path).err().map(|problem| problem.kind()),
+            Some(io::ErrorKind::WouldBlock)
+        );
+        drop(first);
+        let reopened = RealFs.lock(&path);
+        drop(inherited);
+        assert!(reopened.is_ok());
+    }
+
     #[test]
     fn data_dirs_in_icloud_drive_are_recognised() {
         let home = Path::new("/Users/me");
@@ -363,10 +425,7 @@ mod tests {
     fn a_read_refuses_a_file_over_its_cap_before_reading_it() {
         let at = tempfile::tempdir().unwrap();
         let huge = at.path().join("sync-state.nns");
-        std::fs::File::create(&huge)
-            .unwrap()
-            .set_len(1 << 40)
-            .unwrap();
+        crate::sparse_files::grow(&std::fs::File::create(&huge).unwrap(), 1 << 40).unwrap();
         let started = std::time::Instant::now();
         let read = RealFs.read(&huge);
         assert!(read.as_ref().is_err_and(too_large), "{read:?}");

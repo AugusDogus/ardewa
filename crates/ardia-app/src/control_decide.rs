@@ -1830,6 +1830,7 @@ mod tests {
 
     #[test]
     fn another_coordinators_first_hook_load_leaves_pending_decisions_alone() {
+        let _serial = serial();
         let connection = 9_310_002;
         let (sender, _receiver) = oneshot::channel();
         with_desk(|desk| {
@@ -1859,6 +1860,7 @@ mod tests {
     #[test]
     fn an_answer_that_waits_for_the_desk_past_its_deadline_is_refused() {
         let _serial = serial();
+        let scope = ControlScope::current();
         let connection = 9_310_001;
         let (sender, mut receiver) = oneshot::channel();
         with_desk(|desk| {
@@ -1883,17 +1885,21 @@ mod tests {
         });
         let (held, holding) = std::sync::mpsc::channel();
         let holder = std::thread::spawn(move || {
-            with_desk(|_| {
-                let _ = held.send(());
-                std::thread::sleep(std::time::Duration::from_millis(400));
+            scope.run(|| {
+                with_desk(|_| {
+                    let _ = held.send(());
+                    std::thread::sleep(std::time::Duration::from_millis(400));
+                });
             });
         });
         holding.recv().expect("the desk is held");
         let answered = std::thread::spawn(move || {
-            answer(
-                connection,
-                &json!({"decide": "late-1", "answer": {"url": "https://x.test/"}}),
-            )
+            scope.run(|| {
+                answer(
+                    connection,
+                    &json!({"decide": "late-1", "answer": {"url": "https://x.test/"}}),
+                )
+            })
         });
         holder.join().expect("holder");
         let answered = answered.join().expect("answer");

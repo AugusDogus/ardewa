@@ -455,8 +455,10 @@ fn transport(
     run: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let side = width.max(size + 4.0);
+    let selector = id.clone();
     div()
         .id(gpui::SharedString::from(id))
+        .debug_selector(move || selector)
         .absolute()
         .left(px(left - (side - width) / 2.0))
         .top(px(9.0))
@@ -503,6 +505,7 @@ pub fn mini_player(
     let text_width = WIDTH - TEXT_X - CONTROLS_WIDTH - 8.0 - INSET;
     let controls_x = WIDTH - INSET - CONTROLS_WIDTH;
     let tracks = session.now.has_track_controls();
+    let call = session.now.is_call(c.host.media_access(&tab.id));
     let icons = transport_icons(&session.now);
     let title = if session.now.title.is_empty() {
         tab.display_title()
@@ -556,39 +559,64 @@ pub fn mini_player(
                             .color(tokens.secondary),
                     ),
             )
-            .child(transport(
-                c,
-                format!("{key}:back"),
-                controls_x,
-                16.0,
-                icons.back,
-                side_size,
-                icons.back_tip,
-                tokens,
-                act(MediaAction::Back),
-            ))
-            .child(transport(
-                c,
-                format!("{key}:play"),
-                controls_x + 32.0,
-                24.0,
-                if playing { "pause.fill" } else { "play.fill" },
-                24.0,
-                if playing { "Pause" } else { "Play" },
-                tokens,
-                act(MediaAction::Toggle),
-            ))
-            .child(transport(
-                c,
-                format!("{key}:ahead"),
-                controls_x + 72.0,
-                16.0,
-                icons.ahead,
-                side_size,
-                icons.ahead_tip,
-                tokens,
-                act(MediaAction::Ahead),
-            ))
+            .map(|this| {
+                if call {
+                    let host = Arc::clone(c.host);
+                    let call_tab = tab.clone();
+                    this.child(transport(
+                        c,
+                        format!("{key}:call-mute"),
+                        controls_x + 32.0,
+                        24.0,
+                        if muted(c, tab) {
+                            "speaker.slash.fill"
+                        } else {
+                            "speaker.wave.2.fill"
+                        },
+                        17.0,
+                        mute_title(c, tab),
+                        tokens,
+                        move |_, _| {
+                            ardia_telemetry::counts::count("media_card_call_mutes");
+                            toggle_mute(&host, &call_tab)
+                        },
+                    ))
+                } else {
+                    this.child(transport(
+                        c,
+                        format!("{key}:back"),
+                        controls_x,
+                        16.0,
+                        icons.back,
+                        side_size,
+                        icons.back_tip,
+                        tokens,
+                        act(MediaAction::Back),
+                    ))
+                    .child(transport(
+                        c,
+                        format!("{key}:play"),
+                        controls_x + 32.0,
+                        24.0,
+                        if playing { "pause.fill" } else { "play.fill" },
+                        24.0,
+                        if playing { "Pause" } else { "Play" },
+                        tokens,
+                        act(MediaAction::Toggle),
+                    ))
+                    .child(transport(
+                        c,
+                        format!("{key}:ahead"),
+                        controls_x + 72.0,
+                        16.0,
+                        icons.ahead,
+                        side_size,
+                        icons.ahead_tip,
+                        tokens,
+                        act(MediaAction::Ahead),
+                    ))
+                }
+            })
             .child(
                 div()
                     .absolute()

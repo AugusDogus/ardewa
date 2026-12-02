@@ -4,8 +4,9 @@ mod frame_tap;
 use anyhow::{Context as _, Result};
 use block2::RcBlock;
 use gpui::{
-    AtlasTextureId, Bounds, ContentMask, DevicePixels, PaintSurface, PaintedPath, PrimitiveBatch,
-    ScaledPixels, Scene, SceneBatch, Size, point, quad_depth, quad_depth_scale, size,
+    AtlasTextureId, Bounds, ContentMask, Corners, DevicePixels, PaintSurface, PaintedPath,
+    PrimitiveBatch, ScaledPixels, Scene, SceneBatch, Size, point, quad_depth, quad_depth_scale,
+    size,
 };
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
 use image::{Rgba32FImage, RgbaImage};
@@ -2487,6 +2488,7 @@ fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<I
                 bounds: native_view.bounds,
                 content_mask: native_view.content_mask,
                 opacity: erased_opacity(native_view.opacity),
+                hole_corner_radii: native_view.hole_corner_radii,
             }
         }))?,
     })
@@ -2726,6 +2728,7 @@ pub struct NativeViewBounds {
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
     pub opacity: f32,
+    pub hole_corner_radii: Corners<ScaledPixels>,
 }
 
 fn erased_opacity(opacity: f32) -> f32 {
@@ -2898,6 +2901,129 @@ mod tests {
             assert_eq!((green, blue), (0, 0), "deep color {deep_color}, at x {x}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn a_native_view_with_hole_corners_keeps_the_content_beneath_its_corners() -> Result<()> {
+        for deep_color in [false, true] {
+            let square = render_native_view_hole(deep_color, gpui::Corners::default())?;
+            let rounded = render_native_view_hole(
+                deep_color,
+                gpui::Corners {
+                    bottom_left: ScaledPixels(16.),
+                    bottom_right: ScaledPixels(16.),
+                    ..Default::default()
+                },
+            )?;
+            let alpha = |image: &RgbaImage, x: u32, y: u32| image.get_pixel(x, y).0[3];
+            for (x, y) in [(1, 1), (30, 30), (16, 62), (62, 16), (1, 62), (62, 62)] {
+                assert_eq!(alpha(&square, x, y), 0, "a square hole erases ({x}, {y})");
+            }
+            for (x, y) in [(1, 1), (62, 1), (30, 30), (32, 62)] {
+                assert_eq!(
+                    alpha(&rounded, x, y),
+                    0,
+                    "the rounded hole still erases ({x}, {y})"
+                );
+            }
+            for (x, y) in [(1, 62), (62, 62)] {
+                assert_eq!(
+                    alpha(&rounded, x, y),
+                    255,
+                    "a rounded corner keeps ({x}, {y})"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_rounded_native_view_hole_inside_an_offset_faded_group_stays_aligned() -> Result<()> {
+        for deep_color in [false, true] {
+            let canvas = scaled_bounds(0., 96., 96.);
+            let inset = gpui::Bounds::new(
+                point(ScaledPixels(16.), ScaledPixels(16.)),
+                size(ScaledPixels(64.), ScaledPixels(64.)),
+            );
+            let mut scene = Scene::default();
+            scene.insert_primitive(gpui::Quad {
+                bounds: canvas,
+                content_mask: ContentMask { bounds: canvas },
+                background: gpui::red().into(),
+                ..Default::default()
+            });
+            scene.push_group(0.5);
+            scene.insert_primitive(gpui::Quad {
+                bounds: inset,
+                content_mask: ContentMask { bounds: inset },
+                background: gpui::blue().into(),
+                ..Default::default()
+            });
+            scene.insert_primitive(gpui::PaintNativeView {
+                hole_corner_radii: gpui::Corners {
+                    bottom_left: ScaledPixels(16.),
+                    bottom_right: ScaledPixels(16.),
+                    ..Default::default()
+                },
+                ..gpui::PaintNativeView::new(
+                    gpui::NativeViewId::for_test(11),
+                    gpui::HitboxId::placeholder(),
+                    inset,
+                    ContentMask { bounds: inset },
+                    gpui::transparent_black(),
+                )
+            });
+            scene.pop_group();
+            scene.finish();
+            let mut renderer =
+                MetalRenderer::new_headless(Arc::new(Mutex::new(InstanceBufferPool::default())))?;
+            renderer.set_drawable_format(drawable_pixel_format(deep_color))?;
+            let image =
+                renderer.render_scene_to_image(&scene, size(DevicePixels(96), DevicePixels(96)))?;
+            let alpha = |x: u32, y: u32| image.get_pixel(x, y).0[3];
+            assert!(
+                alpha(48, 48) < 200,
+                "deep color {deep_color}: the rounded hole inside the offset group erases its middle (alpha {})",
+                alpha(48, 48)
+            );
+            for (x, y) in [(17, 78), (78, 78)] {
+                assert_eq!(
+                    alpha(x, y),
+                    255,
+                    "deep color {deep_color}: the rounded corner at ({x}, {y}) stays opaque"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn render_native_view_hole(
+        deep_color: bool,
+        hole_corner_radii: gpui::Corners<ScaledPixels>,
+    ) -> Result<RgbaImage> {
+        let canvas = scaled_bounds(0., 64., 64.);
+        let mut scene = Scene::default();
+        scene.insert_primitive(gpui::Quad {
+            bounds: canvas,
+            content_mask: ContentMask { bounds: canvas },
+            background: gpui::red().into(),
+            ..Default::default()
+        });
+        scene.insert_primitive(gpui::PaintNativeView {
+            hole_corner_radii,
+            ..gpui::PaintNativeView::new(
+                gpui::NativeViewId::for_test(9),
+                gpui::HitboxId::placeholder(),
+                canvas,
+                ContentMask { bounds: canvas },
+                gpui::transparent_black(),
+            )
+        });
+        scene.finish();
+        let mut renderer =
+            MetalRenderer::new_headless(Arc::new(Mutex::new(InstanceBufferPool::default())))?;
+        renderer.set_drawable_format(drawable_pixel_format(deep_color))?;
+        renderer.render_scene_to_image(&scene, size(DevicePixels(64), DevicePixels(64)))
     }
 
     #[test]

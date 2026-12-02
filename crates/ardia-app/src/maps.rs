@@ -105,9 +105,42 @@ impl ProfileOwner {
 pub struct ProfileMap {
     engine: HashMap<ProfileId, EngineProfileId>,
     owners: HashMap<EngineProfileId, ProfileOwner>,
+    epochs: HashMap<EngineProfileId, u64>,
+    next_epoch: u64,
 }
 
 impl ProfileMap {
+    fn ensure_epoch(&mut self, engine_profile: EngineProfileId) -> u64 {
+        *self.epochs.entry(engine_profile).or_insert_with(|| {
+            self.next_epoch += 1;
+            self.next_epoch
+        })
+    }
+
+    fn retire_owner(&mut self, profile: &ProfileId, engine_profile: EngineProfileId) {
+        let mut remaining: Vec<ProfileId> = self
+            .engine
+            .iter()
+            .filter(|&(_, id)| *id == engine_profile)
+            .map(|(other, _)| other.clone())
+            .collect();
+        if remaining.is_empty() {
+            self.owners.remove(&engine_profile);
+            self.epochs.remove(&engine_profile);
+            return;
+        }
+        let dropped = ProfileOwner::of(profile);
+        if self.owners.get(&engine_profile) == Some(&dropped) {
+            remaining.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+            let next = remaining
+                .iter()
+                .find(|other| other.is_incognito() == profile.is_incognito())
+                .or_else(|| remaining.first())
+                .expect("remaining is non-empty");
+            self.owners.insert(engine_profile, ProfileOwner::of(next));
+        }
+    }
+
     pub fn insert(&mut self, profile: ProfileId, engine_profile: EngineProfileId) {
         let owner = ProfileOwner::of(&profile);
         if let Some(known) = self.owners.get(&engine_profile)
@@ -115,7 +148,13 @@ impl ProfileMap {
         {
             log::warn!("{engine_profile} is private to one profile and regular to another");
         }
-        self.engine.insert(profile, engine_profile);
+        let previous = self.engine.insert(profile.clone(), engine_profile);
+        if let Some(previous) = previous
+            && previous != engine_profile
+        {
+            self.retire_owner(&profile, previous);
+        }
+        self.ensure_epoch(engine_profile);
         let keep = owner.is_private() && self.owners.contains_key(&engine_profile);
         if !keep {
             self.owners.insert(engine_profile, owner);
@@ -123,7 +162,13 @@ impl ProfileMap {
     }
 
     pub fn alias(&mut self, profile: ProfileId, engine_profile: EngineProfileId) {
-        self.engine.insert(profile, engine_profile);
+        let previous = self.engine.insert(profile.clone(), engine_profile);
+        if let Some(previous) = previous
+            && previous != engine_profile
+        {
+            self.retire_owner(&profile, previous);
+        }
+        self.ensure_epoch(engine_profile);
     }
 
     pub fn note_owner(&mut self, engine_profile: EngineProfileId, owner: ProfileOwner) {
@@ -131,11 +176,34 @@ impl ProfileMap {
     }
 
     pub fn forget(&mut self, profile: &ProfileId) {
-        if let Some(engine_profile) = self.engine.remove(profile)
-            && !self.engine.values().any(|other| *other == engine_profile)
-        {
-            self.owners.remove(&engine_profile);
+        let Some(engine_profile) = self.engine.remove(profile) else {
+            return;
+        };
+        self.retire_owner(profile, engine_profile);
+    }
+
+    pub fn forget_engine(&mut self, engine_profile: EngineProfileId) -> Vec<ProfileId> {
+        let mut forgotten: Vec<ProfileId> = self
+            .engine
+            .iter()
+            .filter(|&(_, id)| *id == engine_profile)
+            .map(|(profile, _)| profile.clone())
+            .collect();
+        forgotten.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        for profile in &forgotten {
+            self.engine.remove(profile);
         }
+        self.owners.remove(&engine_profile);
+        self.epochs.remove(&engine_profile);
+        forgotten
+    }
+
+    pub fn epoch(&self, engine_profile: EngineProfileId) -> Option<u64> {
+        self.epochs.get(&engine_profile).copied()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&ProfileId, EngineProfileId)> {
+        self.engine.iter().map(|(profile, id)| (profile, *id))
     }
 
     pub fn engine_of(&self, profile: &ProfileId) -> Option<EngineProfileId> {
@@ -151,8 +219,15 @@ impl ProfileMap {
     }
 
     pub fn retain_private(&mut self, keep: impl Fn(&ProfileId) -> bool) {
-        self.engine
-            .retain(|profile, _| !profile.is_incognito() || keep(profile));
+        let dropped: Vec<ProfileId> = self
+            .engine
+            .keys()
+            .filter(|profile| profile.is_incognito() && !keep(profile))
+            .cloned()
+            .collect();
+        for profile in dropped {
+            self.forget(&profile);
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -229,5 +304,46 @@ mod tests {
         assert_eq!(map.remove_right(&3), Some("a"));
         assert_eq!(map.remove_left(&"c"), Some(2));
         assert!(map.is_empty());
+    }
+
+    #[test]
+    fn forgetting_the_owner_of_a_shared_engine_profile_reassigns_ownership() {
+        let mut map = ProfileMap::default();
+        let work = ProfileId::new("work");
+        let side = ProfileId::new("side");
+        map.insert(work.clone(), engine_profile(5));
+        map.insert(side.clone(), engine_profile(5));
+        assert_eq!(
+            map.owner(engine_profile(5)),
+            Some(&ProfileOwner::Regular(side.clone()))
+        );
+        map.forget(&side);
+        assert_eq!(map.engine_of(&side), None);
+        assert_eq!(map.engine_of(&work), Some(engine_profile(5)));
+        assert_eq!(
+            map.owner(engine_profile(5)),
+            Some(&ProfileOwner::Regular(work.clone())),
+            "a surviving shared space inherits ownership instead of leaving a dead owner"
+        );
+        map.forget(&work);
+        assert_eq!(map.owner(engine_profile(5)), None);
+    }
+
+    #[test]
+    fn rebinding_and_pruning_private_profiles_retire_stale_owners() {
+        let mut map = ProfileMap::default();
+        let work = ProfileId::new("work");
+        map.insert(work.clone(), engine_profile(10));
+        map.insert(work.clone(), engine_profile(11));
+        assert_eq!(map.owner(engine_profile(10)), None);
+        assert_eq!(
+            map.owner(engine_profile(11)),
+            Some(&ProfileOwner::Regular(work.clone()))
+        );
+        let private = ProfileId::incognito(&ardia_state::WindowId::new("w-9"), &work);
+        map.insert(private.clone(), engine_profile(12));
+        map.retain_private(|_| false);
+        assert_eq!(map.engine_of(&private), None);
+        assert_eq!(map.owner(engine_profile(12)), None);
     }
 }

@@ -8,8 +8,8 @@ const bridge = readFileSync(new URL("../content-blocker/ardia-linux-bridge.js", 
 const page = readFileSync(new URL("../content-blocker/ardia-linux-bridge.html", import.meta.url), "utf8");
 const EXTENSION = "fajbdaomknpkicfjcpipdmcpoamdmilh";
 const OFF = "/^(?:ardia-blocking-off|)/";
-const MAC_BLOCKER = readFileSync(new URL("../../../packages/ardiacore/ios/ArdiaContentBlocker.mm", import.meta.url), "utf8");
-const MAC_WRITE_RULE = new RegExp(/const savedHidingRule = \/(.+?)\/;/.exec(MAC_BLOCKER)[1].replace(/\\\\/g, "\\"));
+const MAC_BLOCKER = readFileSync(new URL("../../../crates/ardia-app/src/content_blocker/scripts.rs", import.meta.url), "utf8");
+const MAC_WRITE_RULE = new RegExp(/const savedHidingRule = \/(.+?)\/;/.exec(MAC_BLOCKER)[1]);
 
 function fakeUblock({ ready = true, invalidated = false, stalled = false, silent = [], remote = {}, refused = [] } = {}) {
   const state = {

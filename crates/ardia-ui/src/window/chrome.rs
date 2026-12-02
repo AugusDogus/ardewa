@@ -12,7 +12,7 @@ use gpui::{
 use crate::host::UiHost;
 use crate::look::{Look, Palette};
 use crate::msg::{Emit, MenuTarget, RenameTarget};
-use crate::primitives::favicon::{Favicon, render_favicon, resolve_favicon};
+use crate::primitives::favicon::{Favicon, FaviconInker, render_favicon, resolve_favicon};
 use crate::primitives::text_input::TextInput;
 use crate::sidebar::model::Sections;
 use crate::window::layout::ChromeLayout;
@@ -29,6 +29,9 @@ pub struct ChromeUi {
     pub profile_alpha: f32,
     pub toast_hold: crate::popovers::toast::ToastHold,
     pub new_tab_bar_unasked: bool,
+    pub scale_bits: u32,
+    pub snapshot_epoch: (u64, u64),
+    pub a11y_active: bool,
 }
 
 pub struct Chrome<'a> {
@@ -46,7 +49,25 @@ pub struct Chrome<'a> {
     pub toast_focus: Option<&'a [gpui::FocusHandle; 2]>,
 }
 
-impl Chrome<'_> {
+impl<'a> Chrome<'a> {
+    pub fn ink(&self) -> Chrome<'a> {
+        let look = self.look.ink();
+        Chrome {
+            look,
+            p: &look.p,
+            ..*self
+        }
+    }
+
+    pub fn surface(&self) -> Chrome<'a> {
+        let look = self.look.surface();
+        Chrome {
+            look,
+            p: &look.p,
+            ..*self
+        }
+    }
+
     pub fn is_active(&self, tab: &TabId) -> bool {
         self.active.is_some_and(|active| &active.id == tab)
     }
@@ -61,13 +82,23 @@ impl Chrome<'_> {
 
     pub fn favicon(&self, tab: &Tab) -> Favicon {
         let favicon = crate::primitives::favicon::tab_favicon_of(tab);
-        crate::primitives::favicon::resolve_tab_favicon(
+        let resolved = crate::primitives::favicon::resolve_tab_favicon(
             favicon,
             &tab.url,
             tab.live.engine_tab_id.is_some(),
             self.host.as_ref(),
             &tab.profile_id,
-        )
+        );
+        if !self.look.glass
+            && self.p.dark
+            && let Favicon::Template {
+                inker: FaviconInker::DarkClassic(image),
+                ..
+            } = resolved
+        {
+            return Favicon::Image(image);
+        }
+        resolved
     }
 
     pub fn resolve_favicon(&self, favicon: Favicon, profile: &ardia_state::ProfileId) -> Favicon {
@@ -206,7 +237,7 @@ impl TabHoverCard {
                                 size: 13.,
                                 weight: FontWeight::MEDIUM,
                                 height: 18.,
-                                struck: false,
+                                dim_title: false,
                                 max_width: WIDTH - 2.0 * PAD - self.icon_side,
                             },
                         ),

@@ -195,6 +195,26 @@ fn the_keys_animate_with_the_same_spring(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn with_reduce_motion_on_a_turn_lands_on_the_next_section_at_once(cx: &mut TestAppContext) {
+    let mut onboarding = Onboarding::on_layout(cx);
+    onboarding.visual.update(|_, cx| cx.set_reduce_motion(true));
+    let index = onboarding.index();
+    onboarding.visual.simulate_keystrokes("down");
+    onboarding.frame();
+    assert_eq!(onboarding.index(), index + 1);
+    let landed = onboarding.top("onboarding-active");
+    onboarding.settle();
+    assert_eq!(onboarding.top("onboarding-active"), landed, "the key turn");
+    onboarding.swipe(&[-3.0, -8.0, -16.0, -24.0, -28.0]);
+    onboarding.scroll(0.0, 0.0, ScrollPhase::Ended);
+    onboarding.frame();
+    assert_eq!(onboarding.index(), index + 2);
+    let landed = onboarding.top("onboarding-active");
+    onboarding.settle();
+    assert_eq!(onboarding.top("onboarding-active"), landed, "the flick");
+}
+
+#[gpui::test]
 fn a_sideways_swipe_and_a_short_drag_leave_the_section_in_place(cx: &mut TestAppContext) {
     let mut onboarding = Onboarding::on_layout(cx);
     let index = onboarding.index();

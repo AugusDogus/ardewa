@@ -383,6 +383,10 @@ impl Adapter for BookmarksAdapter {
         Some(Extraction::of(extract_values(&tree, &|key| cx.base(key))))
     }
 
+    fn apply_waits(&self) -> bool {
+        !data_engine::profile_open(&self.cx, &self.profile)
+    }
+
     fn apply(
         &mut self,
         visible: &IndexMap<String, Value>,

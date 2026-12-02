@@ -598,8 +598,12 @@ void Host::CreateTabInProfile(std::string key,
                               HWND parent,
                               Reply reply,
                               Profile* profile) {
-  if (!profile || !::IsWindow(parent)) {
+  if (!profile) {
     std::move(reply).Run(Error("the profile did not load"));
+    return;
+  }
+  if (!::IsWindow(parent)) {
+    std::move(reply).Run(Error("the window closed"));
     return;
   }
   profile_names_[profile] = profile_name;

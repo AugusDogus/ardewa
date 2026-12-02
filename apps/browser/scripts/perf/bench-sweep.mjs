@@ -121,11 +121,23 @@ export function findMarked(dirs, { exclude = ancestors() } = {}) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+export function isDeadProcStat(stat) {
+  const end = stat.lastIndexOf(") ");
+  if (end === -1) return false;
+  const state = stat[end + 2];
+  return state === "Z" || state === "X" || state === "x";
+}
+
+export function isDeadPsStat(stat) {
+  const trimmed = stat.trim();
+  return !trimmed || /^[ZXx]/.test(trimmed);
+}
+
 export function exited(pid) {
   if (!isAlive(pid)) return true;
   try {
-    if (process.platform === "linux") return readFileSync(`/proc/${pid}/stat`, "utf8").split(") ").pop().startsWith("Z");
-    return execFileSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim().startsWith("Z");
+    if (process.platform === "linux") return isDeadProcStat(readFileSync(`/proc/${pid}/stat`, "utf8"));
+    return isDeadPsStat(execFileSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }));
   } catch {
     return true;
   }

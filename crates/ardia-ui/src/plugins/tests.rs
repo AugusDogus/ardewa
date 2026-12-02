@@ -23,6 +23,7 @@ enum Call {
     Fire(String, Vec<Value>),
     Open(String),
     Pick(u64, Option<Vec<String>>),
+    Consent(u64, bool),
 }
 
 #[derive(Default)]
@@ -90,6 +91,11 @@ impl PluginHost for FakePlugins {
 
     fn toolbar_items(&self) -> Vec<ToolbarEntry> {
         self.toolbar.lock().clone()
+    }
+
+    fn answer_consent(&self, _: super::model::ConsentOwner, id: u64, confirm: bool) -> bool {
+        self.calls.lock().push(Call::Consent(id, confirm));
+        true
     }
 
     fn popover(&self, _: &WindowId) -> Option<PluginPopover> {
@@ -389,6 +395,46 @@ fn the_window_layer_shows_quick_picks_and_side_panels_from_the_host(cx: &mut Tes
     );
     browser.redraw(cx);
     assert!(browser.bounds(cx, "plugin-quick-pick").is_none());
+}
+
+#[gpui::test]
+fn cancelling_an_install_press_does_not_steal_consent_keyboard_focus(cx: &mut TestAppContext) {
+    use super::consent::ConsentView;
+    use super::model::{ConsentOwner, ConsentRequest, ConsentVerb};
+
+    cx.update(crate::bind_global_keybindings);
+    let fake = Arc::new(FakePlugins::default());
+    let plugins: Arc<dyn PluginHost> = fake.clone();
+    let request = ConsentRequest {
+        id: 1,
+        name: "probe".into(),
+        hash: "h".into(),
+        owner: ConsentOwner::Settings,
+        title: None,
+        icon: None,
+        description: None,
+        verb: ConsentVerb::Install,
+        changed: false,
+        lines: Vec::new(),
+    };
+    let (_, cx) =
+        cx.add_window_view(|window, cx| ConsentView::new(plugins, request, palette(), window, cx));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("tab tab");
+    cx.run_until_parked();
+    let install = cx.debug_bounds("plugin-consent-confirm").expect("Install");
+    let out = gpui::point(install.left(), install.top() - gpui::px(20.0));
+    cx.simulate_mouse_down(
+        install.center(),
+        gpui::MouseButton::Left,
+        gpui::Modifiers::none(),
+    );
+    cx.simulate_mouse_move(out, Some(gpui::MouseButton::Left), gpui::Modifiers::none());
+    cx.simulate_mouse_up(out, gpui::MouseButton::Left, gpui::Modifiers::none());
+    assert!(fake.calls().is_empty());
+    cx.simulate_keystrokes("tab space");
+    cx.run_until_parked();
+    assert_eq!(fake.calls(), vec![Call::Consent(1, false)]);
 }
 
 #[gpui::test]

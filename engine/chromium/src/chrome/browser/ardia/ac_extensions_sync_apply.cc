@@ -63,11 +63,19 @@ base::DictValue ExtensionSync::Apply(const std::string& id,
   if (record->FindBool("removed").value_or(false)) {
     return Cancel(id);
   }
-  const base::DictValue* approval = args.FindDict("approval");
   if (const Extension* extension = Installed(profile(), id)) {
-    return Reconcile(extension, *record, approval);
+    if (args.FindBool("installOnly").value_or(false)) {
+      return base::DictValue().Set("state", "kept");
+    }
+    const bool no_enable = args.FindBool("noEnable").value_or(false);
+    return Reconcile(extension, *record,
+                     args.FindBool("noEnableOn").value_or(no_enable),
+                     args.FindBool("noEnableInc").value_or(no_enable));
   }
-  return Install(id, *record, approval);
+  if (args.FindBool("reconcileOnly").value_or(false)) {
+    return base::DictValue().Set("state", "absent");
+  }
+  return Install(id, *record);
 }
 
 base::DictValue ExtensionSync::Cancel(const std::string& id) {
@@ -98,8 +106,7 @@ void ExtensionSync::PresetPrefs(const std::string& id,
 }
 
 base::DictValue ExtensionSync::Install(const std::string& id,
-                                       const base::DictValue& record,
-                                       const base::DictValue* approval) {
+                                       const base::DictValue& record) {
   Profile* p = profile();
   if (extensions::ExtensionManagementFactory::GetForBrowserContext(p)
           ->BlocklistedByDefault()) {
@@ -110,14 +117,18 @@ base::DictValue ExtensionSync::Install(const std::string& id,
   if (pending->IsIdPending(id) && !PendingFromSync(p, id)) {
     return base::DictValue().Set("state", "pending");
   }
-  PresetPrefs(id, record);
+  base::DictValue held_record;
+  held_record.Set("on", false);
+  held_record.Set("inc", false);
+  held_record.Set("pin", record.FindBool("pin").value_or(false));
+  PresetPrefs(id, held_record);
   base::DictValue desired;
-  desired.Set("record", record.Clone());
-  if (approval) {
-    desired.Set("approval", approval->Clone());
-  }
+  desired.Set("record", std::move(held_record));
   Prefs()->UpdateExtensionPref(id, kSyncDesired,
                                base::Value(std::move(desired)));
+  if (Prefs()->ReadPrefAsDict(id, kSyncApproval)) {
+    Prefs()->UpdateExtensionPref(id, kSyncApproval, std::nullopt);
+  }
   if (PendingFromSync(p, id)) {
     return base::DictValue().Set("state", "pending");
   }
@@ -127,22 +138,25 @@ base::DictValue ExtensionSync::Install(const std::string& id,
     return base::DictValue().Set("state", "refused");
   }
   CheckForUpdatesSoon(p);
-  return base::DictValue().Set("state", "pending");
+  return base::DictValue().Set("state", "queued");
 }
 
 base::DictValue ExtensionSync::Reconcile(const Extension* extension,
                                          const base::DictValue& record,
-                                         const base::DictValue* approval_dict) {
+                                         bool no_enable_on,
+                                         bool no_enable_inc) {
   Profile* p = profile();
   const std::string id = extension->id();
   if (!Syncable(p, extension) ||
       !Policy(p)->UserMayModifySettings(extension, nullptr)) {
     return base::DictValue().Set("state", "kept");
   }
-  const Approval approval = ApprovalFrom(approval_dict);
   ExtensionPrefs* prefs = Prefs();
   if (prefs->ReadPrefAsDict(id, kSyncDesired)) {
     prefs->UpdateExtensionPref(id, kSyncDesired, std::nullopt);
+  }
+  if (prefs->ReadPrefAsDict(id, kSyncApproval)) {
+    prefs->UpdateExtensionPref(id, kSyncApproval, std::nullopt);
   }
   extensions::ExtensionRegistrar* registrar =
       extensions::ExtensionRegistrar::Get(p);
@@ -154,7 +168,7 @@ base::DictValue ExtensionSync::Reconcile(const Extension* extension,
       } else {
         prefs->AddDisableReason(id, reason::DISABLE_USER_ACTION);
       }
-    } else if (*on &&
+    } else if (*on && !no_enable_on &&
                prefs->HasDisableReason(id, reason::DISABLE_USER_ACTION)) {
       prefs->RemoveDisableReason(id, reason::DISABLE_USER_ACTION);
       const Extension* current = Installed(p, id);
@@ -171,23 +185,12 @@ base::DictValue ExtensionSync::Reconcile(const Extension* extension,
   }
   if (std::optional<bool> incognito = record.FindBool("inc");
       incognito && extensions::util::CanBeIncognitoEnabled(extension) &&
-      extensions::util::IsIncognitoEnabled(id, p) != *incognito) {
+      extensions::util::IsIncognitoEnabled(id, p) != *incognito &&
+      (!*incognito || !no_enable_inc)) {
     extensions::util::SetIsIncognitoEnabled(id, p, *incognito);
   }
   if (std::optional<bool> pin = record.FindBool("pin")) {
     SetPinned(p, id, *pin);
-  }
-  extension = Installed(p, id);
-  if (extension && approval.Matches(extension)) {
-    GrantApproved(extension);
-  }
-  extension = Installed(p, id);
-  if (extension && approval_dict && approval.version.IsValid() &&
-      extension->version().CompareTo(approval.version) < 0) {
-    prefs->UpdateExtensionPref(id, kSyncApproval,
-                               base::Value(approval_dict->Clone()));
-    CheckForUpdatesSoon(p);
-    return base::DictValue().Set("state", "updating");
   }
   return base::DictValue().Set("state", "installed");
 }

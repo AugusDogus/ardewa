@@ -206,7 +206,7 @@ impl OnboardingWindowView {
             style_started: None,
             setup_code: None,
             leaving: None,
-            overlay: overlay_motion::OverlayMotion::new(Instant::now()),
+            overlay: overlay_motion::OverlayMotion::new(crate::sidebar::motion_clock::now()),
             ring_themes: Vec::new(),
             anon_started: None,
             editor_shown: None,
@@ -219,7 +219,7 @@ impl OnboardingWindowView {
             import_kept: std::cell::RefCell::new(None),
             _import_window: cx
                 .observe_global::<crate::import::ImportWindowOpen>(Self::on_import_window),
-            intro_started: Instant::now(),
+            intro_started: crate::sidebar::motion_clock::now(),
             intro_skipped: None,
             look_baseline: None,
             plugins_step: plugins_step::PluginsStep::default(),
@@ -242,12 +242,13 @@ impl OnboardingWindowView {
         if !view.flow.redo && record.is_none() {
             view.save_progress();
         }
+        let now = crate::sidebar::motion_clock::now();
         view.backdrop.aim(
             view.look.backdrop(crate::window::looks_active(window)),
             false,
-            Instant::now(),
+            now,
         );
-        view.backdrop.apply(window, Instant::now());
+        view.backdrop.apply(window, now);
         view.backdrop
             .place_lights(traffic_light_origin(lights::SETTINGS_CENTER), window);
         window.focus(&view.focus, cx);
@@ -312,7 +313,7 @@ impl OnboardingWindowView {
             self.backdrop.aim(
                 self.look.backdrop(crate::window::looks_active(window)),
                 true,
-                Instant::now(),
+                crate::sidebar::motion_clock::now(),
             );
         }
         cx.notify();
@@ -481,8 +482,12 @@ impl OnboardingWindowView {
             .as_deref()
             .cloned()
             .unwrap_or_else(|| original.clone());
-        let started = *self.editor_shown.get_or_insert_with(Instant::now);
-        let t = ease_out_cubic((started.elapsed().as_secs_f32() / 0.15).min(1.0));
+        let started = *self
+            .editor_shown
+            .get_or_insert_with(crate::sidebar::motion_clock::now);
+        let t = ease_out_cubic(
+            (crate::sidebar::motion_clock::since(started).as_secs_f32() / 0.15).min(1.0),
+        );
         let weak = cx.weak_entity();
         let start = original.clone();
         let on_change: crate::theme_editor::Change = Rc::new(move |next, _settle, _window, cx| {
@@ -635,7 +640,7 @@ impl OnboardingWindowView {
 
     pub(crate) fn skip_intro(&mut self, cx: &mut Context<Self>) {
         if self.flow.step == Step::Intro && self.intro_skipped.is_none() {
-            self.intro_skipped = Some(Instant::now());
+            self.intro_skipped = Some(crate::sidebar::motion_clock::now());
             self.host.stop_intro_music(0.35);
             cx.notify();
         }
@@ -685,7 +690,7 @@ impl OnboardingWindowView {
             }
         };
         self.host.save_onboarding(record);
-        let now = Instant::now();
+        let now = crate::sidebar::motion_clock::now();
         self.leaving = Some((now, tour && !self.flow.redo));
         self.overlay.leave(now);
         cx.notify();
@@ -708,7 +713,7 @@ impl OnboardingWindowView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> overlay_motion::OverlayFrame {
-        let now = Instant::now();
+        let now = crate::sidebar::motion_clock::now();
         self.overlay.show_card(self.flow.step != Step::Intro, now);
         if self.leaving.is_some() && self.overlay.left(now) {
             self.dismiss(window, cx);
@@ -974,7 +979,7 @@ impl OnboardingWindowView {
     }
 
     fn intro(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let now = Instant::now();
+        let now = crate::sidebar::motion_clock::now();
         let elapsed = now.duration_since(self.intro_started).as_secs_f32();
         let skip_fade = self
             .intro_skipped
@@ -1202,6 +1207,7 @@ impl OnboardingWindowView {
         let sections = self.flow.sections(&flow_cx);
         let active = self.flow.section_index(&flow_cx);
         let viewport = Self::viewport_height(window);
+        self.pager.hold_still(cx.reduce_motion());
         if self.placed_section != Some(active) {
             self.reanchor(active, viewport, now);
         }
@@ -1382,7 +1388,8 @@ impl OnboardingWindowView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         self.backdrop.fit(&self.look, window);
-        if self.backdrop.apply(window, Instant::now()) {
+        let now = crate::sidebar::motion_clock::now();
+        if self.backdrop.apply(window, now) {
             window.request_animation_frame();
         }
         let ink = self.ink();
@@ -1404,7 +1411,7 @@ impl OnboardingWindowView {
             .on_action(cx.listener(Self::on_dismiss))
             .on_key_down(cx.listener(Self::on_key))
             .on_scroll(cx.listener(Self::on_wheel));
-        if self.flow.step == Step::Intro && self.intro_done(Instant::now()) {
+        if self.flow.step == Step::Intro && self.intro_done(now) {
             self.end_intro(window, cx);
         }
         if self.flow.step == Step::Intro {

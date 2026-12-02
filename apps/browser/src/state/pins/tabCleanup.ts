@@ -164,7 +164,9 @@ export function recentTabIds(s: BrowserState, windowId: string, now = Date.now()
   const loose: Tab[] = [];
   for (const t of open) {
     if (t.id === current || !t.unseen) continue;
-    const parent = t.openerId && t.openerId !== t.id ? available.get(t.openerId) : undefined;
+    const parent = [t.openerId, t.linkOpenerId]
+      .map((id) => (id && id !== t.id ? available.get(id) : undefined))
+      .find((candidate): candidate is Tab => !!candidate && (candidate.id === current || isSwitchableTab(s, candidate.id)));
     if (!parent) {
       loose.push(t);
       continue;

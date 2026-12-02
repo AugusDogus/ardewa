@@ -914,3 +914,170 @@ fn a_find_aimed_at_a_background_tab_opens_there_and_leaves_the_front_tab_alone(
         "the field still shows the front tab's find"
     );
 }
+
+#[gpui::test]
+fn a_blank_little_ardia_opens_with_its_search_bar_focused_and_escape_closes_it(
+    cx: &mut TestAppContext,
+) {
+    cx.update(crate::bind_global_keybindings);
+    let host = MockUiHost::fresh();
+    let id = host
+        .open_window(WindowKind::LittleArdia, None)
+        .expect("a blank little window");
+    let shared: Arc<dyn UiHost> = host.clone();
+    let handle = cx
+        .update(|cx| {
+            open_little_ardia_window(
+                shared,
+                OpenWindowTarget {
+                    window_id: id.clone(),
+                    ..OpenWindowTarget::default()
+                },
+                cx,
+            )
+        })
+        .expect("little ardia opens")
+        .downcast::<LittleArdiaWindowView>()
+        .expect("a little ardia window");
+    handle
+        .update(cx, |_, window, _| window.activate_window())
+        .expect("open");
+    cx.run_until_parked();
+    let (panel_open, input_focused) = handle
+        .update(cx, |view, window, cx| {
+            (
+                view.panel().is_open(),
+                view.panel().input.focus_handle(cx).is_focused(window),
+            )
+        })
+        .expect("open");
+    assert!(panel_open, "blank Little Ardia opens its search bar");
+    assert!(
+        input_focused,
+        "blank Little Ardia focuses its search bar on open"
+    );
+    cx.simulate_keystrokes(handle.into(), "hello");
+    cx.run_until_parked();
+    let typed = handle
+        .update(cx, |view, _, cx| {
+            view.panel().input.read(cx).text().to_owned()
+        })
+        .expect("open");
+    assert_eq!(typed, "hello");
+    cx.simulate_keystrokes(handle.into(), "escape");
+    cx.run_until_parked();
+    assert!(
+        host.store().snapshot().window(id.as_str()).is_none(),
+        "Escape closes a blank Little Ardia window"
+    );
+}
+
+#[gpui::test]
+fn link_loaded_and_reopened_little_ardia_windows_keep_search_closed(cx: &mut TestAppContext) {
+    let host = MockUiHost::fresh();
+    let link_id = host
+        .open_window(WindowKind::LittleArdia, None)
+        .expect("blank little window for link");
+    let link_tab = host
+        .store()
+        .snapshot()
+        .active_tab(link_id.as_str())
+        .expect("tab")
+        .id
+        .clone();
+    let shared: Arc<dyn UiHost> = host.clone();
+    let handle = cx
+        .update(|cx| {
+            open_little_ardia_window(
+                shared,
+                OpenWindowTarget {
+                    window_id: link_id,
+                    ..OpenWindowTarget::default()
+                },
+                cx,
+            )
+        })
+        .expect("little ardia opens")
+        .downcast::<LittleArdiaWindowView>()
+        .expect("a little ardia window");
+    cx.run_until_parked();
+    assert!(
+        handle
+            .update(cx, |view, _, _| view.panel().is_open())
+            .expect("open")
+    );
+    host.dispatch(Action::UpdatePage {
+        tab: link_tab,
+        update: ardia_state::PageUpdate {
+            url: Some("https://clicked.example/".into()),
+            ..ardia_state::PageUpdate::default()
+        },
+    });
+    cx.run_until_parked();
+    assert!(
+        !handle
+            .update(cx, |view, _, _| view.panel().is_open())
+            .expect("open"),
+        "assigning a URL to a blank Little Ardia closes its auto-opened search bar"
+    );
+
+    let saved_id = host
+        .open_window(WindowKind::LittleArdia, Some("https://restored.example/"))
+        .expect("saved little window");
+    host.dispatch(Action::CloseWindow { window: saved_id });
+    host.dispatch(Action::ReopenClosed { window: None });
+    let state = host.store().snapshot();
+    let reopened = state
+        .windows
+        .values()
+        .find(|w| {
+            w.kind == WindowKind::LittleArdia
+                && state
+                    .active_tab(w.id.as_str())
+                    .is_some_and(|t| t.url == "https://restored.example/")
+        })
+        .expect("reopened little window");
+    assert!(
+        !reopened.chrome.command_bar.open,
+        "reopening a closed Little Ardia with a URL keeps search closed"
+    );
+}
+
+#[gpui::test]
+fn little_ardia_escape_stays_open_in_window_fullscreen(cx: &mut TestAppContext) {
+    cx.update(crate::bind_global_keybindings);
+    let host = MockUiHost::fresh();
+    let id = host
+        .open_window(WindowKind::LittleArdia, Some("https://full.example/"))
+        .expect("little window");
+    host.dispatch(Action::SetFullScreen {
+        window: id.clone(),
+        on: true,
+        display: None,
+    });
+    let shared: Arc<dyn UiHost> = host.clone();
+    let handle = cx
+        .update(|cx| {
+            open_little_ardia_window(
+                shared,
+                OpenWindowTarget {
+                    window_id: id.clone(),
+                    ..OpenWindowTarget::default()
+                },
+                cx,
+            )
+        })
+        .expect("little ardia opens")
+        .downcast::<LittleArdiaWindowView>()
+        .expect("a little ardia window");
+    handle
+        .update(cx, |_, window, _| window.activate_window())
+        .expect("open");
+    cx.run_until_parked();
+    cx.simulate_keystrokes(handle.into(), "escape");
+    cx.run_until_parked();
+    assert!(
+        host.store().snapshot().window(id.as_str()).is_some(),
+        "Escape does not close a window-fullscreen Little Ardia"
+    );
+}

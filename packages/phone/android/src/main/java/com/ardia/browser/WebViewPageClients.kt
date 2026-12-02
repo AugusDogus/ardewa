@@ -44,6 +44,7 @@ internal class WebViewPageClient(private val page: WebViewPage) : WebViewClient(
         val isMainFrame = request.isForMainFrame
         val uri = request.url
         if (isMainFrame) {
+            page.scriptletsBeforeMainFrameRequest(view, uri.toString())
             page.filterPageUrl = uri.toString()
             page.startDocumentRequests()
             page.noteRequest(uri.scheme, uri.host)

@@ -138,19 +138,35 @@ struct CheckmarkLabelView: ExpoSwiftUI.View {
 
 final class AppIconPreviewProps: UIBaseViewProps {
   @Field var side: Double = 29
+  @Field var icon: String? = nil
 }
 
 struct AppIconPreviewView: ExpoSwiftUI.View {
   @ObservedObject var props: AppIconPreviewProps
 
   var body: some View {
-    AppIconPreview(side: CGFloat(props.side))
+    AppIconPreview(side: CGFloat(props.side), icon: props.icon)
   }
 }
 
 struct SettingsShortcutItem: Record {
   @Field var id: String = ""
   @Field var title: String = ""
+}
+
+final class AppIconChoiceProps: UIBaseViewProps {
+  @Field var icon: String? = nil
+  @Field var title: String = ""
+  @Field var side: Double = 60
+  @Field var isSelected: Bool = false
+}
+
+struct AppIconChoiceView: ExpoSwiftUI.View {
+  @ObservedObject var props: AppIconChoiceProps
+
+  var body: some View {
+    AppIconChoice(icon: props.icon, title: props.title, side: CGFloat(props.side), isSelected: props.isSelected)
+  }
 }
 
 final class SettingsShortcutsProps: UIBaseViewProps {
@@ -540,6 +556,7 @@ public final class SettingsUIModule: Module {
     ExpoUIView(ColorSwatchView.self)
     ExpoUIView(CheckmarkLabelView.self)
     ExpoUIView(AppIconPreviewView.self)
+    ExpoUIView(AppIconChoiceView.self)
     ExpoUIView(SettingsShortcutsView.self)
     ExpoUIView(SpaceTitleView.self)
     ExpoUIView(GlassCircleButtonView.self)

@@ -194,7 +194,8 @@ pub(crate) fn read(db: &Snapshot, profile_id: &str) -> Result<DiaSidebar, String
                     }
                 }
                 "group" => {
-                    if let Some(folder) = tree.folder(child.id, 0) {
+                    let mut seen_nodes = std::collections::HashSet::new();
+                    if let Some(folder) = tree.folder(child.id, 0, &mut seen_nodes) {
                         open_groups_of
                             .entry(space.clone())
                             .or_default()
@@ -225,12 +226,18 @@ pub(crate) fn read(db: &Snapshot, profile_id: &str) -> Result<DiaSidebar, String
         let favorites: Vec<ImportedTab> = containers
             .iter()
             .filter(|n| n.kind == "favorites")
-            .flat_map(|n| tree.flat_tabs(n.id, true, 0))
+            .flat_map(|n| {
+                let mut seen_nodes = std::collections::HashSet::new();
+                tree.flat_tabs(n.id, true, 0, &mut seen_nodes)
+            })
             .collect();
         let pinned: Vec<PinNode> = containers
             .iter()
             .filter(|n| n.kind == "pinned_container")
-            .flat_map(|n| tree.bookmarks(n.id, 0))
+            .flat_map(|n| {
+                let mut seen_nodes = std::collections::HashSet::new();
+                tree.bookmarks(n.id, 0, &mut seen_nodes)
+            })
             .collect();
         let loose = loose_of.remove(id).unwrap_or_default();
         let open_groups = open_groups_of.remove(id).unwrap_or_default();
@@ -294,8 +301,13 @@ impl Tree<'_> {
         }
     }
 
-    fn bookmarks(&self, parent: i64, depth: usize) -> Vec<PinNode> {
-        if depth >= 64 {
+    fn bookmarks(
+        &self,
+        parent: i64,
+        depth: usize,
+        seen: &mut std::collections::HashSet<i64>,
+    ) -> Vec<PinNode> {
+        if depth >= 64 || !seen.insert(parent) {
             return Vec::new();
         }
         self.kids(parent)
@@ -313,14 +325,24 @@ impl Tree<'_> {
                         found.iter().map(Self::link).collect()
                     }
                 }
-                "group" => self.folder(child.id, depth).into_iter().collect(),
+                "group" if !seen.contains(&child.id) => {
+                    self.folder(child.id, depth, seen).into_iter().collect()
+                }
                 _ => Vec::new(),
             })
             .collect()
     }
 
-    fn folder(&self, id: i64, depth: usize) -> Option<PinNode> {
-        let kids = self.bookmarks(id, depth + 1);
+    fn folder(
+        &self,
+        id: i64,
+        depth: usize,
+        seen: &mut std::collections::HashSet<i64>,
+    ) -> Option<PinNode> {
+        if depth >= 64 {
+            return None;
+        }
+        let kids = self.bookmarks(id, depth + 1, seen);
         if kids.is_empty() {
             return None;
         }
@@ -337,8 +359,14 @@ impl Tree<'_> {
         })
     }
 
-    fn flat_tabs(&self, parent: i64, pinned: bool, depth: usize) -> Vec<ImportedTab> {
-        if depth >= 64 {
+    fn flat_tabs(
+        &self,
+        parent: i64,
+        pinned: bool,
+        depth: usize,
+        seen: &mut std::collections::HashSet<i64>,
+    ) -> Vec<ImportedTab> {
+        if depth >= 64 || !seen.insert(parent) {
             return Vec::new();
         }
         self.kids(parent)
@@ -355,7 +383,9 @@ impl Tree<'_> {
                         ..ImportedTab::default()
                     })
                     .collect(),
-                "group" => self.flat_tabs(child.id, pinned, depth + 1),
+                "group" if !seen.contains(&child.id) => {
+                    self.flat_tabs(child.id, pinned, depth + 1, seen)
+                }
                 _ => Vec::new(),
             })
             .collect()
@@ -686,7 +716,7 @@ mod tests {
     }
 
     fn key() -> [u8; 32] {
-        database::key(root_key().as_ref(), "profile/Default/tabs")
+        database::key(root_key().root_bytes(), "profile/Default/tabs")
     }
 
     fn titles(nodes: &[PinNode]) -> Vec<String> {
@@ -745,8 +775,8 @@ mod tests {
     fn a_wrong_key_or_another_profiles_label_does_not_open() {
         let wrong_root = crate::import_readers::chromium_secrets::derive_key(b"some-other-secret");
         for wrong in [
-            database::key(wrong_root.as_ref(), "profile/Default/tabs"),
-            database::key(root_key().as_ref(), "profile/Profile 2/tabs"),
+            database::key(wrong_root.root_bytes(), "profile/Default/tabs"),
+            database::key(root_key().root_bytes(), "profile/Profile 2/tabs"),
         ] {
             assert!(
                 database::decrypt(
@@ -762,7 +792,7 @@ mod tests {
 
     #[test]
     fn committed_wal_frames_are_folded_in_and_unfinished_ones_are_not() {
-        let sidebar = load(&profile(), "Default", root_key().as_ref()).unwrap();
+        let sidebar = load(&profile(), "Default", root_key().root_bytes()).unwrap();
         let urls: Vec<String> = sidebar
             .spaces
             .iter()
@@ -782,7 +812,7 @@ mod tests {
     #[test]
     fn without_its_wal_the_file_reads_as_before_the_edit() {
         let dir = scratch(false);
-        let spaces = load(dir.path(), "Default", root_key().as_ref())
+        let spaces = load(dir.path(), "Default", root_key().root_bytes())
             .unwrap()
             .spaces;
         assert_eq!(
@@ -797,7 +827,7 @@ mod tests {
         let mut wal = std::fs::read(profile().join("tabs.db-wal")).unwrap();
         wal[32 + 24 + 100] ^= 0xFF;
         std::fs::write(dir.path().join("tabs.db-wal"), wal).unwrap();
-        let spaces = load(dir.path(), "Default", root_key().as_ref())
+        let spaces = load(dir.path(), "Default", root_key().root_bytes())
             .unwrap()
             .spaces;
         assert_eq!(

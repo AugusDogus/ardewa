@@ -281,6 +281,461 @@ thread_local! {
     static FEED: RefCell<Option<String>> = const { RefCell::new(None) };
     static FOLLOW_UP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static ANSWERING: RefCell<Option<(String, StagedAction)>> = const { RefCell::new(None) };
+    static DROP_FAILURES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static HURRY_UNTIL: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+    static SKIP_PROBE: RefCell<Option<SkipProbe>> = const { RefCell::new(None) };
+}
+
+pub const REJECTED_UPDATE_HOLD: Duration = Duration::from_secs(8);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProbeStatus {
+    Pending,
+    Present,
+    Absent,
+    Unreadable,
+}
+
+struct ProbeState {
+    status: ProbeStatus,
+    running: bool,
+}
+
+struct SkipProbe {
+    build: String,
+    target: staged_copies::ProbeTarget,
+    state: std::sync::Arc<(parking_lot::Mutex<ProbeState>, parking_lot::Condvar)>,
+}
+
+impl SkipProbe {
+    fn new(build: String) -> Self {
+        let probe = Self {
+            build,
+            target: staged_copies::capture_target(),
+            state: std::sync::Arc::new((
+                parking_lot::Mutex::new(ProbeState {
+                    status: ProbeStatus::Pending,
+                    running: false,
+                }),
+                parking_lot::Condvar::new(),
+            )),
+        };
+        probe.start();
+        probe
+    }
+
+    fn start(&self) {
+        {
+            let mut state = self.state.0.lock();
+            if state.running {
+                return;
+            }
+            state.running = true;
+        }
+        let target = self.target.clone();
+        let build = self.build.clone();
+        let shared = self.state.clone();
+        let carried = crate::counted::carried();
+        let spawned = std::thread::Builder::new()
+            .name("ardia-updater-skip-probe".into())
+            .spawn(move || {
+                let _counting = carried.enter();
+                let outcome = staged_copies::probe(&target, &build);
+                let mut state = shared.0.lock();
+                state.status = outcome;
+                state.running = false;
+                shared.1.notify_all();
+            });
+        if spawned.is_err() {
+            let mut state = self.state.0.lock();
+            state.status = ProbeStatus::Present;
+            state.running = false;
+            self.state.1.notify_all();
+        }
+    }
+}
+
+fn mark_skip_sent(build: String) {
+    SKIP_PROBE.with(|slot| *slot.borrow_mut() = Some(SkipProbe::new(build)));
+}
+
+fn clear_skip_sent(other_than: Option<&str>) {
+    SKIP_PROBE.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let clear = match (slot.as_ref(), other_than) {
+            (Some(_), None) => true,
+            (Some(probe), Some(build)) => probe.build != build,
+            (None, _) => false,
+        };
+        if clear {
+            *slot = None;
+        }
+    });
+}
+
+pub fn rejected_update_outstanding() -> bool {
+    let dropping = STAGED_ACTION
+        .with(|action| matches!(action.borrow().as_ref(), Some((_, StagedAction::Drop))));
+    let checking = READING.with(|reading| reading.borrow().is_some())
+        && STAGED.with(|staged| staged.borrow().is_some());
+    dropping || checking || skip_unconfirmed()
+}
+
+fn hurrying_drop() -> bool {
+    HURRY_UNTIL.with(|until| match until.get() {
+        Some(deadline) if std::time::Instant::now() < deadline => true,
+        Some(_) => {
+            until.set(None);
+            false
+        }
+        None => false,
+    })
+}
+
+pub fn hurry_drop_for_quit() {
+    let pending_drop = STAGED_ACTION
+        .with(|action| matches!(action.borrow().as_ref(), Some((_, StagedAction::Drop))));
+    if !pending_drop {
+        return;
+    }
+    HURRY_UNTIL.with(|until| until.set(Some(std::time::Instant::now() + REJECTED_UPDATE_HOLD)));
+    DROP_FAILURES.with(|failures| failures.set(0));
+    answer_soon();
+}
+
+fn skip_unconfirmed() -> bool {
+    enum Step {
+        None,
+        Clear,
+        Hold,
+    }
+    let step = SKIP_PROBE.with(|slot| {
+        let slot = slot.borrow();
+        let Some(probe) = slot.as_ref() else {
+            return Step::None;
+        };
+        let (status, running) = {
+            let state = probe.state.0.lock();
+            (state.status, state.running)
+        };
+        match status {
+            ProbeStatus::Absent => Step::Clear,
+            ProbeStatus::Unreadable | ProbeStatus::Pending => Step::Hold,
+            ProbeStatus::Present => {
+                if !running {
+                    probe.start();
+                }
+                Step::Hold
+            }
+        }
+    });
+    match step {
+        Step::None => false,
+        Step::Clear => {
+            clear_skip_sent(None);
+            false
+        }
+        Step::Hold => true,
+    }
+}
+
+#[cfg(test)]
+pub fn wait_for_skip_probe_for_test() {
+    let shared = SKIP_PROBE.with(|slot| slot.borrow().as_ref().map(|probe| probe.state.clone()));
+    let Some(shared) = shared else {
+        return;
+    };
+    let mut state = shared.0.lock();
+    while state.running {
+        shared.1.wait(&mut state);
+    }
+}
+
+#[cfg(test)]
+pub fn recheck_skip_probe_for_test() {
+    wait_for_skip_probe_for_test();
+    let shared = SKIP_PROBE.with(|slot| {
+        let slot = slot.borrow();
+        let probe = slot.as_ref()?;
+        probe.start();
+        Some(probe.state.clone())
+    });
+    let Some(shared) = shared else {
+        return;
+    };
+    let mut state = shared.0.lock();
+    while state.running {
+        shared.1.wait(&mut state);
+    }
+}
+
+pub(crate) mod staged_copies {
+    use std::path::{Path, PathBuf};
+
+    use super::ProbeStatus;
+
+    const DEPTH: usize = 4;
+
+    #[cfg(test)]
+    thread_local! {
+        static TEST_ROOT: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    }
+
+    #[cfg(test)]
+    pub fn under_for_test(root: PathBuf) {
+        TEST_ROOT.with(|slot| *slot.borrow_mut() = Some(root));
+    }
+
+    #[derive(Clone)]
+    pub(super) struct ProbeTarget {
+        test_root: Option<PathBuf>,
+        bundle: Option<String>,
+        home: Option<std::ffi::OsString>,
+    }
+
+    pub(super) fn capture_target() -> ProbeTarget {
+        #[cfg(test)]
+        let test_root = TEST_ROOT.with(|slot| slot.borrow().clone());
+        #[cfg(not(test))]
+        let test_root = None;
+        ProbeTarget {
+            test_root,
+            bundle: super::platform::info_string("CFBundleIdentifier"),
+            home: std::env::var_os("HOME").filter(|home| !home.is_empty()),
+        }
+    }
+
+    enum Root {
+        NoUpdater,
+        Unknown,
+        At(PathBuf),
+    }
+
+    fn root(target: &ProbeTarget) -> Root {
+        if let Some(root) = &target.test_root {
+            return Root::At(root.clone());
+        }
+        let Some(bundle) = target.bundle.as_deref() else {
+            return Root::NoUpdater;
+        };
+        if installs_as_another_user() {
+            return Root::Unknown;
+        }
+        let Some(home) = &target.home else {
+            return Root::Unknown;
+        };
+        Root::At(
+            PathBuf::from(home)
+                .join("Library/Caches")
+                .join(cache_name(bundle))
+                .join("org.sparkle-project.Sparkle/Installation"),
+        )
+    }
+
+    fn cache_name(bundle: &str) -> String {
+        if bundle.ends_with(".app") || bundle.ends_with(".APP") {
+            format!("{bundle}.sparkle")
+        } else {
+            bundle.to_owned()
+        }
+    }
+
+    fn installs_as_another_user() -> bool {
+        let Ok(exe) = std::env::current_exe() else {
+            return true;
+        };
+        let Some(app) = exe
+            .ancestors()
+            .find(|folder| folder.extension().is_some_and(|ext| ext == "app"))
+        else {
+            return false;
+        };
+        let Some(parent) = app.parent() else {
+            return true;
+        };
+        !writable(parent) || !writable(app)
+    }
+
+    #[cfg(unix)]
+    fn writable(folder: &Path) -> bool {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(path) = std::ffi::CString::new(folder.as_os_str().as_bytes()) else {
+            return false;
+        };
+        unsafe { libc::access(path.as_ptr(), libc::W_OK) == 0 }
+    }
+
+    #[cfg(not(unix))]
+    fn writable(_: &Path) -> bool {
+        true
+    }
+
+    #[cfg(target_os = "macos")]
+    fn bundle_version(app: &Path) -> Option<String> {
+        use objc2::rc::{Retained, autoreleasepool};
+        use objc2::{class, msg_send};
+        use objc2_foundation::NSString;
+
+        let plist = app.join("Contents/Info.plist");
+        let text = plist.to_str()?;
+        autoreleasepool(|_| {
+            let path = NSString::from_str(text);
+            let dict: Option<Retained<objc2::runtime::AnyObject>> =
+                unsafe { msg_send![class!(NSDictionary), dictionaryWithContentsOfFile: &*path] };
+            let dict = dict?;
+            let key = NSString::from_str("CFBundleVersion");
+            let value: Option<Retained<objc2::runtime::AnyObject>> =
+                unsafe { msg_send![&*dict, objectForKey: &*key] };
+            let version = value?.downcast::<NSString>().ok()?;
+            Some(version.to_string())
+        })
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn bundle_version(app: &Path) -> Option<String> {
+        let text = std::fs::read_to_string(app.join("Contents/Info.plist")).ok()?;
+        let after_key = text.split_once("<key>CFBundleVersion</key>")?.1;
+        let after_start = after_key.split_once("<string>")?.1;
+        let version = after_start.split_once("</string>")?.0;
+        (!version.is_empty()).then(|| version.to_owned())
+    }
+
+    pub(super) fn probe(target: &ProbeTarget, expected_build: &str) -> ProbeStatus {
+        match root(target) {
+            Root::NoUpdater => ProbeStatus::Absent,
+            Root::Unknown => ProbeStatus::Unreadable,
+            Root::At(root) => match present_under(&root, expected_build) {
+                Some(false) => ProbeStatus::Absent,
+                Some(true) | None => ProbeStatus::Present,
+            },
+        }
+    }
+
+    pub fn present_under(root: &Path, expected_build: &str) -> Option<bool> {
+        match std::fs::symlink_metadata(root) {
+            Err(problem) if problem.kind() == std::io::ErrorKind::NotFound => Some(false),
+            Err(_) => None,
+            Ok(meta) if !meta.is_dir() => None,
+            Ok(_) => app_inside(root, DEPTH, expected_build),
+        }
+    }
+
+    fn app_inside(folder: &Path, depth: usize, expected_build: &str) -> Option<bool> {
+        let entries = match std::fs::read_dir(folder) {
+            Err(problem) if problem.kind() == std::io::ErrorKind::NotFound => return Some(false),
+            Err(_) => return None,
+            Ok(entries) => entries,
+        };
+        let mut blind = false;
+        for entry in entries {
+            let Ok(entry) = entry else {
+                blind = true;
+                continue;
+            };
+            let Ok(kind) = entry.file_type() else {
+                blind = true;
+                continue;
+            };
+            if !kind.is_dir() {
+                continue;
+            }
+            let path = entry.path();
+            if path.extension().is_some_and(|extension| extension == "app") {
+                match bundle_version(&path) {
+                    Some(version) if version == expected_build => return Some(true),
+                    Some(_) => continue,
+                    None => {
+                        blind = true;
+                        continue;
+                    }
+                }
+            }
+            if depth > 1 {
+                match app_inside(&path, depth - 1, expected_build) {
+                    Some(true) => return Some(true),
+                    None => blind = true,
+                    Some(false) => {}
+                }
+            }
+        }
+        (!blind).then_some(false)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn write_plist(app: &Path, build: &str) {
+            let contents = app.join("Contents");
+            std::fs::create_dir_all(&contents).unwrap();
+            std::fs::write(
+                contents.join("Info.plist"),
+                format!(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+                     <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
+                     \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\
+                     <plist version=\"1.0\"><dict>\
+                     <key>CFBundleVersion</key><string>{build}</string>\
+                     </dict></plist>"
+                ),
+            )
+            .unwrap();
+        }
+
+        #[test]
+        fn a_staged_copy_is_found_until_sparkle_removes_it() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("Installation");
+            assert_eq!(
+                present_under(&root, "100"),
+                Some(false),
+                "no folder, nothing staged"
+            );
+            let copy = root.join("abc").join("1").join("Ardia.app");
+            write_plist(&copy, "100");
+            assert_eq!(present_under(&root, "100"), Some(true));
+            assert_eq!(
+                present_under(&root, "200"),
+                Some(false),
+                "a copy of a different build isn't evidence for the rejected build"
+            );
+            std::fs::remove_file(copy.join("Contents/Info.plist")).unwrap();
+            assert_eq!(
+                present_under(&root, "100"),
+                None,
+                "an app bundle whose plist can't be read is treated as uncertain, not absent"
+            );
+            std::fs::remove_dir_all(root.join("abc")).unwrap();
+            assert_eq!(present_under(&root, "100"), Some(false));
+            std::fs::write(root.join("note.app"), b"").unwrap();
+            assert_eq!(
+                present_under(&root, "100"),
+                Some(false),
+                "a file named .app isn't a copy"
+            );
+            std::fs::remove_dir_all(&root).unwrap();
+            std::fs::write(&root, b"").unwrap();
+            assert_eq!(
+                present_under(&root, "100"),
+                None,
+                "a root that isn't a folder can't be read"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+pub fn reject_staged_for_test(build: &str) {
+    clear_skip_sent(None);
+    STAGED.with(|staged| {
+        *staged.borrow_mut() = Some(Staged {
+            build: build.to_owned(),
+            shown: build.to_owned(),
+            channel: None,
+        })
+    });
+    STAGED_ACTION
+        .with(|action| *action.borrow_mut() = Some((build.to_owned(), StagedAction::Drop)));
 }
 
 pub fn staged() -> Option<Staged> {
@@ -323,7 +778,10 @@ pub fn answer_for_staged(
                 }
             );
             answered(build);
+            DROP_FAILURES.with(|failures| failures.set(0));
+            HURRY_UNTIL.with(|until| until.set(None));
             STAGED.with(|staged| *staged.borrow_mut() = None);
+            mark_skip_sent(build.to_owned());
             set_pending(None);
             FOLLOW_UP.with(|follow| follow.set(true));
             if !allowed && user_initiated {
@@ -332,6 +790,9 @@ pub fn answer_for_staged(
         }
         StagedAnswer::Install => {
             answered(build);
+            DROP_FAILURES.with(|failures| failures.set(0));
+            HURRY_UNTIL.with(|until| until.set(None));
+            clear_skip_sent(None);
             INSTALLING.with(|installing| *installing.borrow_mut() = Some(build.to_owned()));
             log::info!("[updater] installing {shown} and relaunching");
         }
@@ -351,6 +812,8 @@ fn answered(build: &str) {
 }
 
 pub fn on_staged(build: &str, shown: &str, channel: Option<&str>) {
+    clear_skip_sent(Some(build));
+    DROP_FAILURES.with(|failures| failures.set(0));
     let staged = Staged {
         build: build.to_owned(),
         shown: shown.to_owned(),
@@ -491,10 +954,13 @@ fn drop_staged(staged: &Staged, latest: Option<String>) {
     answer_soon();
 }
 
-pub fn staged_skipped_by_user() {
+pub fn staged_skipped_by_user(build: Option<String>) {
     log::info!("[updater] the update was skipped in the updater's window");
-    STAGED.with(|staged| *staged.borrow_mut() = None);
+    let staged_build = STAGED.with(|staged| staged.borrow_mut().take().map(|staged| staged.build));
     STAGED_ACTION.with(|action| *action.borrow_mut() = None);
+    if let Some(build) = build.or(staged_build) {
+        mark_skip_sent(build);
+    }
     set_pending(None);
 }
 
@@ -776,7 +1242,11 @@ impl Updater {
         }
         if staged_action_waiting() {
             if !self.answer_now() {
-                arm_tick(BUSY_RETRY_AFTER);
+                arm_tick(if hurrying_drop() {
+                    Duration::from_secs(1)
+                } else {
+                    BUSY_RETRY_AFTER
+                });
             }
             return;
         }
@@ -850,21 +1320,50 @@ impl Updater {
     }
 
     fn cycle_finished(&mut self, failed: bool) {
+        if !failed {
+            DROP_FAILURES.with(|failures| failures.set(0));
+            HURRY_UNTIL.with(|until| until.set(None));
+        }
         if let Some((build, action)) = ANSWERING.with(|answering| answering.borrow_mut().take())
             && STAGED_ACTION.with(|slot| slot.borrow().as_ref() == Some(&(build.clone(), action)))
         {
-            log::info!(
-                "[updater] the installer for build {build} was gone before it could be asked to {}",
-                if action == StagedAction::Drop {
-                    "stop"
+            if action == StagedAction::Drop && failed {
+                let shift = DROP_FAILURES.with(|failures| {
+                    let count = failures.get();
+                    failures.set(count.saturating_add(1));
+                    count.min(8)
+                });
+                let cap = if hurrying_drop() {
+                    Duration::from_secs(2)
                 } else {
-                    "install"
+                    Duration::from_secs(60)
+                };
+                let retry_after =
+                    Duration::from_millis(250u64.saturating_mul(1u64 << shift)).min(cap);
+                log::warn!(
+                    "[updater] the cycle to drop build {build} failed before Sparkle asked; retrying in {} ms",
+                    retry_after.as_millis()
+                );
+                arm_tick(retry_after);
+            } else {
+                DROP_FAILURES.with(|failures| failures.set(0));
+                HURRY_UNTIL.with(|until| until.set(None));
+                log::info!(
+                    "[updater] the installer for build {build} was gone before it could be asked to {}",
+                    if action == StagedAction::Drop {
+                        "stop"
+                    } else {
+                        "install"
+                    }
+                );
+                STAGED_ACTION.with(|slot| *slot.borrow_mut() = None);
+                forget_staged(&build);
+                if action == StagedAction::Drop {
+                    mark_skip_sent(build);
                 }
-            );
-            STAGED_ACTION.with(|slot| *slot.borrow_mut() = None);
-            forget_staged(&build);
-            self.force_next = true;
-            arm_tick(Duration::from_secs(1));
+                self.force_next = true;
+                arm_tick(Duration::from_secs(1));
+            }
         }
         if let Some(build) = INSTALLING.with(|installing| installing.borrow_mut().take())
             && failed
@@ -1439,12 +1938,16 @@ mod platform {
                     }
                     return reply.call((CHOICE_DISMISS,));
                 }
+                let installing_build = (stage == STAGE_INSTALLING).then(|| item_build(item));
                 let reply = reply.copy();
                 let carried = crate::counted::carried();
                 let watched = block2::RcBlock::new(move |choice: isize| {
                     let _counting = carried.enter();
                     if choice == CHOICE_SKIP {
-                        later(std::time::Duration::ZERO, super::staged_skipped_by_user);
+                        let build = installing_build.clone();
+                        later(std::time::Duration::ZERO, move || {
+                            super::staged_skipped_by_user(build)
+                        });
                     }
                     reply.call((choice,));
                 });
@@ -1875,6 +2378,9 @@ mod tests {
         INSTALLING.with(|slot| *slot.borrow_mut() = None);
         FOLLOW_UP.with(|slot| slot.set(false));
         ANSWERING.with(|slot| *slot.borrow_mut() = None);
+        DROP_FAILURES.with(|failures| failures.set(0));
+        HURRY_UNTIL.with(|until| until.set(None));
+        clear_skip_sent(None);
         CHANNEL.with(|slot| slot.set(UpdateChannel::Nightly));
         set_pending(None);
     }
@@ -2089,5 +2595,59 @@ mod tests {
         assert!(allowed_channels(UpdateChannel::Stable).is_empty());
         assert_eq!(channel_named("nightly"), Some(UpdateChannel::Nightly));
         assert_eq!(channel_name(UpdateChannel::Stable), "stable");
+    }
+
+    #[test]
+    fn a_failed_drop_cycle_keeps_the_rejected_update_outstanding() {
+        reset();
+        let mut updater = Updater::new(true, true);
+        reject_staged_for_test("142");
+        ANSWERING.with(|slot| *slot.borrow_mut() = Some(("142".into(), StagedAction::Drop)));
+        updater.cycle_finished(true);
+        assert!(
+            rejected_update_outstanding(),
+            "a failed Sparkle cycle before Skip keeps the rejected update held"
+        );
+        assert!(staged_action_waiting());
+        for _ in 0..8 {
+            ANSWERING.with(|slot| *slot.borrow_mut() = Some(("142".into(), StagedAction::Drop)));
+            updater.cycle_finished(true);
+        }
+        let backoff_generation = TICK_GENERATION.with(|g| g.get());
+        assert!(DROP_FAILURES.with(|f| f.get()) >= 8);
+        hurry_drop_for_quit();
+        assert_eq!(DROP_FAILURES.with(|f| f.get()), 0);
+        assert!(
+            TICK_GENERATION.with(|g| g.get()) > backoff_generation,
+            "starting a quit hold brings a backed-off Drop retry forward"
+        );
+        reset();
+    }
+
+    #[test]
+    fn a_user_skip_keeps_quitting_held_until_the_staged_copy_is_gone() {
+        reset();
+        let caches = tempfile::tempdir().unwrap();
+        let copy = caches.path().join("abc").join("Ardia.app");
+        std::fs::create_dir_all(copy.join("Contents")).unwrap();
+        std::fs::write(
+            copy.join("Contents/Info.plist"),
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+             <plist version=\"1.0\"><dict>\
+             <key>CFBundleVersion</key><string>142</string>\
+             </dict></plist>",
+        )
+        .unwrap();
+        staged_copies::under_for_test(caches.path().to_path_buf());
+        staged_skipped_by_user(Some("142".into()));
+        wait_for_skip_probe_for_test();
+        assert!(
+            rejected_update_outstanding(),
+            "skipping in Sparkle's window still waits until the staged copy is removed, even when STAGED was empty"
+        );
+        std::fs::remove_dir_all(caches.path().join("abc")).unwrap();
+        recheck_skip_probe_for_test();
+        assert!(!rejected_update_outstanding());
+        reset();
     }
 }

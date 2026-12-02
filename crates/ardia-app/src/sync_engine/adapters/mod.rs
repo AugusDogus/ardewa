@@ -8,7 +8,7 @@ pub mod pinned;
 pub mod settings;
 pub mod tabs;
 #[cfg(test)]
-mod tests_support;
+pub(crate) mod tests_support;
 
 use std::any::Any;
 use std::collections::HashMap;
@@ -287,6 +287,10 @@ impl<A: Adapter> Adapter for InTodaysNames<A> {
         self.0.apply(&renamed, changed, records)
     }
 
+    fn apply_waits(&self) -> bool {
+        self.0.apply_waits()
+    }
+
     fn edited_at(&self, value: &Value) -> Option<i64> {
         self.0.edited_at(value)
     }
@@ -334,6 +338,10 @@ impl Adapter for FromSession {
         records: &ApplyRecords,
     ) -> bool {
         self.0.apply(visible, changed, records)
+    }
+
+    fn apply_waits(&self) -> bool {
+        self.0.apply_waits()
     }
 
     fn edited_at(&self, value: &Value) -> Option<i64> {
@@ -399,6 +407,10 @@ impl Adapter for Refreshing {
         let applied = self.adapter.apply(visible, changed, records);
         self.view.refresh();
         applied
+    }
+
+    fn apply_waits(&self) -> bool {
+        self.adapter.apply_waits()
     }
 
     fn edited_at(&self, value: &Value) -> Option<i64> {

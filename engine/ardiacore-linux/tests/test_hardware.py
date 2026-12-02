@@ -61,16 +61,13 @@ class HardwareTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(result.stdout, 'ok\n')
 
-    def test_the_fields_are_the_shared_type_and_the_macs_reply(self):
+    def test_the_fields_are_the_shared_type(self):
         shared = (REPO / 'packages/shell/src/app.ts').read_text()
         self.assertIn('export type HardwareInfo = {\n  chip: string;\n  gpu?: string;\n  memoryGB: number;\n  displays: number;\n'
                       '  maxScale: number;\n  hardwareDecode: { av1: boolean; vp9: boolean; hevc: boolean; h264: boolean };\n};', shared)
-        mac = (REPO / 'packages/shell/ios/CrashReports.swift').read_text()
         core = (LINUX / 'ac_linux_hardware.h').read_text()
         for key in ('chip', 'memoryGB', 'hardwareDecode', 'gpu', 'displays', 'maxScale', 'av1', 'vp9', 'hevc', 'h264'):
-            self.assertIn(f'"{key}"', mac)
             self.assertEqual(core.count(f'.Set("{key}",'), 1, key)
-        self.assertIn('/ 1_073_741_824).rounded()', mac)
         self.assertIn('std::round(static_cast<double>(bytes) / 1073741824.0)', core)
 
     def test_the_values_come_from_chromium_and_the_cpu_name_is_read_off_the_ui_thread(self):
@@ -98,10 +95,6 @@ class HardwareTests(unittest.TestCase):
         invokes = glue[glue.index('bool LinuxSystemInvokes('):glue.index('void LinuxSystemInvoke(')]
         self.assertIn('hardware::kHardwareCapabilities', invokes)
         self.assertIn('"ac_linux_hardware.h"', (LINUX / 'BUILD.gn').read_text())
-        capabilities = (REPO / 'apps/linux/src/hostCapabilities.ts').read_text()
-        self.assertIn('thinScrollBars: has("ArdiaSystem.setThinScrollBars")', capabilities)
-        fallbacks = (REPO / 'apps/linux/src/appModuleFallbacks.ts').read_text()
-        self.assertIn('if (hostSupports(`${name}.${method}`, host)) return undefined;', fallbacks)
 
     def test_thin_scroll_bars_take_one_boolean_and_go_through_the_native_theme(self):
         glue = (LINUX / 'ac_linux_system.cc').read_text()
@@ -110,11 +103,6 @@ class HardwareTests(unittest.TestCase):
         self.assertIn('if (args.size() != 1 || !args[0].is_bool()) {', call)
         self.assertIn('ui::NativeTheme::SetArdiaLinuxThinScrollBars(args[0].GetBool());', call)
         self.assertIn('return std::move(done).Run(true, base::Value());', call)
-        mac = (REPO / 'packages/shell/ios/SystemModule.swift').read_text()
-        self.assertIn('static func setThinScrollBars(_ thin: Bool) { ThinScrollBars.set(thin) }', mac)
-        self.assertIn('Self.setThinScrollBarsFunction', mac)
-        self.assertIn('AsyncFunction("setThinScrollBars") { (thin: Bool) in Self.setThinScrollBars(thin) }',
-                      (REPO / 'packages/shell/ios/ShellNative.swift').read_text())
 
     def test_the_scroll_bar_patch_is_linux_only_and_follows_the_open_urls_patch(self):
         steps = [line.split() for line in (PATCHES / 'series').read_text().splitlines() if line.startswith('chromium ')]

@@ -3,7 +3,7 @@ import { useState, type ComponentType } from "react";
 import { Image, StyleSheet, View, type ImageSourcePropType, type LayoutChangeEvent } from "react-native";
 import type { MeadowIntroEvent, MeadowProps } from "./index";
 import { nearestPoster as nearestOf, posterFrame } from "./meadowPage/posters";
-import posters from "../ios/Meadow/posters.json";
+import posters from "../assets/meadow/posters.json";
 
 type Poster = (typeof posters)[number];
 type Size = { width: number; height: number };

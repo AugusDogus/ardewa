@@ -273,6 +273,9 @@ class ACWebContentsDelegate : public BrowserWebContentsDelegate {
       const blink::mojom::WindowFeatures& window_features,
       bool user_gesture,
       bool* was_blocked) override;
+  void RunFileChooser(content::RenderFrameHost* render_frame_host,
+                      scoped_refptr<content::FileSelectListener> listener,
+                      const blink::mojom::FileChooserParams& params) override;
 
  private:
   base::WeakPtr<WindowHost> host_;

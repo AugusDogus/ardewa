@@ -209,10 +209,11 @@ pub fn offers_tidy(c: &Chrome) -> bool {
 fn broom_glyph(rest: Hsla, hover: Hsla, group: &'static str) -> AnyElement {
     let side = crate::sidebar::tidy_tabs::BROOM_SIZE;
     let layer = |color: Hsla| {
-        gpui::svg()
-            .data(&crate::sidebar::tidy_tabs::broom_mask())
-            .size(px(side))
-            .text_color(color)
+        crate::primitives::symbol_glyphs::tinted_png_mask(
+            crate::sidebar::tidy_tabs::broom_png(),
+            side,
+            color,
+        )
     };
     div()
         .flex_none()

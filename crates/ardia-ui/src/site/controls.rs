@@ -18,6 +18,7 @@ use crate::primitives::favicon::render_favicon;
 use crate::primitives::icons::Icon;
 use crate::primitives::tokens::{line_height, type_size};
 use crate::scale::px;
+use crate::settings::SettingsDestination;
 use crate::settings::rows::Pane;
 use crate::site::menus::SiteMenu;
 use crate::site::model::{
@@ -495,20 +496,26 @@ fn site_extensions(c: &Chrome, tab: &Tab, columns: usize) -> Vec<AnyElement> {
         },
         close_then(c, vec![Msg::command("addExtension")]),
     ));
-    let manage = TextButton::new("site-extensions-manage", "Manage", c.p)
-        .look(TextLook::Link)
-        .pad(0.)
-        .pad_y(0.)
-        .height(crate::primitives::tokens::line_height::caption())
-        .text_size(ardia_theme::tokens::TypeSize::Caption)
-        .on_click({
-            let emit = c.emit.clone();
-            move |_, window, cx| {
-                emit.send(Msg::CloseOverlays, window, cx);
-                ardia_telemetry::counts::count("extensions_manage_opens_from_site_controls");
-                emit.send(Msg::command("manageExtensions"), window, cx);
-            }
-        })
+    let manage = div()
+        .debug_selector(|| "site-extensions-manage".into())
+        .child(
+            TextButton::new("site-extensions-manage", "Manage", c.p)
+                .look(TextLook::Link)
+                .pad(0.)
+                .pad_y(0.)
+                .height(crate::primitives::tokens::line_height::caption())
+                .text_size(ardia_theme::tokens::TypeSize::Caption)
+                .on_click({
+                    let emit = c.emit.clone();
+                    move |_, window, cx| {
+                        emit.send(Msg::CloseOverlays, window, cx);
+                        ardia_telemetry::counts::count(
+                            "extensions_manage_opens_from_site_controls",
+                        );
+                        emit.send(Msg::command("manageExtensions"), window, cx);
+                    }
+                }),
+        )
         .into_any_element();
     vec![
         section_label(c, "Extensions", SECTION_TOP, SECTION_GAP, Some(manage)),
@@ -776,7 +783,10 @@ pub fn site_controls_panel(
                         .render(c),
                 );
             }
-            if page_engine == ardia_state::model::PageEngine::Chromium {
+            if let Some(origin) = origin
+                .as_ref()
+                .filter(|_| page_engine == ardia_state::model::PageEngine::Chromium)
+            {
                 body.push(
                     PanelRow::new("site-settings", "Site Settings…")
                         .icon("slider.horizontal.3")
@@ -784,7 +794,10 @@ pub fn site_controls_panel(
                             c,
                             vec![
                                 Msg::Count("site_settings_opens_from_site_controls"),
-                                Msg::SettingsAt(Pane::SiteSettings),
+                                Msg::SettingsTo(SettingsDestination::site(
+                                    tab.profile_id.clone(),
+                                    origin.clone(),
+                                )),
                             ],
                         ))
                         .render(c),

@@ -1,3 +1,4 @@
+import type { SidebarOrderEdits } from "../pins/sidebarOrderEdits";
 import { create, type StateCreator, type StoreApi, type UseBoundStore } from "zustand";
 import { withRetiredDefaults } from "../settings/retiredDefaults";
 import { withTabSwitcherModes } from "../settings/tabSwitcherUpgrade";
@@ -30,7 +31,7 @@ import { createUiSlice, type UiSlice } from "../windows/ui";
 import { createDownloadsSlice, type DownloadsSlice } from "../downloads/downloadsSlice";
 import { createWindowsSlice, type WindowsSlice } from "../windows/windows";
 
-export type BrowserState = ProfilesSlice &
+export type BrowserState = SidebarOrderEdits & ProfilesSlice &
   WindowsSlice &
   TabsSlice &
   GroupsSlice &

@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use ardia_state::sync::SyncDoc;
 use ardia_state::sync_engine::scope::ScopeState;
-use ardia_state::sync_engine::{Clock, IndexMap, apply_batches, restore_journal};
+use ardia_state::sync_engine::{Clock, apply_batches, restore_journal};
 use serde_json::{Value, json};
 
 use super::codec::{FrameBody, FrameHeader, SnapshotBody, SnapshotHeader, StoredScope, doc_of};
@@ -58,6 +58,42 @@ impl Folding {
             effects: header.effects.clone(),
             locked,
             foreign,
+            assembly: apply_batches::Assembly::default(),
+        }
+    }
+
+    pub fn from_generation(
+        header: &SnapshotHeader,
+        scopes: Scopes,
+        sgens: BTreeMap<String, Sgen>,
+        clock: Option<&str>,
+    ) -> Folding {
+        let device = header.device.clone().unwrap_or_default();
+        let mut clock = Clock::new(&device, clock);
+        let mut kept_scopes = Scopes::new();
+        let mut kept_sgens = BTreeMap::new();
+        for (name, state) in scopes {
+            let Some(sgen) = sgens.get(&name).cloned() else {
+                continue;
+            };
+            for record in state.records.values() {
+                clock.observe(&record.h);
+            }
+            kept_scopes.insert(name.clone(), state);
+            kept_sgens.insert(name, sgen);
+        }
+        Folding {
+            generation: header.generation,
+            n: 0,
+            setup: header.setup.clone(),
+            device: header.device.clone(),
+            doc: doc_of(&header.doc),
+            scopes: kept_scopes,
+            sgens: kept_sgens,
+            clock,
+            effects: header.effects.clone(),
+            locked: false,
+            foreign: 0,
             assembly: apply_batches::Assembly::default(),
         }
     }
@@ -273,13 +309,19 @@ pub fn chunk_counts(entries: &[Entry]) -> Result<(), String> {
         None => Ok(()),
     }
 }
+#[cfg(test)]
+thread_local! {
+    pub static SNAPSHOT_BODIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
+#[cfg(test)]
 pub fn snapshot_body(
     head_scopes: &Scopes,
     sgens: &BTreeMap<String, Sgen>,
     clock: Option<&str>,
 ) -> SnapshotBody {
-    let scopes: IndexMap<String, StoredScope> = head_scopes
+    SNAPSHOT_BODIES.with(|built| built.set(built.get() + 1));
+    let scopes: ardia_state::sync_engine::IndexMap<String, StoredScope> = head_scopes
         .iter()
         .filter_map(|(name, state)| {
             Some((

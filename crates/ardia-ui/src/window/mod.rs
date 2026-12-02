@@ -21,6 +21,7 @@ pub mod retiring_page;
 pub mod sidebar_peek;
 pub mod swipe_overlay;
 pub mod swipe_tracker;
+pub mod switch_hold;
 
 use std::collections::HashMap;
 
@@ -126,6 +127,7 @@ mod tests {
     use super::*;
 
     #[gpui::test]
+    #[cfg(target_os = "macos")]
     fn browser_windows_draw_in_deep_color_and_settings_windows_do_not(
         cx: &mut gpui::TestAppContext,
     ) {

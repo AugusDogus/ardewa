@@ -13,22 +13,20 @@ pub fn install(coordinator: &Arc<AppCoordinator>) {
     });
 }
 
-pub fn keys_held(control: bool, command: bool) -> bool {
-    control || command
-}
-
 #[cfg(target_os = "macos")]
-pub fn switcher_keys_held() -> bool {
+pub fn switcher_keys_held(binding: ardia_state::shortcuts::Modifiers) -> bool {
     use objc2_app_kit::{NSEvent, NSEventModifierFlags};
     let flags = NSEvent::modifierFlags_class();
-    keys_held(
+    ardia_ui::sidebar::tab_switcher::keys_held(
+        binding,
         flags.contains(NSEventModifierFlags::Control),
         flags.contains(NSEventModifierFlags::Command),
+        flags.contains(NSEventModifierFlags::Option),
     )
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn switcher_keys_held() -> bool {
+pub fn switcher_keys_held(_binding: ardia_state::shortcuts::Modifiers) -> bool {
     true
 }
 

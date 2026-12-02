@@ -402,7 +402,7 @@ fn app_links(view: &SettingsWindowView) -> AnyElement {
             .into_iter()
             .map(|link| {
                 let key = format!("{}|{}", link.origin, link.scheme);
-                let icon = match link.icon.as_deref().and_then(crate::primitives::favicon::decode_data_uri) {
+                let icon = match link.icon.as_deref().and_then(crate::primitives::favicon::cached_data_uri) {
                     Some(image) => gpui::img(image).size(px(20.)).into_any_element(),
                     None => crate::primitives::favicon::render_favicon(
                         &crate::primitives::favicon::resolve_page_favicon(

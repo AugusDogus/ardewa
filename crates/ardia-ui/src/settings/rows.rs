@@ -15,17 +15,42 @@ pub enum Pane {
     Advanced,
 }
 
-#[allow(non_upper_case_globals)]
-impl Pane {
-    pub const Privacy: Pane = Pane::General;
-    pub const Sync: Pane = Pane::General;
-    pub const SiteSettings: Pane = Pane::Profiles;
-    pub const Extensions: Pane = Pane::Profiles;
-    pub const Passwords: Pane = Pane::Profiles;
-    pub const Autofill: Pane = Pane::Profiles;
-}
+const SECTION_ALIASES: [(&str, Pane); 19] = [
+    ("people", Pane::Profiles),
+    ("manageprofile", Pane::Profiles),
+    ("syncsetup", Pane::General),
+    ("sync", Pane::General),
+    ("privacy", Pane::General),
+    ("addresses", Pane::Profiles),
+    ("payments", Pane::Profiles),
+    ("cards", Pane::Profiles),
+    ("autofill", Pane::Profiles),
+    ("passwords", Pane::Profiles),
+    ("extensions", Pane::Profiles),
+    ("sites", Pane::Profiles),
+    ("sitesettings", Pane::Profiles),
+    ("search", Pane::Profiles),
+    ("searchengines", Pane::Profiles),
+    ("airtraffic", Pane::Automations),
+    ("livefolders", Pane::Automations),
+    ("calendar", Pane::Automations),
+    ("engines", Pane::Advanced),
+];
 
 impl Pane {
+    pub fn from_section(section: &str) -> Option<Pane> {
+        let section = section.to_lowercase();
+        SECTION_ALIASES
+            .iter()
+            .find(|(alias, _)| *alias == section)
+            .map(|(_, pane)| *pane)
+            .or_else(|| {
+                Pane::ALL
+                    .into_iter()
+                    .find(|pane| pane.title().eq_ignore_ascii_case(&section))
+            })
+    }
+
     pub const ALL: [Pane; 8] = [
         Pane::General,
         Pane::Profiles,
@@ -96,6 +121,7 @@ impl Pane {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Act {
     Url(&'static str),
+    ProfileUrl(&'static str),
     Utility(UtilityWindowKind),
     Command(&'static str),
     DeleteProfile,
@@ -398,7 +424,7 @@ pub const SIDEBAR_SIDES: Options = &[("left", "Left"), ("right", "Right")];
 pub const SLEEPING_LOOKS: Options = &[
     ("normal", "Look normal"),
     ("fade", "Fade icon"),
-    ("strike", "Strike through"),
+    ("strike", "Dim title"),
     ("both", "Both"),
 ];
 pub const NEW_TAB_OPENS: Options = &[("page", "New Tab page"), ("commandBar", "Command bar")];
@@ -722,7 +748,7 @@ pub const ROWS: &[Row] = &[
     row("profiles.extensions", Profiles, "Extensions", "Installed extensions", Control::Custom(C::InstalledExtensions))
         .says("From the Chrome Web Store. Each profile has its own.")
         .keys("add ons plugins installed extensions install extension url add from a link developer mode load unpacked extension"),
-    row("profiles.webStore", Profiles, "Extensions", "Get extensions", Button("Open Web Store", Act::Url("https://chromewebstore.google.com")))
+    row("profiles.webStore", Profiles, "Extensions", "Get extensions", Button("Open Web Store", Act::ProfileUrl("https://chromewebstore.google.com")))
         .says("Add to Ardia installs into this profile.")
         .keys("install extension chrome web store"),
     row("profiles.exportBookmarks", Profiles, "Data", "Export bookmarks", Control::Custom(C::ExportBookmarks))
@@ -1425,8 +1451,6 @@ mod tests {
                 "Advanced"
             ]
         );
-        assert_eq!(Pane::SiteSettings, Pane::Profiles);
-        assert_eq!(Pane::Privacy, Pane::General);
     }
 
     #[test]

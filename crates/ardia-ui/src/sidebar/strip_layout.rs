@@ -124,8 +124,28 @@ pub enum Entry {
 pub fn strip_entries(state: &BrowserState, window: &str) -> Vec<Entry> {
     let mut out: Vec<Entry> = Vec::new();
     let mut dock: Vec<TabId> = Vec::new();
-    let mut seen: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut group_at: HashMap<GroupId, usize> = HashMap::new();
+    let mut innermost_by_tab: HashMap<&str, (usize, &GroupId)> = HashMap::new();
+    for group in state.groups.values() {
+        let depth = ardia_state::groups::ancestors(&state.groups, group.id.as_str()).len();
+        for tab in &group.tab_ids {
+            let deeper = innermost_by_tab
+                .get(tab.as_str())
+                .is_none_or(|(best, _)| depth > *best);
+            if deeper {
+                innermost_by_tab.insert(tab.as_str(), (depth, &group.id));
+            }
+        }
+    }
+    let mut split_by_tab: HashMap<&str, &ardia_state::splits::SplitView> = HashMap::new();
+    for split in state.splits.values() {
+        for slot in &split.slots {
+            for tab in slot.tab_ids() {
+                split_by_tab.insert(tab.as_str(), split.as_ref());
+            }
+        }
+    }
     for tab in state.view_tabs(window, None) {
         if tab.live.peek || state.hidden_empty_card(tab) {
             continue;
@@ -136,8 +156,7 @@ pub fn strip_entries(state: &BrowserState, window: &str) -> Vec<Entry> {
                     folder: Some(folder),
                 }) => {
                     let key = format!("tile-folder:{}", folder.id);
-                    if !seen.contains(&key) {
-                        seen.push(key);
+                    if seen.insert(key) {
                         dock.push(tab.id.clone());
                     }
                 }
@@ -145,7 +164,9 @@ pub fn strip_entries(state: &BrowserState, window: &str) -> Vec<Entry> {
             }
             continue;
         }
-        let innermost = ardia_state::groups::innermost_group_of(&state.groups, tab.id.as_str());
+        let innermost = innermost_by_tab
+            .get(tab.id.as_str())
+            .map(|(_, g)| (*g).clone());
         let chain: Vec<GroupId> = innermost
             .as_ref()
             .map(|inner| {
@@ -161,21 +182,19 @@ pub fn strip_entries(state: &BrowserState, window: &str) -> Vec<Entry> {
         let folder = chain.get(1).cloned();
         let member = if let Some(folder) = folder {
             let key = format!("folder:{folder}");
-            if seen.contains(&key) {
+            if !seen.insert(key) {
                 continue;
             }
-            seen.push(key);
             let tabs = state
                 .group(folder.as_str())
                 .map(|g| g.tab_ids.clone())
                 .unwrap_or_default();
             Member::Folder { id: folder, tabs }
-        } else if let Some(split) = state.split_of(tab.id.as_str()) {
+        } else if let Some(split) = split_by_tab.get(tab.id.as_str()).copied() {
             let key = format!("split:{}", split.id);
-            if seen.contains(&key) {
+            if !seen.insert(key) {
                 continue;
             }
-            seen.push(key);
             Member::Split {
                 id: split.id.to_string(),
                 tabs: split.tab_ids(),

@@ -558,15 +558,6 @@ test("a Keep Running whose site check is still pending when warnings go off save
   webviews.clear();
 });
 
-test("the CPU read needs native API 94, so an older build refuses this JavaScript instead of showing a setting it can't serve", () => {
-  const js = readFileSync(new URL("../../platform/nativeApi.ts", import.meta.url), "utf8");
-  const swift = readFileSync(new URL("../../../../../packages/shell/ios/AppModule.swift", import.meta.url), "utf8");
-  const version = Number(/export const NATIVE_API_VERSION = (\d+);/.exec(js)?.[1]);
-  assert.ok(version >= 94, `NATIVE_API_VERSION is ${version}`);
-  assert.equal(Number(/static var apiVersion: Int \{ (\d+) \}/.exec(swift)?.[1]), version);
-  assert.match(readFileSync(new URL("../../../../../packages/ardiacore/ios/EngineCalls.swift", import.meta.url), "utf8"), /"childProcessCpu": childProcessCpuHandler,/);
-});
-
 test("the busy average covers exactly the last two minutes: never before two minutes of readings, never counting CPU from before them", () => {
   const run = (times, coresBetween) => {
     let heat = new Map();

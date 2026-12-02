@@ -1,13 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-usage="usage: scripts/release.sh <version> [--rc] [--phased <seconds>] [--phase build|sign|check] [--app react-native|gpui]  (a -nightly.<n> version is a nightly; --app gpui builds the GPUI port in GPUI_TREE, nightly only)"
+usage="usage: scripts/release.sh <version> [--rc] [--phased <seconds>] [--phase build|sign|check]  (a -nightly.<n> version is a nightly; it builds the GPUI app in GPUI_TREE, this checkout by default, nightly only)"
 version="${1:?$usage}"
 shift
 rc=0
 phased=""
 phase=all
-mac_app_flag=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --rc) rc=1 ;;
@@ -15,11 +14,6 @@ while [ $# -gt 0 ]; do
       phase="${2:-}"
       shift
       case "$phase" in build | sign | check) ;; *) echo "error: --phase is build, sign or check, got '$phase'" >&2; exit 1 ;; esac
-      ;;
-    --app)
-      mac_app_flag="${2:-}"
-      shift
-      case "$mac_app_flag" in react-native | gpui) ;; *) echo "error: --app is react-native or gpui, got '$mac_app_flag'" >&2; exit 1 ;; esac
       ;;
     --phased)
       phased="${2:-}"
@@ -43,16 +37,13 @@ app="$dist/export/Ardia.app"
 build_input="${RELEASE_BUILD_INPUT:-}"
 archive="$dist/Ardia.xcarchive"
 [ "$phase" = sign ] && [ -n "$build_input" ] && archive="$build_input/Ardia.xcarchive"
-mac_app="${mac_app_flag:-${RELEASE_MAC_APP:-react-native}}"
 if [ "$phase" = sign ] || [ "$phase" = check ]; then
   built_app="$archive/Products/Applications/Ardia.app"
   [ "$phase" = check ] && built_app="$app"
-  archived_kind="$(plutil -extract ArdiaMacApp raw "$built_app/Contents/Info.plist" 2>/dev/null || echo react-native)"
-  [ -z "$mac_app_flag" ] || [ "$mac_app_flag" = "$archived_kind" ] || die "the build is the $archived_kind app, not --app $mac_app_flag"
-  mac_app="$archived_kind"
+  archived_kind="$(plutil -extract ArdiaMacApp raw "$built_app/Contents/Info.plist" 2>/dev/null || echo "no GPUI")"
+  [ "$archived_kind" = gpui ] || die "the build at $built_app isn't the GPUI app (ArdiaMacApp is $archived_kind)"
 fi
-case "$mac_app" in react-native | gpui) ;; *) echo "error: the Mac app is react-native or gpui (RELEASE_MAC_APP, --app), got '$mac_app'" >&2; exit 1 ;; esac
-[ "$mac_app" = gpui ] && [ "$channel" != nightly ] && { echo "error: the GPUI app ships as a nightly only until the owner moves stable to it" >&2; exit 1; }
+[ "$channel" = nightly ] || { echo "error: the GPUI app ships as a nightly only until a GPUI perf gate exists and the owner moves stable to it" >&2; exit 1; }
 
 if [ "$phase" = check ]; then
   [ -d "$app" ] || die "no $app: run --phase sign first"
@@ -73,25 +64,23 @@ checked() { sed -n "s/^$1=//p" "$work/values"; }
 project_version="$(checked project_version)"
 release_build="$(checked release_build)"
 min_macos="$(checked min_macos)"
-version_settings=()
-[ "$project_version" = "$version" ] || version_settings=(MARKETING_VERSION="$version" CURRENT_PROJECT_VERSION="$release_build")
 
-sparkle="${SPARKLE_BIN:-$macos/Pods/Sparkle/bin}"
+sparkle="${SPARKLE_BIN:-}"
 sparkle_key_file="${SPARKLE_KEY_FILE:-}"
 [ "$phase" = build ] || sparkle_key_file_ok "$sparkle_key_file" || exit 1
 
 framework_src="$chromium_framework"
 gpui_tree=""
 port_sha=""
-if [ "$mac_app" = gpui ] && [ "$phase" = sign ]; then
+if [ "$phase" = sign ]; then
   port_sha="${GPUI_PORT_SHA:-}"
   [ -n "$port_sha" ] || die "--phase sign checks the GPUI build against the port commit it was built from: set GPUI_PORT_SHA to that commit (fetched into this checkout), which it reads as data and never runs"
-elif [ "$mac_app" = gpui ]; then
+else
   gpui_tree="$(cd "${GPUI_TREE:-$root}" && pwd -P)"
   [ -x "$gpui_tree/scripts/build-gpui-macos.sh" ] && [ -x "$gpui_tree/engine/engine-key.sh" ] && [ -f "$gpui_tree/engine/patches/build/env.sh" ] \
     || die "$gpui_tree holds no GPUI port: set GPUI_TREE to its checkout"
 fi
-if [ "$mac_app" = gpui ] && [ "$phase" != sign ]; then
+if [ "$phase" != sign ]; then
   if [ -z "${ARDIACORE_FRAMEWORK:-}" ]; then
     framework_src="$("$gpui_tree/scripts/build-gpui-macos.sh" --release --print-framework)" \
       || die "couldn't fetch the prebuilt engine for the GPUI port's engine key (above)"
@@ -101,7 +90,7 @@ if [ "$mac_app" = gpui ] && [ "$phase" != sign ]; then
   fi
   [ -n "${ARDIACORE_FRAMEWORK_ENGINE:-}" ] || die "the GPUI app is built against a prebuilt engine: set ARDIACORE_FRAMEWORK_ENGINE with ARDIACORE_FRAMEWORK, or neither"
   bundler_help="$("$gpui_tree/scripts/build-gpui-macos.sh" --help 2>&1 || true)"
-  for flag in --release --framework --out --skip-build --print-framework; do
+  for flag in --release --brand --framework --out --skip-build --print-framework; do
     grep -q -- "$flag" <<<"$bundler_help" || die "the port's scripts/build-gpui-macos.sh has no $flag: $gpui_tree isn't a port this release path can build"
   done
 fi
@@ -114,7 +103,7 @@ macos_engine_key() {
     "$root/engine/engine-key.sh" --platform macos
   fi
 }
-if [ "$mac_app" = gpui ] && [ "$phase" = sign ]; then
+if [ "$phase" = sign ]; then
   recorded="${build_input:+$build_input/provenance.txt}"
   port_build_matches "$root" "$port_sha" "${recorded:-$dist/provenance.txt}" "$rc" || die "the GPUI build isn't the one its port commit makes (above)"
 fi
@@ -136,11 +125,10 @@ if [ "$phase" = build ] || [ "$phase" = all ] || [ "$phase" = sign ]; then
       || die "couldn't read which Chromium the newest published release shipped (above): set RELEASE_ENGINE_FLOOR"
   fi
   [ "$(printf '%s\n%s\n' "$engine_floor" "$engine_version" | sort -V | tail -1)" = "$engine_version" ] \
-    || die "the $mac_app app's engine is Chromium $engine_version, older than the $engine_floor${shipped_by:+ that $shipped_by shipped}: opening people's profiles in it would downgrade them"
+    || die "the GPUI app's engine is Chromium $engine_version, older than the $engine_floor${shipped_by:+ that $shipped_by shipped}: opening people's profiles in it would downgrade them"
   echo "engine: Chromium $engine_version, not older than ${engine_floor}${shipped_by:+ ($shipped_by)}"
 fi
 provisioning_profile="${RELEASE_PROVISIONING_PROFILE:-}"
-read -r -a extra_build_settings <<<"${RELEASE_BUILD_SETTINGS:-}"
 
 notes_body="$work/notes-body.md"
 notes="$root/docs/release-notes/$version.md"
@@ -157,9 +145,9 @@ else
   die "no release notes: write docs/release-notes/$version.md first"
 fi
 
-dirty="$(git -C "$root" status --porcelain -- apps/browser packages engine scripts/dmg | grep -v ' apps/browser/build' || true)"
+dirty="$(git -C "$root" status --porcelain -- version.env apps/browser packages engine scripts/dmg | grep -v ' apps/browser/build' || true)"
 if [ -n "$dirty" ]; then
-  [ "$rc" = 1 ] || { echo "$dirty" >&2; die "uncommitted changes under apps/browser, packages, engine or scripts/dmg (above)"; }
+  [ "$rc" = 1 ] || { echo "$dirty" >&2; die "uncommitted changes in version.env or under apps/browser, packages, engine or scripts/dmg (above)"; }
   echo "warning: the candidate includes uncommitted changes:" >&2
   echo "$dirty" >&2
 fi
@@ -173,43 +161,40 @@ elif [ -n "$framework_engine" ]; then
   [ -n "${ARDIACORE_FRAMEWORK:-}" ] || die "ARDIACORE_FRAMEWORK_ENGINE names the engine key (engine/engine-key.sh --platform macos) a prebuilt ARDIACORE_FRAMEWORK was built from; set both or neither"
   head_engine="$(macos_engine_key)"
   [ "$framework_engine" = "$head_engine" ] \
-    || die "ARDIACORE_FRAMEWORK_ENGINE is $framework_engine but the $mac_app app's macOS engine key is $head_engine: that framework wasn't built from its engine"
-fi
-if [ "$phase" = all ] && [ -z "${ARDIACORE_FRAMEWORK:-}" ] && [ "$mac_app" = react-native ]; then
-  "$root/scripts/lib/engine-fresh.sh" "$framework_src" "$chromium_src" || exit 1
+    || die "ARDIACORE_FRAMEWORK_ENGINE is $framework_engine but the GPUI app's macOS engine key is $head_engine: that framework wasn't built from its engine"
 fi
 
 engine_source=""
 if [ "$phase" != build ]; then
   engine_tree="$(macos_engine_key)"
-  engine_table="$ardiacore/prebuilt-engines.tsv"
-  if [ "$mac_app" = gpui ]; then
-    if [ -n "$gpui_tree" ]; then
-      engine_table="$gpui_tree/packages/ardiacore/prebuilt-engines.tsv"
-    else
-      engine_table="$work/port-engines.tsv"
-      git -C "$root" show "$port_sha:packages/ardiacore/prebuilt-engines.tsv" > "$engine_table" \
-        || die "the port commit $port_sha has no packages/ardiacore/prebuilt-engines.tsv"
-    fi
-    [ -f "$engine_table" ] || die "no engine table at $engine_table"
+  if [ -n "$gpui_tree" ]; then
+    engine_table="$gpui_tree/packages/ardiacore/prebuilt-engines.tsv"
+  else
+    engine_table="$work/port-engines.tsv"
+    git -C "$root" show "$port_sha:packages/ardiacore/prebuilt-engines.tsv" > "$engine_table" \
+      || die "the port commit $port_sha has no packages/ardiacore/prebuilt-engines.tsv"
+  fi
+  [ -f "$engine_table" ] || die "no engine table at $engine_table"
+  if ! awk -v t="$engine_tree" '$1 == t { found = 1 } END { exit !found }' "$engine_table" \
+    && awk -v t="$engine_tree" '$1 == t { found = 1 } END { exit !found }' "$ardiacore/prebuilt-engines.tsv"; then
+    echo "engine: the port commit's table predates ${engine_tree:0:12}'s row; using the release commit's"
+    engine_table="$ardiacore/prebuilt-engines.tsv"
   fi
   read -r engine_release engine_built <<<"$(awk -v t="$engine_tree" '$1 == t { print $2, ($4 == "" ? $1 : $4); exit }' "$engine_table")"
-  { [ "$rc" = 1 ] && [ "$mac_app" = react-native ]; } || [ -n "$engine_release" ] \
+  [ -n "$engine_release" ] \
     || die "$engine_table lists no published engine for this engine key (${engine_tree:0:12}): publish it with scripts/publish-engine.sh, commit the table line, then release"
   case "$engine_release" in engine-*) engine_tag="$engine_release" ;; *) engine_tag="v$engine_release" ;; esac
   [ -n "$engine_release" ] \
     && engine_source="$REPO_URL/releases/download/$engine_tag/ArdiaCore-${engine_built:0:12}-source.tar.xz"
-  if [ "$mac_app" = gpui ]; then
-    engine_sha="$(awk -v t="$engine_tree" '$1 == t { print $3; exit }' "$engine_table")"
-    curl -fsSL --retry 3 -o "$work/engine.tar.xz" "$REPO_URL/releases/download/$engine_tag/ArdiaCore-${engine_built:0:12}.tar.xz" \
-      || die "couldn't download the published engine $engine_tag to compare the build's framework with"
-    framework_is_published_engine "$framework_src" "$work/engine.tar.xz" "$engine_sha" \
-      || die "the GPUI build's framework isn't the engine its port commit pins (above)"
-    echo "engine: the framework's binary is $engine_tag's"
-  fi
+  engine_sha="$(awk -v t="$engine_tree" '$1 == t { print $3; exit }' "$engine_table")"
+  curl -fsSL --retry 3 -o "$work/engine.tar.xz" "$REPO_URL/releases/download/$engine_tag/ArdiaCore-${engine_built:0:12}.tar.xz" \
+    || die "couldn't download the published engine $engine_tag to compare the build's framework with"
+  framework_is_published_engine "$framework_src" "$work/engine.tar.xz" "$engine_sha" \
+    || die "the GPUI build's framework isn't the engine its port commit pins (above)"
+  echo "engine: the framework's binary is $engine_tag's"
 
   identity_name="Developer ID Application"
-  identity="$(security find-identity -v -p codesigning | awk -v n="$identity_name" 'index($0, n) { print $2; exit }')"
+  identity="$(security find-identity -v -p codesigning | awk -v n="$identity_name" 'index($0, n) && !found { print $2; found = 1 }')"
   [ -n "$identity" ] || die "no $identity_name identity"
   load_notary_auth
   notarize=0
@@ -219,7 +204,7 @@ if [ "$phase" != build ]; then
     echo "warning: no notarytool credentials; the build won't be notarized" >&2
   else
     echo "error: notarytool credentials are missing or invalid (scripts/.notary.env or the '${NOTARY_PROFILE:-ardia}' profile):" >&2
-    xcrun notarytool history "${notary_auth[@]}" 2>&1 | head -2 >&2
+    xcrun notarytool history "${notary_auth[@]}" 2>&1 | awk 'NR <= 2' >&2
     exit 1
   fi
 fi
@@ -228,22 +213,15 @@ if [ "$phase" != sign ]; then
   rm -rf "$dist"
   mkdir -p "$dist"
   {
-    echo "version $version, build $release_build, $channel${version_settings:+ (${version_settings[*]})}"
+    echo "version $version, build $release_build, $channel"
     echo "commit $(git -C "$root" rev-parse HEAD)${dirty:+ + uncommitted changes}"
     python3 -I "$stages/official-plugins.py" describe
     echo "framework $(plutil -extract SCMRevision raw "$framework_src/Versions/Current/Resources/Info.plist" 2>/dev/null)"
     echo "framework built $(stat -f '%Sm' "$framework_src/Versions/Current/Chromium Framework")"
-    [ "$mac_app" = gpui ] && echo "engine key $(macos_engine_key)"
+    echo "engine key $(macos_engine_key)"
   } > "$dist/provenance.txt"
-  if [ -n "$provisioning_profile" ] || [ "$phase" = build ]; then archive_signing=adhoc; else archive_signing=xcode; fi
-  if [ "$mac_app" = gpui ]; then
-    GPUI_TREE="$gpui_tree" "$stages/gpui-archive.sh" "$dist" "$framework_src" "${GPUI_TARGET_DIR:-$gpui_tree/target/release-gpui}" \
-      "$version" "$release_build" "$channel" "$min_macos"
-  else
-    "$stages/archive.sh" "$dist" "$framework_src" "${RELEASE_BUILD_DIR:-$root/apps/browser/build-release}" "$archive_signing" \
-      ${version_settings[@]+"${version_settings[@]}"} AC_UPDATE_CHANNEL="$channel" \
-      ${extra_build_settings[@]+"${extra_build_settings[@]}"}
-  fi
+  GPUI_TREE="$gpui_tree" "$stages/gpui-archive.sh" "$dist" "$framework_src" "${GPUI_TARGET_DIR:-$gpui_tree/target/release-gpui}" \
+    "$version" "$release_build" "$channel" "$min_macos"
 fi
 if [ "$phase" = build ]; then
   echo
@@ -274,13 +252,12 @@ notes_args=()
 [ "$notarize" = 1 ] && notes_args+=(--notarized)
 [ -n "$notes_video" ] && notes_args+=(--video "$notes_video")
 [ -n "$engine_source" ] && notes_args+=(--engine-source "$engine_source")
-if [ "$mac_app" = gpui ]; then
-  gpui_commit="$(sed -n 's/^gpui port \([0-9a-f]\{40\}\)$/\1/p' "$dist/provenance.txt" | head -1)"
-  [ -n "$gpui_commit" ] || [ "$rc" = 1 ] || die "the GPUI build's provenance.txt names no committed port (a build of uncommitted changes isn't released)"
-  [ -z "$gpui_commit" ] || notes_args+=(--app-source "$gpui_commit")
-fi
+gpui_commit="$(sed -n 's/^gpui port \([0-9a-f]\{40\}\)$/\1/p' "$dist/provenance.txt" | awk 'NR == 1')"
+[ -n "$gpui_commit" ] || [ "$rc" = 1 ] || die "the GPUI build's provenance.txt names no committed port (a build of uncommitted changes isn't released)"
+[ -z "$gpui_commit" ] || notes_args+=(--app-source "$gpui_commit")
 "$stages/notes.sh" "$version" "$notes_body" "$min_macos" ${notes_args[@]+"${notes_args[@]}"} > "$dist/release-notes.md"
 
+[ -n "$sparkle" ] || sparkle="$("$stages/sparkle.sh")/bin" || die "couldn't get Sparkle's tools (above)"
 SPARKLE_BIN="$sparkle" SPARKLE_KEY_FILE="$sparkle_key_file" "$stages/appcast.sh" "$dist" "$version" "$headline" "$notes_body" "$base_feed" ${phased:+"$phased"}
 
 echo

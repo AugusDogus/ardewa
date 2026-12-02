@@ -145,3 +145,139 @@ fn the_installed_data_dir_keeps_its_download_folder() {
     assert!(set_folders(&engine).is_empty());
     assert!(!dir.path().join("Downloads").exists());
 }
+
+#[test]
+fn listed_engine_downloads_stay_newest_first_in_the_store() {
+    let dir = tempfile::tempdir().expect("dir");
+    let engine = Arc::new(MockBrowserEngine::started());
+    engine.set_service_handler("ac_downloads_list", |_, _| {
+        Ok(json!({ "downloads": [
+            {
+                "id": "newest",
+                "url": "https://files.example/newest.pdf",
+                "filename": "newest.pdf",
+                "path": "/tmp/newest.pdf",
+                "state": "complete",
+                "received": 2048.0,
+                "total": 2048.0,
+                "startTime": 3_000.0,
+            },
+            {
+                "id": "middle",
+                "url": "https://files.example/middle.pdf",
+                "filename": "middle.pdf",
+                "path": "/tmp/middle.pdf",
+                "state": "complete",
+                "received": 2048.0,
+                "total": 2048.0,
+                "startTime": 2_000.0,
+            },
+            {
+                "id": "oldest",
+                "url": "https://files.example/oldest.pdf",
+                "filename": "oldest.pdf",
+                "path": "/tmp/oldest.pdf",
+                "state": "complete",
+                "received": 2048.0,
+                "total": 2048.0,
+                "startTime": 1_000.0,
+            },
+        ] }))
+    });
+    let app = coordinator(engine, dir.path());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.store().snapshot().downloads.len() < 3 {
+        app.pump();
+        assert!(
+            Instant::now() < deadline,
+            "the listed downloads never reached the store"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let state = app.store().snapshot();
+    let ids: Vec<&str> = state
+        .downloads
+        .items()
+        .iter()
+        .map(|d| d.id.as_str())
+        .collect();
+    assert_eq!(ids, ["newest", "middle", "oldest"]);
+}
+
+#[test]
+fn listed_engine_downloads_stay_newest_first_when_newest_arrived_before_listing() {
+    let dir = tempfile::tempdir().expect("dir");
+    let engine = Arc::new(MockBrowserEngine::started());
+    engine.set_service_handler("ac_downloads_list", |_, _| {
+        Ok(json!({ "downloads": [
+            {
+                "id": "newest",
+                "url": "https://files.example/newest.pdf",
+                "filename": "newest.pdf",
+                "path": "/tmp/newest.pdf",
+                "state": "complete",
+                "received": 2048.0,
+                "total": 2048.0,
+                "startTime": 3_000.0,
+            },
+            {
+                "id": "oldest",
+                "url": "https://files.example/oldest.pdf",
+                "filename": "oldest.pdf",
+                "path": "/tmp/oldest.pdf",
+                "state": "complete",
+                "received": 2048.0,
+                "total": 2048.0,
+                "startTime": 1_000.0,
+            },
+        ] }))
+    });
+    let shared: Arc<dyn BrowserEngine> = engine;
+    let store = Arc::new(BrowserStore::in_memory(
+        BrowserState::from_session(
+            SessionData::fresh(LoadOptions::default()),
+            1_795_000_000_000,
+        ),
+        IdGen::with_launch("downloads"),
+    ));
+    let live: ardia_state::downloads::Download = serde_json::from_value(json!({
+        "id": "newest",
+        "url": "https://files.example/newest.pdf",
+        "filename": "newest.pdf",
+        "path": "/tmp/newest.pdf",
+        "state": "downloading",
+        "received": 512.0,
+        "total": 2048.0,
+        "startTime": 3_000.0,
+    }))
+    .expect("download");
+    store
+        .dispatch(ardia_state::Action::UpsertDownload {
+            download: Box::new(live),
+        })
+        .expect("live download stored");
+    let config = CoordinatorConfig {
+        data_dir: Some(dir.path().to_path_buf()),
+        ..CoordinatorConfig::default()
+    };
+    let app = AppCoordinator::new(store, shared, config);
+    app.set_waker(|| {});
+    app.start();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.store().snapshot().downloads.len() < 2 {
+        app.pump();
+        assert!(
+            Instant::now() < deadline,
+            "the listed downloads never reached the store"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let state = app.store().snapshot();
+    let ids: Vec<&str> = state
+        .downloads
+        .items()
+        .iter()
+        .map(|d| d.id.as_str())
+        .collect();
+    assert_eq!(ids, ["newest", "oldest"]);
+}

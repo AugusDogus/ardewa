@@ -171,7 +171,7 @@ fn an_extension_popup_waits_for_its_size_and_closes_on_escape(cx: &mut TestAppCo
 fn the_cast_picker_matches_the_old_one(cx: &mut TestAppContext) {
     let browser = Browser::open(cx);
     let tab = browser.active();
-    show(&browser, cx, Some(Popover::Cast));
+    show(&browser, cx, Some(Popover::Cast(tab.clone(), 7)));
     assert!(
         browser.bounds(cx, "cast-popover").is_none(),
         "no dialog, no picker"
@@ -213,12 +213,44 @@ fn the_cast_picker_matches_the_old_one(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_cast_picker_uses_the_visible_dialog_owner(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    let source = browser.new_tab(cx, "https://source.example/");
+    browser.act(
+        cx,
+        Action::OpenPeek {
+            window: browser.window.clone(),
+            url: "https://peek.example/".into(),
+            source: Some(source.clone()),
+        },
+    );
+    browser.open_peek_fully(cx);
+    let peek = browser
+        .state()
+        .shown_peek(browser.window.as_str())
+        .expect("the Peek is shown")
+        .tab_id
+        .clone();
+    for (tab, sink_id) in [(&source, "source-tv"), (&peek, "peek-tv")] {
+        browser
+            .host
+            .set_cast_panel(tab.clone(), Some(cast_panel(tab, vec![sink(sink_id, 2)])));
+    }
+    show(&browser, cx, Some(Popover::Cast(peek, 7)));
+    assert!(browser.bounds(cx, "cast-device:peek-tv").is_some());
+    assert!(browser.bounds(cx, "cast-device:source-tv").is_none());
+    show(&browser, cx, Some(Popover::Cast(source, 7)));
+    assert!(browser.bounds(cx, "cast-device:source-tv").is_some());
+    assert!(browser.bounds(cx, "cast-device:peek-tv").is_none());
+}
+
+#[gpui::test]
 fn a_screen_only_sink_in_tab_mode_switches_to_cast_screen_instead_of_mirroring(
     cx: &mut TestAppContext,
 ) {
     let browser = Browser::open(cx);
     let tab = browser.active();
-    show(&browser, cx, Some(Popover::Cast));
+    show(&browser, cx, Some(Popover::Cast(tab.clone(), 7)));
     browser.host.set_cast_panel(
         tab.clone(),
         Some(cast_panel(
@@ -383,7 +415,7 @@ fn interface_size_is_a_pop_up_of_steps_that_resizes_the_chrome_live(cx: &mut Tes
     browser
         .host
         .set_cast_panel(tab.clone(), Some(cast_panel(&tab, vec![sink("tv", 2)])));
-    show(&browser, cx, Some(Popover::Cast));
+    show(&browser, cx, Some(Popover::Cast(tab, 7)));
     let before = browser.bounds(cx, "cast-popover").expect("shown");
     assert_eq!(before.size.width, gpui::px(340.0));
     browser.act(

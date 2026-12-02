@@ -42,6 +42,11 @@ fn spec(id: &str, kind: Kind, tab: Option<&str>, paths: &[&str], once: bool) -> 
         kind,
         tab: tab.map(str::to_owned),
         window: tab.map(|_| "w1".to_owned()),
+        document: tab.map(|_| Document {
+            engine_tab: 1,
+            count: 1,
+            origin: "https://a.example".into(),
+        }),
         paths: paths.iter().map(|p| (*p).to_owned()).collect(),
         once,
         seconds: DEFAULT_ARM_SECONDS,
@@ -132,7 +137,7 @@ fn hostile_paths_are_refused_before_any_file_is_touched() {
 }
 
 #[test]
-fn a_second_upload_arm_in_one_window_is_refused_and_names_the_first() {
+fn a_second_upload_arm_in_one_tab_is_refused_and_names_the_first() {
     let scratch = Scratch::new();
     let arms = FileArms::default();
     let a = scratch.file("a.txt", "a");
@@ -149,16 +154,204 @@ fn a_second_upload_arm_in_one_window_is_refused_and_names_the_first() {
     let again = arm(
         &arms,
         &scratch,
-        spec("f-a2", Kind::Upload, Some("t2"), &[&a], true),
+        spec("f-a2", Kind::Upload, Some("t1"), &[&a], true),
         T0,
     );
     let busy = again.expect_err("refused");
-    assert_eq!(busy.reason, "windowBusy");
+    assert_eq!(busy.reason, "tabBusy");
     assert_eq!(busy.arm.as_deref(), Some("f-a1"));
     assert!(
         !std::path::Path::new(&join(&scratch.uploads(), "f-a2")).exists(),
         "the refused arm's copies are gone"
     );
+    arm(
+        &arms,
+        &scratch,
+        spec("f-a3", Kind::Upload, Some("t2"), &[&a], true),
+        T0,
+    )
+    .expect("a sibling tab in the same window arms on its own");
+}
+
+#[test]
+fn an_upload_arm_needs_the_tabs_committed_document() {
+    let scratch = Scratch::new();
+    let a = scratch.file("a.txt", "a");
+    for document in [
+        None,
+        Some(Document {
+            engine_tab: 1,
+            count: 1,
+            origin: String::new(),
+        }),
+    ] {
+        let mut made = spec("f-b1", Kind::Upload, Some("t1"), &[&a], true);
+        made.document = document;
+        let refused = stage(made, Some(&scratch.uploads()));
+        assert_eq!(refused.err().map(|r| r.reason), Some("noTab".into()));
+    }
+}
+
+#[test]
+fn an_upload_arm_ends_once_its_tab_shows_another_document_or_unbinds() {
+    let scratch = Scratch::new();
+    let arms = FileArms::default();
+    let a = scratch.file("a.txt", "a");
+    arm(
+        &arms,
+        &scratch,
+        spec("f-c1", Kind::Upload, Some("t1"), &[&a], true),
+        T0,
+    )
+    .expect("armed");
+    assert!(arms.watches_documents());
+    arms.end_for_new_documents(&|_| Some((1, 1)), T0).finish();
+    assert_eq!(view(&arms, "f-c1", T0)["state"], "armed");
+    arms.end_for_new_documents(&|tab| (tab == "t1").then_some((1, 2)), T0 + 1.0)
+        .finish();
+    let shown = view(&arms, "f-c1", T0 + 1.0);
+    assert_eq!(shown["state"], "cleared");
+    assert_eq!(shown["reason"], "navigated");
+    assert!(!arms.watches_documents());
+    assert!(
+        !std::path::Path::new(&join(&scratch.uploads(), "f-c1")).exists(),
+        "an unused arm's copies go with it"
+    );
+
+    arm(
+        &arms,
+        &scratch,
+        spec("f-c2", Kind::Upload, Some("t1"), &[&a], true),
+        T0 + 2.0,
+    )
+    .expect("armed");
+    arms.end_for_new_documents(&|_| None, T0 + 3.0).finish();
+    assert_eq!(view(&arms, "f-c2", T0 + 3.0)["state"], "cleared");
+    assert_eq!(view(&arms, "f-c2", T0 + 3.0)["reason"], "navigated");
+
+    arm(
+        &arms,
+        &scratch,
+        spec("f-c3", Kind::Upload, Some("t1"), &[&a], true),
+        T0 + 4.0,
+    )
+    .expect("armed");
+    arms.end_for_new_documents(&|_| Some((2, 1)), T0 + 5.0)
+        .finish();
+    assert_eq!(view(&arms, "f-c3", T0 + 5.0)["state"], "cleared");
+    assert_eq!(view(&arms, "f-c3", T0 + 5.0)["reason"], "navigated");
+}
+
+#[test]
+fn chooser_enforces_engine_tab_window_and_folder_contract() {
+    let scratch = Scratch::new();
+    let arms = FileArms::default();
+    let a = scratch.file("a.txt", "a");
+    let store = ardia_state::BrowserStore::in_memory(
+        BrowserState::from_session(SessionData::fresh(LoadOptions::default()), 0),
+        ardia_state::ids::IdGen::with_launch("arms"),
+    );
+    store
+        .dispatch(ardia_state::actions::Action::OpenWindow {
+            kind: ardia_state::windows::WindowKind::Main,
+            profile: None,
+            url: Some("https://a.example/".into()),
+            frame: None,
+        })
+        .expect("window");
+    let state = store.snapshot();
+    let win_id = state.window_order[0].as_str().to_owned();
+    let tab_id = state.window(&win_id).expect("window").tab_ids[0]
+        .as_str()
+        .to_owned();
+    let tab_spec = |id: &str| {
+        let mut s = spec(id, Kind::Upload, Some(&tab_id), &[&a], true);
+        s.window = Some(win_id.clone());
+        s
+    };
+    arm(&arms, &scratch, tab_spec("f-e1"), T0).expect("armed");
+    let replaced = arms
+        .answer_chooser(
+            &state,
+            &Chooser {
+                tab: &tab_id,
+                engine_tab: 2,
+                window: Some(&win_id),
+                multiple: false,
+                files: true,
+                origin: "https://a.example",
+                documents: 1,
+            },
+            T0,
+        )
+        .finish()
+        .0;
+    assert_eq!(replaced, None);
+    assert_eq!(view(&arms, "f-e1", T0)["state"], "cleared");
+    assert_eq!(view(&arms, "f-e1", T0)["reason"], "navigated");
+
+    arm(&arms, &scratch, tab_spec("f-e2"), T0 + 1.0).expect("armed");
+    let moved = arms
+        .answer_chooser(
+            &state,
+            &Chooser {
+                tab: &tab_id,
+                engine_tab: 1,
+                window: Some("other-window"),
+                multiple: false,
+                files: true,
+                origin: "https://a.example",
+                documents: 1,
+            },
+            T0 + 1.0,
+        )
+        .finish()
+        .0;
+    assert_eq!(moved, None);
+    assert_eq!(view(&arms, "f-e2", T0 + 1.0)["state"], "cleared");
+    assert_eq!(view(&arms, "f-e2", T0 + 1.0)["reason"], "tabMoved");
+
+    arm(&arms, &scratch, tab_spec("f-e2b"), T0 + 1.5).expect("armed");
+    let unmapped = arms
+        .answer_chooser(
+            &state,
+            &Chooser {
+                tab: &tab_id,
+                engine_tab: 1,
+                window: None,
+                multiple: false,
+                files: true,
+                origin: "https://a.example",
+                documents: 1,
+            },
+            T0 + 1.5,
+        )
+        .finish()
+        .0;
+    assert_eq!(unmapped, None);
+    assert_eq!(view(&arms, "f-e2b", T0 + 1.5)["state"], "cleared");
+    assert_eq!(view(&arms, "f-e2b", T0 + 1.5)["reason"], "tabMoved");
+
+    arm(&arms, &scratch, tab_spec("f-e3"), T0 + 2.0).expect("armed");
+    let folder = arms
+        .answer_chooser(
+            &state,
+            &Chooser {
+                tab: &tab_id,
+                engine_tab: 1,
+                window: Some(&win_id),
+                multiple: false,
+                files: false,
+                origin: "https://a.example",
+                documents: 1,
+            },
+            T0 + 2.0,
+        )
+        .finish()
+        .0;
+    assert_eq!(folder, Some(None));
+    assert_eq!(view(&arms, "f-e3", T0 + 2.0)["state"], "failed");
+    assert_eq!(view(&arms, "f-e3", T0 + 2.0)["reason"], "wantsFolder");
 }
 
 #[test]

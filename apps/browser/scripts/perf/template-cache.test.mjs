@@ -36,8 +36,8 @@ function fakeTemplate(dir, { storeMB = 34, blobsMB = 21 } = {}) {
 
 test("the key covers the app build, its code and uBO, the bench bundle and the page port, and any change gives another id", () => {
   assert.deepEqual(Object.keys(key).sort(), ["build", "bundleSha", "cdhash", "pagePort", "recipe", "revision", "ubo", "version"]);
-  const ids = new Set([key, { ...key, build: "140" }, { ...key, cdhash: "cd34" }, { ...key, ubo: "1.63.0" }, { ...key, bundleSha: "f00d" }, { ...key, pagePort: 9477 }, { ...key, revision: key.revision + 1 }].map(keyId));
-  assert.equal(ids.size, 7);
+  const ids = new Set([key, { ...key, build: "140" }, { ...key, cdhash: "cd34" }, { ...key, ubo: "1.63.0" }, { ...key, bundleSha: "f00d" }, { ...key, pagePort: 9477 }, { ...key, recipe: "quick" }, { ...key, revision: key.revision + 1 }].map(keyId));
+  assert.equal(ids.size, 8);
   assert.equal(keyId({ ...key }), keyId(Object.fromEntries(Object.entries(key).reverse())));
 });
 

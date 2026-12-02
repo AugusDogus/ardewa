@@ -12,6 +12,7 @@ pub const MAX_QUEUED_LINKS: usize = 64;
 pub const MAX_QUEUE_FILES: usize = 64;
 pub const MAX_QUEUE_FILE: u64 = 1024 * 1024;
 pub const QUEUED_LINKS: &str = "launch_queued_links";
+pub const QUEUE_LINKS_REFUSED: &str = "launch_queue_links_refused";
 const QUEUE_VERSION: u64 = 1;
 
 pub fn queue_in(cache_root: &Path, data_dir: &Path) -> PathBuf {
@@ -400,15 +401,18 @@ fn openable_links(record: Record) -> Vec<String> {
         .collect()
 }
 
+pub fn queueable(urls: &[String]) -> Vec<&String> {
+    urls.iter()
+        .filter(|url| crate::links::is_openable(url))
+        .take(MAX_QUEUED_LINKS)
+        .collect()
+}
+
 #[cfg(unix)]
 pub fn enqueue(queue: &Path, urls: &[String]) -> io::Result<PathBuf> {
     let dir = QueueDir::open(queue, true)?;
     let name = format!("{:020}-{}.json", now_ms(), uuid::Uuid::new_v4().simple());
-    let kept: Vec<&String> = urls
-        .iter()
-        .filter(|url| crate::links::is_openable(url))
-        .take(MAX_QUEUED_LINKS)
-        .collect();
+    let kept = queueable(urls);
     let body = serde_json::to_vec(&serde_json::json!({
         "version": QUEUE_VERSION,
         "queuedAt": now_ms() as u64,
@@ -445,12 +449,18 @@ pub fn take_queued(queue: &Path) -> Vec<String> {
     let Ok(dir) = QueueDir::open(queue, false) else {
         return Vec::new();
     };
-    dir.names()
-        .iter()
-        .take(MAX_QUEUE_FILES)
-        .filter_map(|name| claim_in(&dir, name))
-        .flatten()
-        .collect()
+    let mut links = Vec::new();
+    let mut claimed = 0;
+    for name in dir.names() {
+        if claimed == MAX_QUEUE_FILES {
+            break;
+        }
+        if let Some(urls) = claim_in(&dir, &name) {
+            claimed += 1;
+            links.extend(urls);
+        }
+    }
+    links
 }
 
 #[cfg(unix)]
@@ -527,6 +537,7 @@ pub fn claim(data_dir: &Path) -> io::Result<Claim> {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NOFOLLOW);
     }
+    #[cfg_attr(not(unix), allow(clippy::map_identity))]
     let mut file = options.open(&path).map_err(|problem| {
         #[cfg(unix)]
         if problem.raw_os_error() == Some(libc::ELOOP) {
@@ -566,16 +577,39 @@ pub fn claim(data_dir: &Path) -> io::Result<Claim> {
             file.seek(SeekFrom::Start(0))?;
             writeln!(file, "{}", std::process::id())?;
             file.flush()?;
+            #[cfg(windows)]
+            write_pid_beside(&path);
             Ok(Claim::Ours(InstanceLock { _file: file, path }))
         }
         Err(TryLockError::WouldBlock) => {
             let mut text = String::new();
+            #[cfg(windows)]
+            let _ = std::fs::File::open(pid_beside(&path))
+                .and_then(|mut beside| beside.read_to_string(&mut text));
+            #[cfg(not(windows))]
             let _ = file.read_to_string(&mut text);
             Ok(Claim::Taken {
                 pid: text.trim().parse().ok(),
             })
         }
         Err(TryLockError::Error(problem)) => Err(problem),
+    }
+}
+
+#[cfg(windows)]
+fn pid_beside(lock: &Path) -> PathBuf {
+    lock.with_extension("pid")
+}
+
+#[cfg(windows)]
+fn write_pid_beside(lock: &Path) {
+    let beside = pid_beside(lock);
+    let staged = lock.with_extension(format!("pid.{}", std::process::id()));
+    let written = std::fs::write(&staged, std::process::id().to_string())
+        .and_then(|_| std::fs::rename(&staged, &beside));
+    if let Err(problem) = written {
+        let _ = std::fs::remove_file(&staged);
+        log::warn!("a second launch won't see this Ardia's pid: {problem}");
     }
 }
 
@@ -634,6 +668,16 @@ pub fn hand_off_with(
 #[cfg(unix)]
 fn leave_for_later(config: &LaunchConfig, queue: Option<&Path>, who: &str) -> Option<i32> {
     let queue = queue.filter(|_| !config.open_urls.is_empty())?;
+    let folder = config.data_dir.display();
+    let asked = config.open_urls.len();
+    let accepted = queueable(&config.open_urls).len();
+    if accepted < asked {
+        ardia_telemetry::counts::add(QUEUE_LINKS_REFUSED, (asked - accepted) as u64);
+    }
+    if accepted == 0 {
+        eprintln!("{who} is still starting with {folder}, and none of these links can be opened.");
+        return Some(1);
+    }
     let file = match enqueue(queue, &config.open_urls) {
         Ok(file) => file,
         Err(problem) => {
@@ -645,11 +689,22 @@ fn leave_for_later(config: &LaunchConfig, queue: Option<&Path>, who: &str) -> Op
         && let Some(urls) = claim_queued(&file)
     {
         return match forward(&config.socket_path(), &urls, Duration::from_secs(2)) {
-            Ok(opened) if opened == urls.len() => Some(0),
+            Ok(opened) if opened == urls.len() && accepted == asked => Some(0),
+            Ok(opened) if opened == urls.len() => {
+                eprintln!(
+                    "{who} is running with {folder}, but it opened only {opened} of {asked} links."
+                );
+                Some(1)
+            }
             _ => None,
         };
     }
-    let folder = config.data_dir.display();
+    if accepted < asked {
+        eprintln!(
+            "{who} is still starting with {folder}; it will open {accepted} of {asked} links when it's ready, and the others can't be opened."
+        );
+        return Some(1);
+    }
     match config.open_urls.len() {
         1 => println!(
             "{who} is still starting with {folder}; it will open the link when it's ready."
@@ -861,6 +916,76 @@ mod tests {
         enqueue(&queue, &["https://example.com".to_owned()]).unwrap();
         discard_queued(&queue);
         assert!(take_queued(&queue).is_empty(), "a refused start drops them");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_records_never_use_up_the_claims_of_a_launch() {
+        let cache = tempfile::tempdir().unwrap();
+        let queue = cache.path().join("launch-links-x");
+        enqueue(&queue, &["https://example.com/first".to_owned()]).unwrap();
+        for n in 0..MAX_QUEUE_FILES {
+            std::fs::write(
+                queue.join(format!("{:020}-{:032x}.json", n + 1, n)),
+                b"not a record",
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            take_queued(&queue),
+            vec!["https://example.com/first".to_owned()],
+            "a launch still takes the link behind {MAX_QUEUE_FILES} unreadable files"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_launch_that_queues_only_some_of_its_links_says_so_and_fails() {
+        let _quiet = crate::telemetry::test_client::quiet_unless_counting();
+        let cache = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let queue = cache.path().join("launch-links-x");
+        let config = |urls: &[&str]| crate::cli::LaunchConfig {
+            program: "ardia".into(),
+            data_dir: data.path().to_path_buf(),
+            scratch: true,
+            engine: crate::cli::EngineChoice::Mock,
+            background: true,
+            allow_audio: false,
+            allow_occlusion: false,
+            remote_debugging_port: None,
+            open_urls: urls.iter().map(|url| (*url).to_owned()).collect(),
+            switches: Vec::new(),
+            framework: None,
+            onboarding: false,
+            ipc: true,
+        };
+        assert_eq!(
+            leave_for_later(&config(&["https://example.com/a"]), Some(&queue), "Ardia"),
+            Some(0)
+        );
+        assert_eq!(
+            leave_for_later(
+                &config(&["https://example.com/b", "   "]),
+                Some(&queue),
+                "Ardia"
+            ),
+            Some(1),
+            "a link the queue refused isn't reported as opened"
+        );
+        assert_eq!(
+            leave_for_later(&config(&["   "]), Some(&queue), "Ardia"),
+            Some(1)
+        );
+        let mut taken = take_queued(&queue);
+        taken.sort();
+        assert_eq!(
+            taken,
+            vec![
+                "https://example.com/a".to_owned(),
+                "https://example.com/b".to_owned()
+            ]
+        );
     }
 
     #[cfg(unix)]

@@ -662,3 +662,39 @@ fn installing_over_a_base_that_moved_on_reports_a_mismatch_and_keeps_the_newer_s
         "Synced"
     );
 }
+
+#[test]
+fn settled_replacements_keep_cleanup_on_the_store_clock() {
+    let now = common::T0 + 120_000;
+    let inactive_for = 60_000;
+    for conditional in [false, true] {
+        let store = BrowserStore::in_memory_with_clock(
+            BrowserState::from_session(SessionData::fresh(LoadOptions::default()), common::T0),
+            IdGen::with_launch("replacement-clock"),
+            move || now,
+        );
+        let window = open_window(&store);
+        let left = new_tab(&store, &window, "https://left.test/");
+        let right = new_tab(&store, &window, "https://right.test/");
+        store
+            .dispatch(Action::ActivateTab { tab: left.clone() })
+            .unwrap();
+        let base = store.snapshot();
+        let mut next = (*base).clone();
+        next.apply(Action::ActivateTab { tab: right }, common::T0, store.ids())
+            .unwrap();
+
+        if conditional {
+            store.replace_settled_if_current(&base, next).unwrap();
+        } else {
+            store.replace_settled(next);
+        }
+
+        store.read(|state| {
+            let idle_tabs =
+                |at| ardia_state::auto_clean_up::candidates(state, &window, inactive_for, at, None);
+            assert!(!idle_tabs(now + inactive_for - 1).contains(&left));
+            assert!(idle_tabs(now + inactive_for).contains(&left));
+        });
+    }
+}

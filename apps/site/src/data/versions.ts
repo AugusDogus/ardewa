@@ -1,3 +1,5 @@
+import type { Release } from "./releaseNotes";
+
 const parseVersion = (version: string) => {
   const [core = "", pre] = version.split("-", 2);
   const preParts = pre?.split(".") ?? [];
@@ -25,5 +27,8 @@ export const compareVersions = (a: string, b: string) => {
   return comparePre(x.pre, y.pre);
 };
 
-export const newestFirst = (a: string, b: string) => compareVersions(b, a);
+type DatedVersion = Pick<Release, "version" | "date">;
+
+export const newestReleaseFirst = (a: DatedVersion, b: DatedVersion) =>
+  b.date.getTime() - a.date.getTime() || compareVersions(b.version, a.version);
 

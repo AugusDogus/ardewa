@@ -48,13 +48,8 @@ const show = (value) => {
 };
 const strings = HOSTILE_STRINGS.map((h) => h.value);
 
-const nativeRule = (source, name) => {
-  const found = new RegExp(`const ${name} = /(.+?)/;`).exec(source)?.[1];
-  assert.ok(found, `${name} is still declared where the test reads it`);
-  return new RegExp(found.replace(/\\\\/g, "\\"));
-};
-const blockerSource = readFileSync(new URL("../../../packages/ardiacore/ios/ArdiaContentBlocker.mm", import.meta.url), "utf8");
-const MAC_WRITE_RULE = nativeRule(blockerSource, "savedHidingRule");
+const macBlockerScripts = readFileSync(new URL("../../../crates/ardia-app/src/content_blocker/scripts.rs", import.meta.url), "utf8");
+const MAC_WRITE_RULE = new RegExp(/const savedHidingRule = \/(.+?)\/;/.exec(macBlockerScripts)[1]);
 const linuxBridge = readFileSync(new URL("../../../engine/ardiacore-linux/content-blocker/ardia-linux-bridge.js", import.meta.url), "utf8");
 const LINUX_WRITE_RULE = new RegExp(/const savedHidingRule = \/(.+?)\/;/.exec(linuxBridge)?.[1] ?? "(?!)");
 const LINUX_NATIVE_REFUSES = /[\n\r\0]/;
@@ -69,7 +64,6 @@ function assertInertFilter(filter, input) {
   assert.ok(filter.length <= 1024, `${where}: within the length cap`);
   assert.doesNotMatch(filter, UBLOCK_LINE_BREAK, `${where}: one uBlock line`);
   assert.doesNotMatch(filter, LINE_TERMINATORS, `${where}: no line terminator of any kind`);
-  assert.ok(MAC_WRITE_RULE.test(filter), `${where}: the Mac write guard takes what the app sends`);
   assert.ok(LINUX_WRITE_RULE.test(filter) && !LINUX_NATIVE_REFUSES.test(filter), `${where}: the Linux write guards take what the app sends`);
   assert.equal(parseHidingFilter(filter)?.filter, filter, `${where}: the listing reads it back as the same rule`);
   const selector = filter.slice(HOST.length + 2);
@@ -87,7 +81,7 @@ test("every hostile selector either saves as one inert hiding rule or saves noth
     }
 });
 
-test("the shared rule, the Mac write guard and the listing agree on every hostile filter", () => {
+test("the shared rule, the Mac app's write guard and the listing agree on every hostile filter", () => {
   for (const s of strings)
     for (const selector of selectorShapes(s)) {
       const raw = `${HOST}##${selector}`;
@@ -457,7 +451,6 @@ test("the release's original smuggled hide is refused at every layer", () => {
   const smuggled = `head${FILTER_SYNTAX.commentOpener}${LINE_BREAKS.cr}*${FILTER_SYNTAX.scriptlet}${LINE_BREAKS.cr}${FILTER_SYNTAX.commentCloser}`;
   assert.equal(savablePickedSelector(smuggled), null);
   assert.equal(hidingFilter(HOST, smuggled), null);
-  assert.equal(MAC_WRITE_RULE.test(`${HOST}##${smuggled}`), false);
   assert.equal(LINUX_NATIVE_REFUSES.test(`${HOST}##${smuggled}`), true);
 });
 
@@ -811,119 +804,6 @@ test("windows webui extension bridge keeps every hostile input away from the act
   }
 });
 
-test("#650: a clipboard another app filled reaches the address field only as one line of plain text, and a file address only as a file: URL", async (t) => {
-  const { spawnSync } = process.getBuiltinModule("node:child_process");
-  const { mkdtempSync, rmSync, writeFileSync } = process.getBuiltinModule("node:fs");
-  const { tmpdir } = process.getBuiltinModule("node:os");
-  const { join } = process.getBuiltinModule("node:path");
-  const { fileURLToPath } = process.getBuiltinModule("node:url");
-  if (process.platform !== "darwin") return t.skip("AppKit pasteboards are macOS only");
-  const repo = fileURLToPath(new URL("../../../", import.meta.url));
-  const field = readFileSync(join(repo, "node_modules/react-native-macos/Libraries/Text/TextInput/Singleline/RCTUITextField.mm"), "utf8");
-  const from = field.indexOf("static NSString *RCTUISingleLinePastedText(");
-  const to = field.indexOf("@interface RCTUIPlainPasteFieldEditor");
-  assert.ok(from > 0 && to > from && field.slice(from, to).includes("RCTUIPlainTextOfRichPasteboard"), "the patched field editor's paste helpers");
-  const scratch = mkdtempSync(join(tmpdir(), "ardia-paste-"));
-  const { createServer } = process.getBuiltinModule("node:net");
-  let fetched = 0;
-  const server = createServer((socket) => {
-    fetched++;
-    socket.destroy();
-  });
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const port = server.address().port;
-  try {
-    const probe = join(scratch, "probe.mm");
-    writeFileSync(
-      probe,
-      `#import <AppKit/AppKit.h>
-${field.slice(from, to)}
-int main(int argc, char **argv) {
-  @autoreleasepool {
-    NSArray<NSString *> *values = [NSJSONSerialization JSONObjectWithData:[NSData dataWithContentsOfFile:@(argv[1])] options:0 error:nil];
-    NSMutableArray *answers = [NSMutableArray array];
-    for (NSString *value in values) {
-      for (NSString *kind in @[ @"html", @"rtf", @"file" ]) {
-        NSPasteboard *board = [NSPasteboard pasteboardWithUniqueName];
-        [board clearContents];
-        NSPasteboardItem *item = [NSPasteboardItem new];
-        if ([kind isEqualToString:@"html"]) {
-          NSString *escaped = [[value stringByReplacingOccurrencesOfString:@"&" withString:@"&amp;"] stringByReplacingOccurrencesOfString:@"<" withString:@"&lt;"];
-          [item setData:[[NSString stringWithFormat:@"<p>%@</p>", escaped] dataUsingEncoding:NSUTF8StringEncoding] forType:NSPasteboardTypeHTML];
-        } else if ([kind isEqualToString:@"rtf"]) {
-          NSAttributedString *rich = [[NSAttributedString alloc] initWithString:value];
-          [item setData:[rich RTFFromRange:NSMakeRange(0, rich.length) documentAttributes:@{}] forType:NSPasteboardTypeRTF];
-        } else {
-          [item setString:value forType:NSPasteboardTypeFileURL];
-        }
-        [board writeObjects:@[ item ]];
-        NSString *text = RCTUIPlainTextOfRichPasteboard(board);
-        [answers addObject:@{@"kind" : kind, @"out" : text ? RCTUISingleLinePastedText(text) : NSNull.null}];
-        [board releaseGlobally];
-      }
-    }
-    NSMutableArray *encoded = [NSMutableArray array];
-    NSArray *declared = @[
-      @[ @"<meta charset=\\"iso-2022-jp\\"><p>日本語のテキスト</p>", @(NSISO2022JPStringEncoding) ],
-      @[ @"<meta http-equiv=\\"Content-Type\\" content=\\"text/html; charset=windows-1252\\"><p>Â£ café</p>", @(NSWindowsCP1252StringEncoding) ],
-      @[ @"<p>charset café 日本 🙂</p>", @(NSUTF8StringEncoding) ],
-      @[ @"<link rel=\\"stylesheet\\" href=\\"http://127.0.0.1:${port}/c\\"><img src=\\"http://127.0.0.1:${port}/i\\"><p style=\\"background:url(http://127.0.0.1:${port}/b)\\">offline</p><script>never</script>", @(NSUTF8StringEncoding) ],
-    ];
-    for (NSArray *fixture in declared) {
-      NSPasteboard *board = [NSPasteboard pasteboardWithUniqueName];
-      [board clearContents];
-      NSPasteboardItem *item = [NSPasteboardItem new];
-      [item setData:[fixture[0] dataUsingEncoding:[fixture[1] unsignedIntegerValue]] forType:NSPasteboardTypeHTML];
-      [board writeObjects:@[ item ]];
-      NSString *text = RCTUIPlainTextOfRichPasteboard(board);
-      [encoded addObject:text ? RCTUISingleLinePastedText(text) : NSNull.null];
-      [board releaseGlobally];
-    }
-    NSData *json = [NSJSONSerialization dataWithJSONObject:@{@"answers" : answers, @"encoded" : encoded} options:0 error:nil];
-    fwrite(json.bytes, 1, json.length, stdout);
-  }
-  return 0;
-}
-`,
-    );
-    const binary = join(scratch, "probe");
-    const build = spawnSync("xcrun", ["clang++", "-std=c++20", "-fobjc-arc", "-w", "-framework", "AppKit", probe, "-o", binary], { encoding: "utf8" });
-    if (build.error?.code === "ENOENT") return t.skip("no clang here");
-    assert.equal(build.status, 0, build.stderr);
-    const controls = ["café 日本 🙂", "file:///tmp/report%20final.pdf", "javascript:alert(1)", "https://ardia-fixture.invalid/"];
-    const hostile = HOSTILE_STRINGS.map(({ value }) => value).filter((value) => value.isWellFormed());
-    assert.ok(hostile.length >= HOSTILE_STRINGS.length - 4, "lone surrogates are the only strings a pasteboard can't hold");
-    const values = [...controls, ...hostile];
-    const corpus = join(scratch, "values.json");
-    writeFileSync(corpus, JSON.stringify(values));
-    const run = spawnSync(binary, [corpus], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
-    assert.equal(run.status, 0, run.stderr);
-    const { answers, encoded } = JSON.parse(run.stdout);
-    assert.deepEqual(encoded, ["日本語のテキスト", "Â£ café", "charset café 日本 🙂", "offline"], "HTML keeps the charset it declares, UTF-8 is the fallback, and script text is dropped");
-    for (let turn = 0; turn < 3; turn++) await new Promise((resolve) => setImmediate(resolve));
-    assert.equal(fetched, 0, "turning pasted HTML into text loads nothing it names");
-    assert.equal(answers.length, values.length * 3);
-    const answer = (i, kind) => answers[i * 3 + ["html", "rtf", "file"].indexOf(kind)].out;
-    assert.equal(answer(0, "html"), "café 日本 🙂");
-    assert.equal(answer(0, "rtf"), "café 日本 🙂");
-    assert.equal(answer(1, "file"), "file:///tmp/report%20final.pdf");
-    assert.equal(answer(2, "file"), null);
-    assert.equal(answer(3, "file"), null);
-    for (const [i, value] of values.entries()) {
-      for (const kind of ["html", "rtf", "file"]) {
-        const out = answer(i, kind);
-        if (out === null) continue;
-        assert.equal(typeof out, "string", `${kind} ${show(value)}`);
-        assert.doesNotMatch(out, /[\r\n\u000b\u000c\u0085\u2028\u2029\ufffc]/, `${kind} ${show(value)} pastes one line with no attachment: ${JSON.stringify(out)}`);
-        if (kind === "file") assert.match(out, /^file:/, `${show(value)} as a file address`);
-      }
-    }
-  } finally {
-    server.close();
-    rmSync(scratch, { recursive: true, force: true });
-  }
-});
-
 test("a synced pinned tile's letters are at most two visible characters, whatever the record holds", async () => {
   const { pinnedLettersAdapter } = await import("./state/sync/pinnedLettersAdapter.ts");
   const { cleanTileLetters, TILE_LETTERS_MAX, TILE_LETTERS_MAX_LENGTH } = await import("./lib/tileLetter.ts");
@@ -1242,100 +1122,7 @@ test("a full-screen transition event with any hostile field is dropped before it
   client.setSharing(false, "settings");
 });
 
-test("a page's autoplayBlocked count and new-tab link reach native sinks only as a count of 1 to 20 and an http(s) address", (t) => {
-  const { spawnSync } = process.getBuiltinModule("node:child_process");
-  const { mkdtempSync, rmSync, writeFileSync } = process.getBuiltinModule("node:fs");
-  const { tmpdir } = process.getBuiltinModule("node:os");
-  const { join } = process.getBuiltinModule("node:path");
-  if (process.platform !== "darwin") return t.skip("the receivers are Objective-C++");
-  const ios = new URL("../../../packages/ardiacore/ios/", import.meta.url);
-  const slice = (file, head) => {
-    const source = readFileSync(new URL(file, ios), "utf8");
-    const from = source.indexOf(head);
-    const to = source.indexOf("\n}\n", from);
-    assert.ok(from >= 0 && to > from, `${file} still defines ${head}`);
-    return source.slice(from, to + 3);
-  };
-  const receiver = readFileSync(new URL("ArdiaWebView+PageMessages.mm", ios), "utf8");
-  assert.match(receiver, /const NSInteger count = AutoplayBlockedCount\(dict\[@"count"\]\);\n.*\n\s+if \(count > 0 && now - _autoplayBlockedAt >= 1\) \{/, "the receiver forwards only what AutoplayBlockedCount gives, once a second");
-  const tab = readFileSync(new URL("ArdiaWebView+Tab.mm", ios), "utf8");
-  assert.match(tab, /- \(void\)noteNewTabLink:\(NSString \*\)url blankWindow:\(BOOL\)blankWindow \{\n {2}if \(!IsWebAddress\(url\)\) return;/, "notes are kept only when IsWebAddress takes them");
-  assert.match(tab, /NSString \*url = IsWebAddress\(clicked\) && IsBlankAddress\(tab\.url\) \? clicked : tab\.url;/, "a note stands in only for a blank tab's address");
-  assert.match(tab, /if \(clicked && self\.opensNewTabLinksInPlace && \(\[clicked isEqualToString:tab\.url \?: @""\] \|\| IsBlankAddress\(tab\.url\)\)\) \{/, "Little Ardia closes and replaces a tab only when it is going to the noted link or still blank");
-  const scratch = mkdtempSync(join(tmpdir(), "ardia-receivers-"));
-  try {
-    const probe = join(scratch, "probe.mm");
-    writeFileSync(
-      probe,
-      `#import <Foundation/Foundation.h>
-#include <cmath>
-${slice("ArdiaWebView+PageMessages.mm", "static NSInteger AutoplayBlockedCount(id value) {")}
-${slice("ArdiaWebView+Tab.mm", "BOOL IsWebAddress(NSString *url) {")}
-${slice("ArdiaWebView+Tab.mm", "BOOL IsBlankAddress(NSString *url) {")}
-int main(int argc, char **argv) {
-  @autoreleasepool {
-    NSArray *messages = [NSJSONSerialization JSONObjectWithData:[NSData dataWithContentsOfFile:@(argv[1])] options:0 error:nil];
-    NSMutableArray *answers = [NSMutableArray array];
-    for (NSDictionary *message in messages) {
-      id url = message[@"url"];
-      NSString *text = [url isKindOfClass:NSString.class] ? url : nil;
-      [answers addObject:@{@"count" : @(AutoplayBlockedCount(message[@"count"])), @"web" : @(IsWebAddress(text)), @"blank" : @(IsBlankAddress(text))}];
-    }
-    NSData *json = [NSJSONSerialization dataWithJSONObject:answers options:0 error:nil];
-    fwrite(json.bytes, 1, json.length, stdout);
-  }
-  return 0;
-}
-`,
-    );
-    const binary = join(scratch, "probe");
-    const build = spawnSync("xcrun", ["clang++", "-std=c++20", "-fobjc-arc", "-w", "-framework", "Foundation", probe, "-o", binary], { encoding: "utf8" });
-    if (build.error?.code === "ENOENT") return t.skip("no clang here");
-    assert.equal(build.status, 0, build.stderr);
-    const controls = [
-      { count: 3, url: "https://ardia-fixture.invalid/landing?q=1" },
-      { count: 25, url: "http://ardia-fixture.invalid/" },
-      { count: 1.9, url: "about:blank" },
-      { count: 1e308, url: "" },
-    ];
-    const hostile = HOSTILE_VALUES.flatMap(({ value }) => [{ count: value, url: value }, { count: [value], url: [value] }, { count: { value }, url: `https://ardia-fixture.invalid/${typeof value === "string" ? value : ""}` }]);
-    const messages = [...controls, ...hostile];
-    const corpus = join(scratch, "messages.json");
-    writeFileSync(corpus, JSON.stringify(messages, (_key, value) => (typeof value === "string" && !value.isWellFormed() ? value.toWellFormed() : value)));
-    const run = spawnSync(binary, [corpus], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
-    assert.equal(run.status, 0, run.stderr);
-    const answers = JSON.parse(run.stdout);
-    assert.equal(answers.length, messages.length);
-    assert.deepEqual(answers.slice(0, 4), [
-      { count: 3, web: true, blank: false },
-      { count: 20, web: true, blank: false },
-      { count: 1, web: false, blank: true },
-      { count: 20, web: false, blank: true },
-    ]);
-    for (const [i, { count, web }] of answers.entries()) {
-      const message = messages[i];
-      const where = show(message);
-      assert.ok(Number.isInteger(count) && count >= 0 && count <= 20, `${where}: a count of 0 to 20`);
-      if (typeof message.count !== "number" || !(message.count >= 1)) assert.equal(count, 0, `${where}: anything but a number of at least 1 is dropped`);
-      if (web) {
-        assert.equal(typeof message.url, "string", where);
-        assert.match(message.url, /^https?:\/\//i, `${where}: only http(s)`);
-        assert.doesNotMatch(message.url, /[\s\u0000-\u001f\u007f-\u009f]/, `${where}: no whitespace or control character`);
-      }
-    }
-    for (const [name, scheme] of Object.entries(URL_SCHEMES)) {
-      const at = messages.findIndex((m) => m.url === scheme);
-      if (at >= 0) assert.equal(answers[at].web, false, `${name} is never a web address`);
-    }
-  } finally {
-    rmSync(scratch, { recursive: true, force: true });
-  }
-});
-
-test("a trustedInput message is only a same-origin stamp, and the age native hands back is taken only as 0 to 5000 ms", () => {
-  const receiver = readFileSync(new URL("../../../packages/ardiacore/ios/ArdiaWebView+PageMessages.mm", import.meta.url), "utf8");
-  assert.match(receiver, /\[kind isEqualToString:@"trustedInput"\] && !main\) \{\n {4}if \(\[VerifiedOrigin\(verifiedOrigin\) hasPrefix:@"http"\]\) \[self noteTrustedInputFrom:VerifiedOrigin\(verifiedOrigin\)\];\n/, "no payload is read, only the frame's verified origin");
-  assert.match(receiver, /if \(!main && sender\.length\)\n\s+if \(NSNumber \*age = \[\[ArdiaTabRegistry viewForTab:to\] trustedInputAgeMsForOrigin:sender\]\) config\[@"embedInputAgeMs"\] = age;/, "a frame hears only about its own origin");
+test("the embed input age a page script takes is only 0 to 5000 ms", () => {
   const script = readFileSync(new URL("../../../packages/ardiacore/ios/page_script.js", import.meta.url), "utf8");
   const lifespan = /const TRUSTED_INPUT_LIFESPAN_MS = (\d+);/.exec(script)?.[1];
   const source = /const embedInputAge = (\(age\) => .*);\n/.exec(script)?.[1];

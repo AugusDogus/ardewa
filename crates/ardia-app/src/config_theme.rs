@@ -75,11 +75,11 @@ pub enum Read {
 }
 
 pub fn read_regular(path: &Path) -> Read {
+    use crate::fs_modes::OpenFlags;
     use std::io::Read as _;
-    use std::os::unix::fs::OpenOptionsExt;
     let file = match std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NONBLOCK)
+        .open_flags(crate::fs_modes::NO_WAIT)
         .open(path)
     {
         Ok(file) => file,
@@ -355,23 +355,31 @@ impl ConfigTheme {
         }
         self.tell_problems(&problems);
         let look = roles.as_ref().and_then(|r| r.look.clone());
-        let width_before = ardia_theme::theme_look::active_look().and_then(|l| l.sidebar_width);
-        let restyled = theme_file::set_base_theme(roles);
-        let relooked = ardia_theme::theme_look::set_active_look(look.clone());
-        if relooked {
-            gpui::set_font_weight_map(font_weights(look.as_ref()));
-            ardia_ui::primitives::symbol_glyphs::set_symbol_names(
-                look.as_ref()
-                    .map(|l| l.icons.clone().into_iter().collect())
-                    .unwrap_or_default(),
-            );
-            if let Some(width) = look.as_ref().and_then(|l| l.sidebar_width)
-                && Some(width) != width_before
-            {
-                self.tell_sidebar_width(width);
+        let (changed, next_sidebar_width) = {
+            #[cfg(test)]
+            let _base_theme_lock = lock_base_theme();
+            let width_before = ardia_theme::theme_look::active_look().and_then(|l| l.sidebar_width);
+            let restyled = theme_file::set_base_theme(roles);
+            let relooked = ardia_theme::theme_look::set_active_look(look.clone());
+            let mut next_sidebar_width = None;
+            if relooked {
+                gpui::set_font_weight_map(font_weights(look.as_ref()));
+                ardia_ui::primitives::symbol_glyphs::set_symbol_names(
+                    look.as_ref()
+                        .map(|l| l.icons.clone().into_iter().collect())
+                        .unwrap_or_default(),
+                );
+                if let Some(width) = look.as_ref().and_then(|l| l.sidebar_width)
+                    && Some(width) != width_before
+                {
+                    next_sidebar_width = Some(width);
+                }
             }
+            (restyled || relooked, next_sidebar_width)
+        };
+        if let Some(width) = next_sidebar_width {
+            self.tell_sidebar_width(width);
         }
-        let changed = restyled || relooked;
         if changed {
             log::info!(
                 "[config] theme {} applied",
@@ -513,16 +521,26 @@ pub fn start(coordinator: &Arc<AppCoordinator>, config_dir: PathBuf) {
         old.stop();
     }
     let carried = crate::counted::carried();
-    std::thread::Builder::new()
+    let reader = Arc::downgrade(coordinator);
+    let spawned = std::thread::Builder::new()
         .name("config-theme".into())
         .spawn(move || {
             let _counting = carried.enter();
-            theme.reconcile();
+            read_at_launch(&theme, &reader);
             theme.watch();
             theme.reconcile();
-        })
-        .map(drop)
-        .unwrap_or_else(|error| log::warn!("[config] the theme reader didn't start: {error}"));
+        });
+    if let Err(error) = spawned {
+        log::warn!("[config] the theme reader didn't start: {error}");
+        coordinator.post(AppCoordinator::end_launch_config_read);
+    }
+}
+
+pub(crate) fn read_at_launch(theme: &ConfigTheme, coordinator: &Weak<AppCoordinator>) {
+    theme.reconcile();
+    if let Some(c) = coordinator.upgrade() {
+        c.post(AppCoordinator::end_launch_config_read);
+    }
 }
 
 pub fn wired(coordinator: &Arc<AppCoordinator>, config_dir: PathBuf) -> Arc<ConfigTheme> {
@@ -622,6 +640,39 @@ pub fn stop() {
     if let Some(theme) = current {
         theme.stop();
     }
+}
+
+#[cfg(test)]
+pub(crate) fn lock_base_theme() -> parking_lot::ReentrantMutexGuard<'static, ()> {
+    static LOCK: parking_lot::ReentrantMutex<()> = parking_lot::ReentrantMutex::new(());
+    LOCK.lock()
+}
+
+#[cfg(test)]
+fn reset_base_theme_globals() {
+    theme_file::set_base_theme(None);
+    ardia_theme::theme_look::set_active_look(None);
+    gpui::set_font_weight_map([None; 4]);
+    ardia_ui::primitives::symbol_glyphs::set_symbol_names(Default::default());
+}
+
+#[cfg(test)]
+pub(crate) struct BaseThemeGuard {
+    _lock: parking_lot::ReentrantMutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl Drop for BaseThemeGuard {
+    fn drop(&mut self) {
+        reset_base_theme_globals();
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn isolated_base_theme() -> BaseThemeGuard {
+    let lock = lock_base_theme();
+    reset_base_theme_globals();
+    BaseThemeGuard { _lock: lock }
 }
 
 #[cfg(test)]

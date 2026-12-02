@@ -35,6 +35,7 @@
 #include "components/web_modal/web_contents_modal_dialog_manager.h"
 #include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/navigation_entry.h"
+#include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/common/url_utils.h"
 #include "pdf/buildflags.h"
@@ -63,6 +64,13 @@ std::optional<bool> RunPageCommand(content::WebContents* contents, int command) 
   CoreTabHelper* core = CoreTabHelper::FromWebContents(contents);
   const int restrictions = core ? core->content_restrictions() : 0;
   switch (command) {
+    case IDC_VIEW_SOURCE:
+      if (!contents->GetController().CanViewSource() ||
+          !DevToolsWindow::AllowDevToolsFor(profile, contents)) {
+        return false;
+      }
+      contents->GetPrimaryMainFrame()->ViewSource();
+      return true;
 #if BUILDFLAG(ENABLE_PRINTING)
     case IDC_PRINT:
     case IDC_BASIC_PRINT: {

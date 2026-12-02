@@ -2,10 +2,15 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import test from "node:test";
+import { simulateReadableStream } from "ai";
+import { MockLanguageModelV4 } from "ai/test";
+import { SupportAssistant } from "./assistant.js";
 import { CodexAuthManager, parseCodexAuthPayload } from "./codexAuth.js";
 import { loadConfig } from "./config.js";
 import { splitDiscordMessage, stripBotMention } from "./discord.js";
+import { createGitHubTools } from "./github.js";
 import { createCodexFetch } from "./model.js";
+import { RepositoryCache } from "./repository.js";
 import { getBotTracer, recordAnswerAnalytics, shutdownTelemetry, startTelemetry } from "./telemetry.js";
 
 function makeFakeJwt(payload: Record<string, unknown>): string {
@@ -19,7 +24,6 @@ test("loadConfig defaults to vibeproxy in dev and codex in production", () => {
   assert.equal(dev.inferenceMode, "vibeproxy");
   assert.equal(dev.modelId, "gpt-6-luna");
   assert.equal(dev.vibeproxyBaseUrl, "http://localhost:8317/v1");
-  assert.equal(dev.deepwikiRepo, "ardia-browser/ardia");
 
   const prod = loadConfig({
     NODE_ENV: "production",
@@ -124,6 +128,31 @@ test("createCodexFetch injects codex headers, enforces store=false, and refreshe
   assert.equal(seenRequests[0]?.body.instructions, "fallback instructions");
 });
 
+test("Codex transport rechecks Discord permissions before attempts and credential resends", async () => {
+  let maySendContext = true;
+  let networkCalls = 0;
+  const auth = new CodexAuthManager(loadConfig({
+    NODE_ENV: "production",
+    CODEX_TOKEN: makeFakeJwt({ exp: Math.floor(Date.now() / 1000) + 3600 }),
+    CODEX_REFRESH_TOKEN: "local-fixture",
+  }), async () => {
+    maySendContext = false;
+    return Response.json({
+      access_token: makeFakeJwt({ exp: Math.floor(Date.now() / 1000) + 7200 }),
+      expires_in: 3600,
+    });
+  });
+  const codexFetch = createCodexFetch(auth, "instructions", async (_input, init) => {
+    assert.equal(init?.redirect, "error");
+    networkCalls += 1;
+    return new Response("unauthorized", { status: 401 });
+  }, async () => maySendContext);
+  const endpoint = "https://chatgpt.com/backend-api/codex/responses";
+  assert.equal((await codexFetch(endpoint)).status, 401);
+  await assert.rejects(codexFetch(endpoint), /Discord context permissions changed/);
+  assert.equal(networkCalls, 1);
+});
+
 test("stripBotMention and splitDiscordMessage handle mentions and long replies", () => {
   assert.equal(stripBotMention("<@12345> is there spell checking?", "12345"), "is there spell checking?");
   assert.equal(stripBotMention("<@!12345>   help", "12345"), "help");
@@ -200,4 +229,47 @@ test("startTelemetry exports traces, metrics, and analytics logs to OTLP HTTP", 
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
+});
+
+test("private questions omit GitHub keyword search before the first model request", async () => {
+  const model = new MockLanguageModelV4({
+    doStream: async () => ({
+      stream: simulateReadableStream({
+        chunks: [
+          { type: "text-start", id: "reply" },
+          { type: "text-delta", id: "reply", delta: "Answer" },
+          { type: "text-end", id: "reply" },
+          {
+            type: "finish",
+            finishReason: { unified: "stop", raw: undefined },
+            usage: {
+              inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 },
+              outputTokens: { total: 1, text: 1, reasoning: 0 },
+            },
+          },
+        ],
+      }),
+    }),
+  });
+  const assistant = new SupportAssistant(loadConfig({}), () => model, new RepositoryCache());
+  const request = {
+    channelId: "channel",
+    channelType: "guild_text",
+    userId: "member",
+    messageId: "message",
+    question: "How do I open a new tab?",
+  };
+  await assistant.answer(request);
+  await assistant.answer({ ...request, canSearchGitHub: async () => true });
+  const [privateTools, publicTools] = model.doStreamCalls.map(({ tools }) => tools?.map(({ name }) => name));
+  assert.ok(privateTools?.includes("read_github"));
+  assert.ok(!privateTools?.includes("search_github"));
+  assert.ok(publicTools?.includes("search_github"));
+});
+
+
+test("GitHub keyword lookup honors the current audience decision", async () => {
+  const { search_github } = createGitHubTools(async () => false);
+  const result = await search_github!.execute!({ query: "split view" }, { toolCallId: "test", messages: [] });
+  assert.deepEqual(result, { error: "GitHub keyword search is unavailable for this conversation." });
 });

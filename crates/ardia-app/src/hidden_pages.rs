@@ -9,15 +9,17 @@ pub mod mac {
     use std::ffi::c_void;
 
     use ardia_engine::EngineTabId;
-    use objc2::rc::Retained;
+    use objc2::rc::{Retained, Weak};
     use objc2::runtime::{AnyObject, Bool};
     use objc2::{class, msg_send};
     use objc2_foundation::NSRect;
 
     const FILLS_SUPERVIEW: usize = 2 | 16;
 
+    type ShelfEntry = (Weak<AnyObject>, Retained<AnyObject>);
+
     thread_local! {
-        static SHELVES: RefCell<HashMap<usize, Retained<AnyObject>>> = RefCell::new(HashMap::new());
+        static SHELVES: RefCell<HashMap<usize, ShelfEntry>> = RefCell::new(HashMap::new());
         static PARKED: RefCell<HashMap<EngineTabId, (usize, Retained<AnyObject>)>> = RefCell::new(HashMap::new());
     }
 
@@ -26,30 +28,71 @@ pub mod mac {
         if host.is_null() {
             return None;
         }
+        let host_retained = unsafe { Retained::retain(host) }?;
+        let host_key = host as usize;
+        let stale = SHELVES.with(|shelves| {
+            let mut shelves = shelves.borrow_mut();
+            match shelves.get(&host_key) {
+                Some((weak_host, shelf))
+                    if weak_host
+                        .load()
+                        .is_some_and(|live| std::ptr::eq(Retained::as_ptr(&live), host)) =>
+                {
+                    Ok(Some(shelf.clone()))
+                }
+                Some(_) => {
+                    let removed = shelves.remove(&host_key).map(|(_, shelf)| shelf);
+                    Err(removed)
+                }
+                None => Ok(None),
+            }
+        });
+        match stale {
+            Ok(Some(shelf)) => return Some(shelf),
+            Ok(None) => {}
+            Err(old_shelf) => {
+                PARKED.with(|parked| {
+                    parked
+                        .borrow_mut()
+                        .retain(|_, (parked_host, _)| *parked_host != host_key)
+                });
+                if let Some(old_shelf) = old_shelf {
+                    unsafe {
+                        let _: () = msg_send![&*old_shelf, removeFromSuperview];
+                    }
+                }
+            }
+        }
+        let shelf: Retained<AnyObject> = unsafe { msg_send![class!(NSView), new] };
+        unsafe {
+            let bounds: NSRect = msg_send![&*host_retained, bounds];
+            let _: () = msg_send![&*shelf, setFrame: bounds];
+            let _: () = msg_send![&*shelf, setAutoresizingMask: FILLS_SUPERVIEW];
+            let _: () = msg_send![&*shelf, setHidden: Bool::YES];
+            let _: () = msg_send![&*host_retained, addSubview: &*shelf];
+        }
+        let weak_host = Weak::from_retained(&host_retained);
         SHELVES.with(|shelves| {
-            if let Some(shelf) = shelves.borrow().get(&(host as usize)) {
-                return Some(shelf.clone());
-            }
-            let shelf: Retained<AnyObject> = unsafe { msg_send![class!(NSView), new] };
-            unsafe {
-                let bounds: NSRect = msg_send![host, bounds];
-                let _: () = msg_send![&*shelf, setFrame: bounds];
-                let _: () = msg_send![&*shelf, setAutoresizingMask: FILLS_SUPERVIEW];
-                let _: () = msg_send![&*shelf, setHidden: Bool::YES];
-                let _: () = msg_send![host, addSubview: &*shelf];
-            }
-            shelves.borrow_mut().insert(host as usize, shelf.clone());
-            Some(shelf)
-        })
+            shelves
+                .borrow_mut()
+                .insert(host_key, (weak_host, shelf.clone()));
+        });
+        Some(shelf)
     }
 
     pub fn park(host: *mut c_void, tab: EngineTabId, page: *mut c_void, shown_first: bool) {
         let page = page.cast::<AnyObject>();
-        if page.is_null() {
+        if page.is_null() || host.is_null() {
             return;
         }
+        let Some(host_retained) = (unsafe { Retained::retain(host.cast::<AnyObject>()) }) else {
+            return;
+        };
+        let Some(kept) = (unsafe { Retained::retain(page) }) else {
+            return;
+        };
         let homeless = unsafe {
-            let superview: *mut AnyObject = msg_send![page, superview];
+            let superview: *mut AnyObject = msg_send![&*kept, superview];
             superview.is_null()
         };
         if !homeless {
@@ -60,17 +103,26 @@ pub mod mac {
         };
         unsafe {
             let bounds: NSRect = msg_send![&*shelf, bounds];
-            let _: () = msg_send![page, setFrame: bounds];
-            let _: () = msg_send![page, setAutoresizingMask: FILLS_SUPERVIEW];
+            let _: () = msg_send![&*kept, setFrame: bounds];
+            let _: () = msg_send![&*kept, setAutoresizingMask: FILLS_SUPERVIEW];
             if shown_first {
-                let _: () = msg_send![host.cast::<AnyObject>(), addSubview: page];
+                let _: () = msg_send![&*host_retained, addSubview: &*kept];
             }
-            let _: () = msg_send![&*shelf, addSubview: page];
+            let _: () = msg_send![&*shelf, addSubview: &*kept];
         }
-        let Some(kept) = (unsafe { Retained::retain(page) }) else {
-            return;
-        };
-        PARKED.with(|parked| parked.borrow_mut().insert(tab, (host as usize, kept)));
+        let previous = PARKED.with(|parked| parked.borrow_mut().insert(tab, (host as usize, kept)));
+        if let Some((old_host, old_page)) = previous
+            && !std::ptr::eq(Retained::as_ptr(&old_page), page)
+            && let Some(old_shelf) =
+                SHELVES.with(|shelves| shelves.borrow().get(&old_host).map(|(_, s)| s.clone()))
+        {
+            unsafe {
+                let superview: *mut AnyObject = msg_send![&*old_page, superview];
+                if std::ptr::eq(superview, &*old_shelf) {
+                    let _: () = msg_send![&*old_page, removeFromSuperview];
+                }
+            }
+        }
     }
 
     pub fn release_closed(still_bound: impl Fn(EngineTabId) -> bool) {
@@ -87,7 +139,9 @@ pub mod mac {
                 .collect()
         });
         for (host, page) in gone {
-            let Some(shelf) = SHELVES.with(|shelves| shelves.borrow().get(&host).cloned()) else {
+            let Some(shelf) =
+                SHELVES.with(|shelves| shelves.borrow().get(&host).map(|(_, s)| s.clone()))
+            else {
                 continue;
             };
             unsafe {
@@ -100,7 +154,8 @@ pub mod mac {
     }
 
     pub fn forget_host(host: *mut c_void) {
-        let Some(shelf) = SHELVES.with(|shelves| shelves.borrow_mut().remove(&(host as usize)))
+        let Some((_, shelf)) =
+            SHELVES.with(|shelves| shelves.borrow_mut().remove(&(host as usize)))
         else {
             return;
         };

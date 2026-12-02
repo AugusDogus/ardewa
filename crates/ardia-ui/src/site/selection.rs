@@ -98,6 +98,20 @@ pub fn selection_popover(
     let text = selection.text.clone();
     let emit = c.emit.clone();
     let tab_id = tab.clone();
+    let dismiss = {
+        let emit = emit.clone();
+        let tab_id = tab_id.clone();
+        move |_: &gpui::ScrollEvent, window: &mut Window, cx: &mut App| {
+            emit.send(
+                Msg::Site(SiteMsg::Answer(
+                    tab_id.clone(),
+                    SiteAnswer::DismissSelection,
+                )),
+                window,
+                cx,
+            )
+        }
+    };
     let click: parts::Click = std::rc::Rc::new(move |event, window, cx| {
         let modifiers = event.modifiers();
         emit.send(
@@ -134,6 +148,7 @@ pub fn selection_popover(
         c.p,
     )
     .debug_selector(|| "selection-bar".into())
+    .on_scroll(dismiss)
     .h(px(model::SELECTION_BAR_HEIGHT))
     .p(px(space::XS))
     .flex()

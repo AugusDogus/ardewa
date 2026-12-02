@@ -43,13 +43,7 @@ impl Tx<'_> {
             }
         }
         for window in &windows {
-            let unvisited = !self.s.windows[window]
-                .tab_ids
-                .iter()
-                .any(|t| self.s.tabs.get(t).is_some_and(|t| &t.profile_id == profile));
-            if unvisited {
-                self.adopt_parked_pins(window, profile);
-            }
+            self.adopt_parked_pins(window, profile);
         }
     }
 

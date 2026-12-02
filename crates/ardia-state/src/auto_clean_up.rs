@@ -255,7 +255,11 @@ fn swept_view(s: &BrowserState, window: &WindowId, profile: Option<&ProfileId>) 
 }
 
 pub(crate) fn without_fragment(url: &str) -> &str {
-    url.split_once('#').map_or(url, |(page, _)| page)
+    match url.split_once('#') {
+        Some((_, fragment)) if fragment.starts_with('/') || fragment.starts_with("!/") => url,
+        Some((page, _)) => page,
+        None => url,
+    }
 }
 
 pub fn candidates(
@@ -265,6 +269,17 @@ pub fn candidates(
     now: Millis,
     profile: Option<&ProfileId>,
 ) -> Vec<TabId> {
+    candidates_with(s, window, inactive_for, now, profile, true)
+}
+
+fn candidates_with(
+    s: &BrowserState,
+    window: &WindowId,
+    inactive_for: Millis,
+    now: Millis,
+    profile: Option<&ProfileId>,
+    include_duplicates: bool,
+) -> Vec<TabId> {
     let view = swept_view(s, window, profile);
     let why = Inactivity::of(s, window, profile);
     let tabs: Vec<&Tab> = view
@@ -272,38 +287,43 @@ pub fn candidates(
         .filter_map(|id| s.tabs.get(id).map(|t| t.as_ref()))
         .collect();
     let mut out: HashSet<TabId> = HashSet::new();
-    let mut by_page: Vec<(&str, Vec<&Tab>)> = Vec::new();
-    for t in &tabs {
-        if t.url.is_empty() {
-            continue;
+    if include_duplicates {
+        let mut by_page: Vec<(&str, Vec<&Tab>)> = Vec::new();
+        for t in &tabs {
+            if t.url.is_empty() {
+                continue;
+            }
+            let key = without_fragment(&t.url);
+            match by_page.iter_mut().find(|(k, _)| *k == key) {
+                Some((_, same)) => same.push(t),
+                None => by_page.push((key, vec![t])),
+            }
         }
-        let key = without_fragment(&t.url);
-        match by_page.iter_mut().find(|(k, _)| *k == key) {
-            Some((_, same)) => same.push(t),
-            None => by_page.push((key, vec![t])),
-        }
-    }
-    for (_, same) in &by_page {
-        if same.len() < 2 {
-            continue;
-        }
-        let keeper = same
-            .iter()
-            .find(|t| t.pin.is_some())
-            .or_else(|| same.iter().find(|t| Some(&t.id) == why.active.as_ref()))
-            .or_else(|| {
-                let mut newest: Option<&&Tab> = None;
-                for t in same {
-                    if newest.is_none_or(|n| why.last.recency(t) > why.last.recency(n)) {
-                        newest = Some(t);
+        for (_, same) in &by_page {
+            if same.len() < 2 {
+                continue;
+            }
+            let keeper = same
+                .iter()
+                .find(|t| t.pin.is_some())
+                .or_else(|| same.iter().find(|t| Some(&t.id) == why.active.as_ref()))
+                .or_else(|| {
+                    let mut newest: Option<&&Tab> = None;
+                    for t in same {
+                        if newest.is_none_or(|n| why.last.recency(t) > why.last.recency(n)) {
+                            newest = Some(t);
+                        }
                     }
+                    newest
+                })
+                .map(|t| t.id.clone());
+            for t in same {
+                if Some(&t.id) != keeper.as_ref()
+                    && !why.keep(s, t)
+                    && !why.in_split.contains(&t.id)
+                {
+                    out.insert(t.id.clone());
                 }
-                newest
-            })
-            .map(|t| t.id.clone());
-        for t in same {
-            if Some(&t.id) != keeper.as_ref() && !why.keep(s, t) && !why.in_split.contains(&t.id) {
-                out.insert(t.id.clone());
             }
         }
     }
@@ -349,7 +369,7 @@ fn hidden_candidates(
     let last = LastUse::of(s);
     let mut ids: Vec<TabId> = hidden_profile_ids_in(s, window)
         .iter()
-        .flat_map(|profile| candidates(s, window, inactive_for, now, Some(profile)))
+        .flat_map(|profile| candidates_with(s, window, inactive_for, now, Some(profile), false))
         .collect();
     ids.sort_by_key(|id| s.tabs.get(id).map_or(0, |t| last.last_used(t)));
     ids
@@ -462,7 +482,7 @@ pub fn window_sweep(
 ) -> Sweep {
     let shown = match hidden_up_to {
         Some(_) => Vec::new(),
-        None => candidates(s, window, inactive_for, now, None),
+        None => candidates_with(s, window, inactive_for, now, None, false),
     };
     let hidden = match hidden_up_to {
         Some(limit) => {
@@ -668,5 +688,41 @@ mod tests {
             closed.cleaned_tabs_for(main.as_str()).len(),
             from_main.len()
         );
+    }
+
+    #[test]
+    fn auto_clean_up_does_not_close_recent_duplicate_or_hash_route_tabs() {
+        let store = BrowserStore::in_memory(BrowserState::default(), IdGen::with_launch("recent"));
+        let (window, tabs) = window_with(
+            &store,
+            WindowKind::Main,
+            &[
+                "https://app.test/#/inbox",
+                "https://app.test/#/settings",
+                "https://app.test/doc",
+                "https://app.test/doc#section",
+            ],
+        );
+        let thirty_days = 30 * 24 * HOUR;
+        let half_hour_later = T0 + 30 * 60 * 1000;
+        let sweep = store.read(|s| window_sweep(s, &window, thirty_days, None, half_hour_later));
+        assert!(
+            sweep.tabs.is_empty(),
+            "recent duplicate and hash-route tabs must not auto-close before the inactivity window"
+        );
+
+        let manual =
+            store.read(|s| clean_up_candidates(s, window.as_str(), thirty_days, half_hour_later));
+        assert!(!manual.contains(&tabs[0]));
+        assert!(!manual.contains(&tabs[1]));
+        assert!(manual.contains(&tabs[2]));
+
+        let after_thirty_days = T0 + thirty_days + HOUR;
+        let expired =
+            store.read(|s| window_sweep(s, &window, thirty_days, None, after_thirty_days));
+        assert!(expired.tabs.contains(&tabs[0]));
+        assert!(expired.tabs.contains(&tabs[1]));
+        assert!(expired.tabs.contains(&tabs[2]));
+        assert!(!expired.tabs.contains(&tabs[3]));
     }
 }

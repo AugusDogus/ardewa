@@ -1,0 +1,74 @@
+A retained WebContents can let the renderer commit its empty document and
+run pagehide before shutdown. A proactive or requested discard cannot take
+the early fast-kill fallback that skips those handlers. An urgent discard
+can still take that fallback when the system needs memory immediately.
+
+diff --git a/chrome/browser/resource_coordinator/utils.cc b/chrome/browser/resource_coordinator/utils.cc
+--- a/chrome/browser/resource_coordinator/utils.cc
++++ b/chrome/browser/resource_coordinator/utils.cc
+@@ -44,7 +44,8 @@
+ 
+   bool allow_skip_unload = false;
+   if (web_contents_discard_enabled) {
+-    allow_skip_unload = true;
++    allow_skip_unload =
++        discard_reason == ::mojom::LifecycleUnitDiscardReason::URGENT;
+   } else if (discard_reason == ::mojom::LifecycleUnitDiscardReason::URGENT) {
+ #if BUILDFLAG(IS_CHROMEOS)
+     allow_skip_unload = true;
+diff --git a/chrome/browser/resource_coordinator/tab_manager_browsertest.cc b/chrome/browser/resource_coordinator/tab_manager_browsertest.cc
+--- a/chrome/browser/resource_coordinator/tab_manager_browsertest.cc
++++ b/chrome/browser/resource_coordinator/tab_manager_browsertest.cc
+@@ -687,17 +687,41 @@
+ 
+   if (IsRetainedWebContents()) {
+     observer->Wait();
+-    histogram_tester.ExpectUniqueSample(
+-        "Discarding.AttemptFastKillForDiscardResult",
+-        AttemptFastKillForDiscardResult::kKilledWithoutUnloadHandlers, 1);
+-  } else {
+-    // For non-urgent discards with an unload/pagehide handler,
+-    // AttemptFastKillForDiscard must skip up-front fast shutdown so handlers
+-    // can execute.
+-    histogram_tester.ExpectUniqueSample(
+-        "Discarding.AttemptFastKillForDiscardResult",
+-        AttemptFastKillForDiscardResult::kSkipped, 1);
+-  }
++  }
++  histogram_tester.ExpectUniqueSample(
++      "Discarding.AttemptFastKillForDiscardResult",
++      AttemptFastKillForDiscardResult::kSkipped, 1);
++}
++
++IN_PROC_BROWSER_TEST_P(TabManagerTest,
++                       PagehideRestoresLocalStorageBeforeDiscard) {
++  if (!IsRetainedWebContents()) {
++    GTEST_SKIP();
++  }
++
++  ASSERT_TRUE(embedded_test_server()->Start());
++  const GURL site = embedded_test_server()->GetURL("b.test", "/title1.html");
++  OpenTwoTabs(embedded_test_server()->GetURL("a.test", "/title1.html"), site);
++
++  content::WebContents* second_tab = tsm()->GetWebContentsAt(1);
++  ASSERT_TRUE(content::ExecJs(second_tab, R"(
++    localStorage.setItem('other', 'kept');
++    localStorage.removeItem('token');
++    window.addEventListener('pagehide', () => {
++      localStorage.setItem('token', 'restored');
++    });
++  )"));
++
++  WindowedRenderProcessHostExitObserver observer;
++  ASSERT_TRUE(
++      GetLifecycleUnitAt(1)->Discard(LifecycleUnitDiscardReason::PROACTIVE));
++  observer.Wait();
++
++  content::WebContents* first_tab = tsm()->GetWebContentsAt(0);
++  ASSERT_TRUE(content::NavigateToURL(first_tab, site));
++  EXPECT_EQ("kept", content::EvalJs(first_tab, "localStorage.getItem('other')"));
++  EXPECT_EQ("restored",
++            content::EvalJs(first_tab, "localStorage.getItem('token')"));
+ }
+ 
+ IN_PROC_BROWSER_TEST_P(TabManagerTest, UrgentFastShutdownWithOOPIF) {

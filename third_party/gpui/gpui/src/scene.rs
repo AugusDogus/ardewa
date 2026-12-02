@@ -59,6 +59,22 @@ struct Layer {
     has_native_view: bool,
 }
 
+#[allow(missing_docs)]
+pub struct SceneSnapshot {
+    paint_operations: Vec<PaintOperation>,
+    animations: Vec<SpriteAnimation>,
+    fallbacks: Vec<(usize, Vec<Primitive>)>,
+}
+
+impl SceneSnapshot {
+    fn fallback_at(&self, index: usize) -> Option<Vec<Primitive>> {
+        self.fallbacks
+            .binary_search_by_key(&index, |(at, _)| *at)
+            .ok()
+            .map(|found| self.fallbacks[found].1.clone())
+    }
+}
+
 #[derive(Default)]
 #[expect(missing_docs)]
 pub struct Scene {
@@ -661,6 +677,105 @@ impl Scene {
             }
         }
         note_landing(self, end);
+    }
+
+    pub(crate) fn into_snapshot(self) -> SceneSnapshot {
+        SceneSnapshot {
+            paint_operations: self.paint_operations,
+            animations: self.animations,
+            fallbacks: self.fallbacks,
+        }
+    }
+
+    pub(crate) fn replay_snapshot_translated(
+        &mut self,
+        snapshot: &SceneSnapshot,
+        offset: Point<ScaledPixels>,
+        clip: Bounds<ScaledPixels>,
+    ) {
+        let transform = PaintTransform::translate(offset, clip, self.paint_transform);
+        let map_snapshot_primitive = |primitive: Primitive| match primitive {
+            Primitive::Path(path) => {
+                let content_mask = transform.content_mask(path.paint.content_mask);
+                let scale = if transform.rotates() {
+                    point(1., 1.)
+                } else {
+                    transform.scale()
+                };
+                Primitive::Path(path.transformed(scale, transform.translation(), content_mask))
+            }
+            Primitive::NativeView(mut native_view) => {
+                native_view.bounds = transform.bounds(native_view.bounds);
+                native_view.content_mask = transform.content_mask(native_view.content_mask);
+                native_view.hole_corner_radii = transform.corners(native_view.hole_corner_radii);
+                let scales = transform.scale();
+                if transform.is_uniform() {
+                    native_view.scale *= scales.x;
+                } else {
+                    native_view.axis_scale = point(
+                        native_view.axis_scale.x * scales.x,
+                        native_view.axis_scale.y * scales.y,
+                    );
+                }
+                Primitive::NativeView(native_view)
+            }
+            other => other,
+        };
+        let previous = self.set_paint_transform(Some(transform));
+        let transform_fallback = |scene: &Scene, fallback: Option<Vec<Primitive>>| {
+            fallback.map(|items| {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    scene
+                        .apply_paint_effects(map_snapshot_primitive(item), |piece| out.push(piece));
+                }
+                out
+            })
+        };
+        for (index, operation) in snapshot.paint_operations.iter().enumerate() {
+            match operation {
+                PaintOperation::Primitive(Primitive::Group(_)) => {}
+                PaintOperation::StartGroup(alpha) => self.push_group(*alpha),
+                PaintOperation::EndGroup => self.pop_group(),
+                PaintOperation::Primitive(primitive) => {
+                    if let Primitive::MonochromeSprite(sprite) = primitive
+                        && let Some(animation) =
+                            snapshot.animations.get(sprite.animation.0 as usize)
+                    {
+                        self.insert_animated_sprite(*sprite, *animation);
+                    } else {
+                        self.insert_primitive(map_snapshot_primitive(primitive.clone()));
+                    }
+                }
+                PaintOperation::StartLayer => self.push_layer(),
+                PaintOperation::EndLayer => self.pop_layer(),
+                PaintOperation::LiquidGlass(region) => {
+                    let mut region = *region;
+                    region.bounds = transform.bounds(region.bounds);
+                    region.content_mask = transform
+                        .content_mask(ContentMask {
+                            bounds: region.content_mask,
+                        })
+                        .bounds;
+                    region.corner_radius = transform.length(region.corner_radius);
+                    let fallback = transform_fallback(self, snapshot.fallback_at(index));
+                    self.insert_liquid_glass_or(region, fallback);
+                }
+                PaintOperation::VisualEffect(region) => {
+                    let mut region = region.clone();
+                    region.bounds = transform.bounds(region.bounds);
+                    region.content_mask = transform
+                        .content_mask(ContentMask {
+                            bounds: region.content_mask,
+                        })
+                        .bounds;
+                    region.corner_radii = transform.corners(region.corner_radii);
+                    let fallback = transform_fallback(self, snapshot.fallback_at(index));
+                    self.insert_visual_effect_or(region, fallback);
+                }
+            }
+        }
+        self.set_paint_transform(previous);
     }
 
     pub fn finish(&mut self) {
@@ -1666,6 +1781,10 @@ pub struct PaintNativeView {
     pub axis_scale: Point<f32>,
     /// How opaque the view is, from 0 to 1.
     pub opacity: f32,
+    #[allow(missing_docs)]
+    pub scales_by_layer: bool,
+    #[allow(missing_docs)]
+    pub hole_corner_radii: Corners<ScaledPixels>,
 }
 
 impl PaintNativeView {
@@ -1688,6 +1807,8 @@ impl PaintNativeView {
             scale: 1.,
             axis_scale: Point { x: 1., y: 1. },
             opacity: 1.,
+            scales_by_layer: false,
+            hole_corner_radii: Corners::default(),
         }
     }
 
@@ -1906,6 +2027,22 @@ impl PaintedPath {
 
     pub fn tile_count(&self) -> usize {
         self.tiles.tiles().len()
+    }
+
+    pub(crate) fn transformed(
+        mut self,
+        scale: Point<f32>,
+        translation: Point<ScaledPixels>,
+        content_mask: ContentMask<ScaledPixels>,
+    ) -> Self {
+        let tiles = self
+            .tiles
+            .transformed(scale, translation, content_mask.bounds);
+        self.bounds = tiles.painted_bounds();
+        self.paint.bounds = tiles.bounds();
+        self.paint.content_mask = content_mask;
+        self.tiles = Rc::new(tiles);
+        self
     }
 
     pub fn append_to(
@@ -2284,5 +2421,114 @@ mod tests {
         scene.insert_primitive(quad(5.));
         scene.pop_layer();
         assert_eq!(batch_labels(&mut scene), ["underlines (1)", "quads (1)"]);
+    }
+
+    #[test]
+    fn direct_path_under_axis_aligned_transform_is_not_double_transformed() {
+        use crate::px;
+        let mut scene = Scene::default();
+        let clip = Bounds {
+            origin: point(ScaledPixels(0.), ScaledPixels(0.)),
+            size: size(ScaledPixels(400.), ScaledPixels(400.)),
+        };
+        let transform = PaintTransform::about(
+            point(ScaledPixels(0.), ScaledPixels(0.)),
+            point(2., 2.),
+            crate::Radians(0.),
+            clip,
+            None,
+        );
+        scene.set_paint_transform(Some(transform));
+        let mut builder = crate::PathBuilder::fill();
+        builder.move_to(point(px(10.), px(10.)));
+        builder.line_to(point(px(30.), px(10.)));
+        builder.line_to(point(px(30.), px(20.)));
+        builder.line_to(point(px(10.), px(20.)));
+        builder.close();
+        let path = builder.build().expect("rect path");
+        let scaled = path.scaled(transform.scale().x, transform.logical_translation(1.));
+        let mask = transform.logical_content_mask(
+            ContentMask {
+                bounds: Bounds {
+                    origin: point(px(0.), px(0.)),
+                    size: size(px(200.), px(200.)),
+                },
+            },
+            1.,
+        );
+        scene.insert_primitive(PaintedPath::new(
+            scaled,
+            1.,
+            mask,
+            crate::Background::from(crate::rgb(0xff0000)),
+        ));
+        scene.finish();
+        assert_eq!(scene.paths.len(), 1);
+        let painted = &scene.paths[0];
+        assert!((painted.paint.bounds.origin.x.0 - 20.).abs() < 1e-2);
+        assert!((painted.paint.bounds.size.width.0 - 40.).abs() < 1e-2);
+    }
+
+    #[test]
+    fn replay_snapshot_translated_maps_paths_and_materials_consistently() {
+        use crate::px;
+        let mut scratch = Scene::default();
+        let mut builder = crate::PathBuilder::fill();
+        builder.move_to(point(px(10.), px(10.)));
+        builder.line_to(point(px(30.), px(10.)));
+        builder.line_to(point(px(30.), px(20.)));
+        builder.line_to(point(px(10.), px(20.)));
+        builder.close();
+        let path = builder.build().expect("rect path");
+        let local_mask = ContentMask {
+            bounds: Bounds {
+                origin: point(px(0.), px(0.)),
+                size: size(px(200.), px(200.)),
+            },
+        };
+        scratch.insert_primitive(PaintedPath::new(
+            path,
+            1.,
+            local_mask,
+            crate::Background::from(crate::rgb(0x00ff00)),
+        ));
+        let mut glass_region = glass(7, 10.);
+        glass_region.corner_radius = ScaledPixels(8.);
+        scratch.insert_liquid_glass(glass_region);
+        let snapshot = scratch.into_snapshot();
+
+        let mut scene = Scene::default();
+        let parent_clip = Bounds {
+            origin: point(ScaledPixels(0.), ScaledPixels(0.)),
+            size: size(ScaledPixels(300.), ScaledPixels(300.)),
+        };
+        let parent = PaintTransform::about(
+            point(ScaledPixels(0.), ScaledPixels(0.)),
+            point(2., 2.),
+            crate::Radians(0.),
+            parent_clip,
+            None,
+        );
+        scene.set_paint_transform(Some(parent));
+        scene.replay_snapshot_translated(
+            &snapshot,
+            point(ScaledPixels(5.), ScaledPixels(0.)),
+            Bounds {
+                origin: point(ScaledPixels(0.), ScaledPixels(0.)),
+                size: size(ScaledPixels(500.), ScaledPixels(500.)),
+            },
+        );
+        scene.finish();
+        assert_eq!(scene.paths.len(), 1);
+        assert!((scene.paths[0].paint.bounds.origin.x.0 - 30.).abs() < 1e-2);
+        assert_eq!(scene.paths[0].paint.content_mask.bounds.origin.x.0, 10.);
+        assert_eq!(scene.paths[0].paint.content_mask.bounds.size.width.0, 290.);
+        assert_eq!(scene.liquid_glass_regions.len(), 1);
+        assert_eq!(scene.liquid_glass_regions[0].bounds.origin.x.0, 30.);
+        assert_eq!(scene.liquid_glass_regions[0].corner_radius.0, 16.);
+        assert_eq!(
+            scene.liquid_glass_regions[0].content_mask.size.width.0,
+            300.
+        );
     }
 }

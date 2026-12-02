@@ -520,7 +520,7 @@ mod tests {
         assert_eq!(called.len(), 11);
         let swift = include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../../shell/plugin-host/HostPrelude.swift"
+            "/HostPrelude.swift"
         ));
         assert!(swift.contains(PRELUDE));
     }

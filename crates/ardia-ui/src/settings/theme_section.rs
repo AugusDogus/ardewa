@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use ardia_state::{Action, ProfileId, ProfilePatch};
 use ardia_theme::ProfileColor;
-use ardia_theme::profile_theme::{LookSource, ProfileTheme, ShownLook, ThemeMode};
+use ardia_theme::profile_theme::{LookSource, ProfileTheme, ShownLook, ThemeMode, ink_on};
 use gpui::{
     AnyElement, Hsla, IntoElement, ParentElement, SharedString, Styled, Window, div, prelude::*,
     relative,
@@ -15,6 +15,7 @@ use crate::msg::{Emit, Msg};
 use crate::primitives::a11y::{Accessible, Role};
 use crate::primitives::controls::Segmented;
 use crate::primitives::icons::Icon;
+use crate::primitives::theme_bridge::hsla;
 use crate::scale::px;
 use crate::theme_editor::{self as shared, Change, ThemeEditor};
 
@@ -169,19 +170,11 @@ fn backdrop_image(theme: &ProfileTheme, dark: bool) -> Arc<gpui::Image> {
     })
 }
 
-fn preview(shown: &ShownLook, _p: &Palette) -> AnyElement {
+fn preview(shown: &ShownLook) -> AnyElement {
     let theme = &shown.look;
     let dark = shown.dark;
-    let line = if dark {
-        gpui::hsla(0.0, 0.0, 1.0, 0.35)
-    } else {
-        gpui::hsla(0.0, 0.0, 0.0, 0.18)
-    };
-    let card = if dark {
-        gpui::hsla(0.0, 0.0, 0.07, 0.72)
-    } else {
-        gpui::hsla(0.0, 0.0, 1.0, 0.82)
-    };
+    let line = hsla(ink_on(&theme.look.opaque_tint(dark), dark).with_alpha(0.45));
+    let page = preview_page_fill(dark);
     let backdrop = backdrop_image(theme, dark);
     div()
         .debug_selector(|| "theme-preview".into())
@@ -213,18 +206,33 @@ fn preview(shown: &ShownLook, _p: &Palette) -> AnyElement {
                             div().w(relative(share)).h(px(4.)).rounded(px(2.)).bg(line)
                         })),
                 )
-                .child(div().flex_1().rounded(px(4.)).bg(card)),
+                .child(
+                    div()
+                        .debug_selector(|| "theme-preview-page".into())
+                        .flex_1()
+                        .min_w_0()
+                        .rounded(px(4.))
+                        .bg(page),
+                ),
         )
         .into_any_element()
+}
+
+fn preview_page_fill(dark: bool) -> Hsla {
+    if dark {
+        gpui::rgb(0x181818).into()
+    } else {
+        gpui::rgb(0xf5f5f5).into()
+    }
 }
 
 fn appearance_row(
     emit: &Emit,
     target: &ThemeTarget,
     editing: &ProfileTheme,
+    shown: &ShownLook,
     p: &Palette,
 ) -> AnyElement {
-    let shown = target.shown();
     let control = if target.follows_app {
         div()
             .flex_1()
@@ -243,6 +251,7 @@ fn appearance_row(
         let emit = emit.clone();
         let base = target.look();
         let profile = target.profile.clone();
+        let app_dark = target.app_dark;
         Segmented::new("theme-mode", index, p)
             .option("Light", Some(Icon::Sun))
             .option("Dark", Some(Icon::Moon))
@@ -253,6 +262,10 @@ fn appearance_row(
                         mode: *mode,
                         ..base.clone()
                     };
+                    let shown = next.shown(app_dark, LookSource::Own);
+                    if shown.dark != shown.requested_dark {
+                        ardia_telemetry::counts::count("theme_editor_appearance_fallbacks");
+                    }
                     emit.send(store_theme(&profile, Some(next)), window, cx);
                 }
             })
@@ -260,9 +273,8 @@ fn appearance_row(
     };
     let kept = (shown.dark != shown.requested_dark).then(|| {
         div()
-            .flex_1()
-            .min_w_0()
-            .ml(px(8.))
+            .debug_selector(|| "theme-mode-note".into())
+            .max_w_full()
             .text_size(px(crate::primitives::tokens::type_size::caption()))
             .line_height(px(crate::primitives::tokens::line_height::caption()))
             .text_color(p.text_secondary)
@@ -273,16 +285,22 @@ fn appearance_row(
     });
     div()
         .flex()
-        .flex_row()
-        .items_center()
+        .flex_col()
+        .gap(px(6.))
         .child(
             div()
-                .w(px(shared::LABEL + 10.))
-                .text_size(px(crate::primitives::tokens::type_size::small()))
-                .text_color(p.text)
-                .child("Appearance"),
+                .flex()
+                .items_center()
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(shared::LABEL + 10.))
+                        .text_size(px(crate::primitives::tokens::type_size::small()))
+                        .text_color(p.text)
+                        .child("Appearance"),
+                )
+                .child(control),
         )
-        .child(control)
         .children(kept)
         .into_any_element()
 }
@@ -391,8 +409,8 @@ pub fn editor(
         native_form: true,
     }
     .render_full(
-        preview(&shown, p),
-        appearance_row(emit, &target, &editing, p),
+        preview(&shown),
+        appearance_row(emit, &target, &editing, &shown, p),
     )
 }
 
@@ -414,7 +432,7 @@ pub fn swatches(
             let hover = hovered == Some(color);
             let ring = match edited {
                 Some(accent) if selected => accent,
-                _ => crate::primitives::theme_bridge::hsla(color.spec().swatch),
+                _ => hsla(color.spec().swatch),
             };
             let disc = if selected {
                 SWATCH - 12.0
@@ -538,6 +556,14 @@ mod tests {
         assert_eq!(pixels[middle + 3], 255);
         let plain = backdrop_pixels(&theme.look, true, w, h);
         assert_eq!(pixels, plain);
+    }
+
+    #[test]
+    fn the_website_preview_is_opaque_and_neutral_in_both_appearances() {
+        let light = preview_page_fill(false);
+        let dark = preview_page_fill(true);
+        assert_eq!((light.a, light.s, dark.a, dark.s), (1., 0., 1., 0.));
+        assert!(light.l > 0.9 && dark.l < 0.15);
     }
 
     fn choice(id: &str) -> ArcThemeChoice {

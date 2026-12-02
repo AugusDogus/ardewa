@@ -231,27 +231,27 @@ impl AppCoordinator {
     }
 
     pub fn menu_titles(&self, state: &BrowserState) -> Vec<(&'static str, &'static str)> {
-        let active = self
-            .command_window(state)
-            .and_then(|window| state.active_tab(window.as_str()).map(|tab| tab.id.clone()));
-        let reading = active
-            .as_ref()
-            .is_some_and(|tab| self.reader_status_of(tab).active);
+        let Some(window) = self.command_window(state) else {
+            return Vec::new();
+        };
+        let active = state.active_tab(window.as_str());
+        let page = state
+            .shown_peek(window.as_str())
+            .and_then(|peek| state.tab(peek.tab_id.as_str()))
+            .or(active);
+        let reading = page.is_some_and(|tab| self.reader_status_of(&tab.id).active);
         let mut titles = Vec::new();
         if reading {
             titles.push(("toggleReader", "Hide Reader"));
         }
-        let webkit = active.as_ref().is_some_and(|tab| {
-            ardia_state::engines::tab_engine(state, tab.as_str())
+        let webkit = active.is_some_and(|tab| {
+            ardia_state::engines::tab_engine(state, tab.id.as_str())
                 == ardia_state::model::PageEngine::Webkit
         });
         if webkit {
             titles.push(("togglePageEngine", "Open Page in Chromium"));
         }
-        if let Some(tab) = active.as_ref().and_then(|tab| state.tab(tab.as_str())) {
-            if tab.pin.is_some() {
-                titles.push(("togglePinnedRow", "Move out of Pinned"));
-            }
+        if let Some(tab) = page {
             let mute = ardia_state::mute::mute_state(state, tab);
             if mute.is_some() {
                 titles.push(("toggleMute", ardia_state::mute::mute_title(mute)));
@@ -272,9 +272,12 @@ impl AppCoordinator {
         }
     }
 
+    pub(crate) fn system_dark(&self) -> bool {
+        self.bridge.lock().readers.system_dark
+    }
+
     fn reader_look(&self) -> ReaderLook {
-        let dark = self.bridge.lock().readers.system_dark;
-        look_of(&self.store.snapshot(), dark)
+        look_of(&self.store.snapshot(), self.system_dark())
     }
 
     fn call_reader(

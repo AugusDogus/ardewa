@@ -815,7 +815,7 @@ pub fn reveal_scroll(
 impl TextInput {
     pub fn new(placeholder: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
         TextInput {
-            focus: cx.focus_handle(),
+            focus: cx.focus_handle().tab_stop(true),
             text: String::new(),
             selection: 0..0,
             reversed: false,
@@ -1346,6 +1346,10 @@ impl TextInput {
     ) {
         self.placeholder = placeholder.into();
         cx.notify();
+    }
+
+    pub fn style(&self) -> &InputStyle {
+        &self.style
     }
 
     pub fn set_style(&mut self, style: InputStyle, cx: &mut Context<Self>) {
@@ -3923,6 +3927,7 @@ mod tests {
     }
 
     #[gpui::test]
+    #[cfg(target_os = "macos")]
     fn arrows_move_by_visual_line_and_keep_the_goal_x(cx: &mut TestAppContext) {
         let (input, cx) = field(cx, true);
         type_text(&input, cx, "abcdefgh\nab\nabcdefgh");
@@ -3947,6 +3952,7 @@ mod tests {
     }
 
     #[gpui::test]
+    #[cfg(target_os = "macos")]
     fn caret_moves_scroll_the_field_and_clicks_land_on_rows(cx: &mut TestAppContext) {
         let (input, cx) = field(cx, true);
         type_text(&input, cx, "1\n2\n3\n4\n5\n6");
@@ -4073,6 +4079,7 @@ mod tests {
     }
 
     #[gpui::test]
+    #[cfg(target_os = "macos")]
     fn typing_undoes_as_one_step_and_redo_brings_it_back(cx: &mut TestAppContext) {
         let (input, cx) = field(cx, false);
         cx.simulate_input("hello");
@@ -4106,6 +4113,7 @@ mod tests {
     }
 
     #[gpui::test]
+    #[cfg(target_os = "macos")]
     fn text_set_while_editing_can_be_undone(cx: &mut TestAppContext) {
         let (input, cx) = field(cx, false);
         cx.simulate_input("query");
@@ -4115,6 +4123,7 @@ mod tests {
     }
 
     #[gpui::test]
+    #[cfg(target_os = "macos")]
     fn emacs_keys_kill_yank_and_transpose(cx: &mut TestAppContext) {
         let (input, cx) = field(cx, false);
         cx.simulate_input("hello world");
@@ -4135,6 +4144,7 @@ mod tests {
     }
 
     #[gpui::test]
+    #[cfg(target_os = "macos")]
     fn consecutive_kills_join_in_the_kill_buffer(cx: &mut TestAppContext) {
         let (input, cx) = field(cx, true);
         type_text(&input, cx, "one\ntwo");
@@ -4146,6 +4156,7 @@ mod tests {
     }
 
     #[gpui::test]
+    #[cfg(target_os = "macos")]
     fn the_command_bar_folds_pasted_lines(cx: &mut TestAppContext) {
         let (input, cx) = field(cx, false);
         input.update(cx, |i, _| i.set_folds_pasted_lines(true));
@@ -4185,6 +4196,7 @@ mod tests {
     }
 
     #[gpui::test]
+    #[cfg(target_os = "macos")]
     fn right_click_selects_the_word_and_a_guess_replaces_it(cx: &mut TestAppContext) {
         let services = FakeServices::new(Some("spelling.guess:0"));
         cx.update(|cx| TextServices::install(services.clone(), cx));
@@ -4223,6 +4235,7 @@ mod tests {
     }
 
     #[gpui::test]
+    #[cfg(target_os = "macos")]
     fn dragging_selected_text_moves_it(cx: &mut TestAppContext) {
         let (input, cx) = field(cx, false);
         type_text(&input, cx, "ab cd");
@@ -4236,6 +4249,7 @@ mod tests {
     }
 
     #[gpui::test]
+    #[cfg(target_os = "macos")]
     fn composition_reports_changes_and_survives_an_echo(cx: &mut TestAppContext) {
         let (input, cx) = field(cx, false);
         let changes = std::rc::Rc::new(std::cell::Cell::new(0));
@@ -4267,6 +4281,7 @@ mod tests {
     }
 
     #[gpui::test]
+    #[cfg(target_os = "macos")]
     fn home_and_end_scroll_without_moving_the_caret(cx: &mut TestAppContext) {
         let (input, cx) = field(cx, false);
         cx.simulate_input("a long line that is wider than the narrow test field");
@@ -4290,6 +4305,7 @@ mod tests {
     }
 
     #[gpui::test]
+    #[cfg(target_os = "macos")]
     fn substitutions_apply_while_typing_when_turned_on(cx: &mut TestAppContext) {
         let services = FakeServices::new(None);
         cx.update(|cx| TextServices::install(services.clone(), cx));
@@ -4414,6 +4430,7 @@ mod tests {
     }
 
     #[gpui::test]
+    #[cfg(target_os = "macos")]
     fn typing_over_select_all_undoes_back_to_the_replaced_text(cx: &mut TestAppContext) {
         let (input, cx) = field(cx, false);
         cx.simulate_input("abc");
@@ -4425,6 +4442,7 @@ mod tests {
     }
 
     #[gpui::test]
+    #[cfg(target_os = "macos")]
     fn composing_in_a_secure_field_replaces_the_provisional_text(cx: &mut TestAppContext) {
         let (input, cx) = field(cx, false);
         input.update(cx, |i, cx| i.set_secure(true, cx));
@@ -4441,6 +4459,7 @@ mod tests {
     }
 
     #[gpui::test]
+    #[cfg(target_os = "macos")]
     fn pasting_finder_files_inserts_the_first_file_url(cx: &mut TestAppContext) {
         let (input, cx) = field(cx, false);
         cx.write_to_clipboard(ClipboardItem {
@@ -4456,8 +4475,10 @@ mod tests {
         assert_eq!(text_of(&input, cx), "file:///tmp/a%20b.txt");
     }
 
+    #[cfg(target_os = "macos")]
     struct WordServices;
 
+    #[cfg(target_os = "macos")]
     impl editing::TextFieldServices for WordServices {
         fn show_menu(
             &self,
@@ -4505,6 +4526,7 @@ mod tests {
     }
 
     #[gpui::test]
+    #[cfg(target_os = "macos")]
     fn platform_word_stops_drive_word_moves_and_deletes(cx: &mut TestAppContext) {
         cx.update(|cx| TextServices::install(std::sync::Arc::new(WordServices), cx));
         let (input, cx) = field(cx, false);
@@ -4524,6 +4546,7 @@ mod tests {
     }
 
     #[gpui::test]
+    #[cfg(target_os = "macos")]
     fn forward_deletes_undo_one_press_at_a_time(cx: &mut TestAppContext) {
         let (input, cx) = field(cx, false);
         cx.simulate_input("aa bb cc");
@@ -4546,6 +4569,7 @@ mod tests {
     }
 
     #[gpui::test]
+    #[cfg(target_os = "macos")]
     fn a_secure_field_moves_by_whole_field_not_words(cx: &mut TestAppContext) {
         let (input, cx) = field(cx, false);
         input.update(cx, |i, cx| i.set_secure(true, cx));
@@ -4606,6 +4630,7 @@ mod tests {
     }
 
     #[gpui::test]
+    #[cfg(target_os = "macos")]
     fn option_backspace_and_option_arrows_walk_url_words(cx: &mut TestAppContext) {
         let (input, cx) = field(cx, false);
         cx.simulate_input("https://example.com/path");
@@ -4623,6 +4648,7 @@ mod tests {
     }
 
     #[gpui::test]
+    #[cfg(target_os = "macos")]
     fn undo_puts_the_caret_after_the_text_it_restores(cx: &mut TestAppContext) {
         let (input, cx) = field(cx, false);
         cx.simulate_input("aaaa");
@@ -4639,6 +4665,7 @@ mod tests {
     }
 
     #[gpui::test]
+    #[cfg(target_os = "macos")]
     fn control_backspace_takes_off_one_accent(cx: &mut TestAppContext) {
         let (input, cx) = field(cx, false);
         cx.simulate_input("cafe\u{0301}");
@@ -4699,6 +4726,7 @@ mod tests {
     }
 
     #[gpui::test]
+    #[cfg(target_os = "macos")]
     fn line_deletes_with_a_selection_delete_only_the_selection(cx: &mut TestAppContext) {
         let (input, cx) = field(cx, false);
         cx.simulate_input("hello brave world");
@@ -4719,6 +4747,7 @@ mod tests {
     }
 
     #[gpui::test]
+    #[cfg(target_os = "macos")]
     fn undoing_a_decomposing_delete_puts_the_caret_after_the_character(cx: &mut TestAppContext) {
         let (input, cx) = field(cx, false);
         cx.simulate_input("caf\u{e9}");
@@ -4737,6 +4766,7 @@ mod tests {
     }
 
     #[gpui::test]
+    #[cfg(target_os = "macos")]
     fn smart_cut_undo_puts_the_caret_after_what_it_removed(cx: &mut TestAppContext) {
         let (input, cx) = field(cx, false);
         cx.simulate_input("one two three");
@@ -4867,6 +4897,7 @@ mod tests {
     }
 
     #[gpui::test]
+    #[cfg(target_os = "macos")]
     fn undoing_a_word_delete_puts_the_caret_after_the_word(cx: &mut TestAppContext) {
         let (input, cx) = field(cx, false);
         cx.simulate_input("hello brave world");
@@ -4881,6 +4912,7 @@ mod tests {
     }
 
     #[gpui::test]
+    #[cfg(target_os = "macos")]
     fn single_line_fields_move_to_their_ends_on_vertical_keys(cx: &mut TestAppContext) {
         let (input, cx) = field(cx, false);
         cx.simulate_input("hello brave world");

@@ -38,6 +38,7 @@ data class PageState(
     val isScrolledToTop: Boolean = true,
     val blockedRequests: Int = 0,
     val isLive: Boolean = false,
+    val loadCompletions: Long = 0,
 ) {
     val host: String? get() = url?.let(BrowserUrl::host)
 }

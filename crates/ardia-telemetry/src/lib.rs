@@ -5,6 +5,7 @@ pub mod context;
 pub mod counts;
 pub mod crash;
 pub mod daily;
+pub mod gate;
 pub mod ids;
 pub mod journeys;
 pub mod local;
@@ -125,9 +126,7 @@ fn launch_events_later(
 
 pub fn schedule_hourly(client: &Client, first: Duration) {
     client.every(first, Some(HOUR), || emit_usage(consent_now().as_ref()));
-    client.every(JOURNEY_TICK, Some(JOURNEY_TICK), || {
-        journeys::settle(ids::now_ms())
-    });
+    journeys::arm_if_needed();
     client.every_with_local_reading(first, Some(HOUR), |reading, queue_bytes, consent| {
         if let Some(client) = crate::client() {
             local_store_report(&client, &reading, queue_bytes, consent.as_ref());
@@ -328,6 +327,10 @@ pub struct SessionEnd {
     scope: scope::Carried,
 }
 
+pub fn seal_writes_by(deadline: std::time::Instant) -> bool {
+    client().is_none_or(|client| client.seal_by(deadline))
+}
+
 pub fn capture_session_end(
     counting: &'static str,
     snapshot_by: std::time::Instant,
@@ -366,7 +369,8 @@ impl SessionEnd {
         scope.run(|| {
             counts::add_for(consent.as_ref(), counting, 1);
             emit_usage(consent.as_ref());
-            client.end_session_by(deadline)
+            let ended = client.end_session_by(deadline);
+            client.seal_by(deadline) && ended
         })
     }
 }

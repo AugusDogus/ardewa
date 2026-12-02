@@ -11,9 +11,12 @@ mod macos {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use ardia_app::webkit::{WebKitEvent, WebKitNavigation, WebKitSink, page};
+    use ardia_app::scripting::{self, ScriptReply, ScriptRequest};
+    use ardia_app::webkit::{
+        WebKitEvent, WebKitNavigation, WebKitSink, page, services::PageMessage,
+    };
     use ardia_app::{AppCoordinator, CoordinatorConfig};
-    use ardia_engine::{BrowserEngine, EngineBackend, MockBrowserEngine};
+    use ardia_engine::{BrowserEngine, EngineBackend, EngineEvent, MockBrowserEngine};
     use ardia_state::actions::{Action, NewTab};
     use ardia_state::ids::IdGen;
     use ardia_state::model::{PageEngine, PageKind};
@@ -21,14 +24,17 @@ mod macos {
     use ardia_state::settings::SettingsPatch;
     use ardia_state::windows::WindowKind;
     use ardia_state::{BrowserState, BrowserStore, ProfileId, TabId, WindowId};
+    use ardia_ui::UiHost;
     use objc2::runtime::AnyObject;
     use objc2::{class, msg_send};
 
     const SITE: &str = "http://127.0.0.1:9/";
     const PINNED: &str = "http://127.0.0.1:9/home";
+    const CHROMIUM: &str = "http://localhost:9/";
 
     struct Harness {
         app: Arc<AppCoordinator>,
+        engine: Arc<MockBrowserEngine>,
         _dir: tempfile::TempDir,
     }
 
@@ -42,11 +48,11 @@ mod macos {
                 ),
                 IdGen::with_launch("stores"),
             ));
-            let engine: Arc<dyn BrowserEngine> =
-                Arc::new(MockBrowserEngine::started().reporting(EngineBackend::Mac));
+            let engine = Arc::new(MockBrowserEngine::started().reporting(EngineBackend::Mac));
+            let shared: Arc<dyn BrowserEngine> = engine.clone();
             let app = AppCoordinator::new(
                 store,
-                engine,
+                shared,
                 CoordinatorConfig {
                     scratch: true,
                     data_dir: Some(dir.path().to_path_buf()),
@@ -56,7 +62,11 @@ mod macos {
             app.set_waker(|| {});
             app.start();
             app.install_webkit_services();
-            let h = Harness { app, _dir: dir };
+            let h = Harness {
+                app,
+                engine,
+                _dir: dir,
+            };
             h.act(Action::UpdateSettings {
                 patch: SettingsPatch::new()
                     .set("warnBeforeMovingTabsToProfile", false)
@@ -112,6 +122,21 @@ mod macos {
             })
             .tab
             .expect("tab")
+        }
+
+        fn sleep_background_tab(&self, tab: &TabId) {
+            if let Some(engine_tab) = self.app.engine_tab(tab) {
+                assert!(
+                    self.engine
+                        .discard(engine_tab)
+                        .expect("discard Chromium page")
+                );
+                self.pump();
+            } else {
+                self.act(Action::SleepTabs {
+                    tabs: vec![tab.clone()],
+                });
+            }
         }
 
         fn profile(&self, name: &str) -> ProfileId {
@@ -221,6 +246,7 @@ mod macos {
             "the pinned tab still has its page out of sight before it's unloaded",
             page::has(&tab),
         );
+        let old_sink = sink_of(&tab).expect("the original WebKit sink");
         let old_web = page::web_of(&tab);
         let before = old_web
             .as_ref()
@@ -265,8 +291,225 @@ mod macos {
                 && reopened_at.as_deref() == Some(PINNED)
                 && url.as_deref().is_none_or(|url| url == PINNED),
         );
+        let current_sink = sink_of(&tab).expect("the reopened WebKit sink");
+        current_sink(tab.clone(), WebKitEvent::Media { audible: false });
+        old_sink(tab.clone(), WebKitEvent::Media { audible: true });
+        h.pump();
+        run.check(
+            "retired WebKit media does not mark the reopened pin audible",
+            h.state()
+                .tab(tab.as_str())
+                .is_some_and(|tab| !tab.live.audible),
+        );
+        current_sink(tab.clone(), WebKitEvent::Media { audible: true });
+        h.pump();
+        run.check(
+            "the reopened WebKit page can report audible media",
+            h.state()
+                .tab(tab.as_str())
+                .is_some_and(|tab| tab.live.audible),
+        );
         page::close(&tab);
         page::close(&other);
+    }
+
+    fn scripted_navigation_recovers_background_webkit_media(
+        run: &mut Run,
+        source: &str,
+        reload: bool,
+    ) {
+        let h = Harness::new();
+        h.app
+            .set_website_engine(CHROMIUM, Some(PageEngine::Chromium));
+        let tab = h.new_tab(source);
+        let old_sink = sink_of(&tab);
+        let before = page::generation(&tab);
+        let front = h.new_tab(&format!("{SITE}front"));
+        h.sleep_background_tab(&tab);
+        run.check(
+            "sleep discards the page before scripted navigation to WebKit",
+            !page::has(&tab)
+                && h.state()
+                    .tab(tab.as_str())
+                    .is_some_and(|t| t.page.is_asleep() && t.live.discarded),
+        );
+
+        let target = if reload {
+            source.to_owned()
+        } else {
+            format!("{SITE}resumed")
+        };
+        let request = if reload {
+            ScriptRequest::Reload {
+                tab: tab.to_string(),
+            }
+        } else {
+            ScriptRequest::SetUrl {
+                tab: tab.to_string(),
+                url: target.clone(),
+            }
+        };
+        assert_eq!(
+            futures::executor::block_on(scripting::run(&h.app, request)),
+            Ok(ScriptReply::Done)
+        );
+        h.app.pump();
+        run.check(
+            "scripted navigation reopens WebKit without selecting its tab",
+            page::generation(&tab).is_some_and(|generation| Some(generation) != before)
+                && h.state()
+                    .active_tab(h.window().as_str())
+                    .is_some_and(|t| t.id == front),
+        );
+        let new_sink = sink_of(&tab).expect("the fresh WebKit sink");
+        if let Some(old_sink) = old_sink {
+            old_sink(
+                tab.clone(),
+                WebKitEvent::Committed {
+                    url: source.to_owned(),
+                    finished_pending: false,
+                },
+            );
+            h.app.pump();
+            run.check(
+                "a commit from the retired WebKit page leaves the discard state alone",
+                h.state()
+                    .tab(tab.as_str())
+                    .is_some_and(|t| t.live.discarded),
+            );
+        }
+
+        new_sink(
+            tab.clone(),
+            WebKitEvent::Committed {
+                url: target,
+                finished_pending: false,
+            },
+        );
+        new_sink(tab.clone(), WebKitEvent::Media { audible: true });
+        new_sink(
+            tab.clone(),
+            WebKitEvent::Message(PageMessage {
+                kind: "nowPlaying".into(),
+                data: serde_json::json!({ "title": "Resumed", "playbackState": "playing", "controllable": true }),
+                frame: "main".into(),
+                main_frame: true,
+                origin: None,
+                autofill: false,
+                page_url: None,
+            }),
+        );
+        h.app.pump();
+        run.check(
+            "the fresh WebKit commit restores background audibility",
+            h.state()
+                .tab(tab.as_str())
+                .is_some_and(|t| !t.live.discarded && t.live.audible),
+        );
+        run.check(
+            "the fresh background page can show the sidebar media card",
+            h.app
+                .media_session(&tab)
+                .is_some_and(|session| session.now.title == "Resumed")
+                && h.state()
+                    .active_tab(h.window().as_str())
+                    .is_some_and(|t| t.id == front),
+        );
+        page::close(&tab);
+        page::close(&front);
+    }
+
+    fn scripted_navigation_recovers_background_chromium_media(
+        run: &mut Run,
+        source: &str,
+        reload: bool,
+    ) {
+        let h = Harness::new();
+        h.app
+            .set_website_engine(CHROMIUM, Some(PageEngine::Chromium));
+        let tab = h.new_tab(source);
+        let front = h.new_tab(&format!("{SITE}front"));
+        let original_engine_tab = h.app.engine_tab(&tab);
+        h.sleep_background_tab(&tab);
+        run.check(
+            "sleep discards the page before scripted navigation to Chromium",
+            !page::has(&tab)
+                && h.state()
+                    .tab(tab.as_str())
+                    .is_some_and(|t| t.page.is_asleep() && t.live.discarded),
+        );
+
+        let chromium = if reload {
+            source.to_owned()
+        } else {
+            format!("{CHROMIUM}resumed")
+        };
+        let request = if reload {
+            ScriptRequest::Reload {
+                tab: tab.to_string(),
+            }
+        } else {
+            ScriptRequest::SetUrl {
+                tab: tab.to_string(),
+                url: chromium.clone(),
+            }
+        };
+        assert_eq!(
+            futures::executor::block_on(scripting::run(&h.app, request)),
+            Ok(ScriptReply::Done)
+        );
+        h.pump();
+        let live = h.app.engine_tab(&tab).expect("a fresh Chromium binding");
+        let info = h.engine.tab_info(live).expect("the bound page");
+        run.check(
+            "scripted navigation binds a live Chromium page without selecting it",
+            original_engine_tab.is_none_or(|old| old == live)
+                && !info.discarded
+                && !info.closed
+                && info.url == chromium
+                && !page::has(&tab)
+                && h.state()
+                    .active_tab(h.window().as_str())
+                    .is_some_and(|t| t.id == front),
+        );
+
+        h.engine.emit(EngineEvent::AudioChanged {
+            tab: live,
+            audible: true,
+            muted: false,
+        });
+        h.engine.emit(EngineEvent::PageMessage {
+            tab: live,
+            message: ardia_engine::PageMessage {
+                kind: "nowPlaying".into(),
+                json: r#"{"title":"Chromium media","playbackState":"playing","controllable":true}"#
+                    .into(),
+                frame_id: "main".into(),
+                main_frame: true,
+                origin: None,
+            },
+        });
+        h.pump();
+        run.check(
+            "Chromium resumes background audibility after navigation",
+            h.state()
+                .tab(tab.as_str())
+                .is_some_and(|t| !t.live.discarded && t.live.audible),
+        );
+        run.check(
+            "the new Chromium page reports Now Playing before selection",
+            h.app
+                .media_session(&tab)
+                .is_some_and(|session| session.now.title == "Chromium media")
+                && h.state()
+                    .active_tab(h.window().as_str())
+                    .is_some_and(|t| t.id == front),
+        );
+        h.act(Action::CloseTabs {
+            tabs: vec![tab],
+            last_closes_window: false,
+        });
+        page::close(&front);
     }
 
     fn an_event_from_the_page_before_a_move_is_not_applied_after_it(run: &mut Run) {
@@ -503,6 +746,58 @@ mod macos {
         page::close(&tab);
     }
 
+    fn an_audible_pinned_webkit_tab_retires_when_closed(run: &mut Run) {
+        for quiet in [false, true] {
+            let h = Harness::new();
+            let tab = h.new_tab(PINNED);
+            let other = h.new_tab(SITE);
+            h.act(Action::PinTabs {
+                tabs: vec![tab.clone()],
+                pin: Some(ardia_state::model::TabPin::Row),
+            });
+            h.act(Action::ActivateTab { tab: tab.clone() });
+            h.act(Action::UpdatePage {
+                tab: tab.clone(),
+                update: ardia_state::actions::PageUpdate {
+                    audible: Some(true),
+                    ..Default::default()
+                },
+            });
+            h.pump();
+            let old_web = page::web_of(&tab);
+            let close = Action::CloseTabs {
+                tabs: vec![tab.clone()],
+                last_closes_window: false,
+            };
+            if quiet {
+                futures::executor::block_on(ardia_app::scripting::run(
+                    &h.app,
+                    ardia_app::scripting::ScriptRequest::CloseTab {
+                        tab: tab.to_string(),
+                    },
+                ))
+                .expect("script close");
+                h.pump();
+            } else {
+                h.act(close);
+            }
+            let state = h.state();
+            let listed = state.tab(tab.as_str()).expect("tab");
+            run.check(
+                if quiet {
+                    "quiet close retires an audible pinned WebKit tab and keeps it asleep"
+                } else {
+                    "close retires an audible pinned WebKit tab and keeps it asleep"
+                },
+                listed.page.kind == PageKind::Asleep
+                    && !page::has(&tab)
+                    && old_web.as_deref().is_some_and(closed),
+            );
+            drop(old_web);
+            page::close(&other);
+        }
+    }
+
     pub fn run() -> i32 {
         unsafe {
             let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
@@ -514,6 +809,13 @@ mod macos {
         };
         a_moved_tab_reopens_in_the_new_profiles_store(&mut run);
         an_unloaded_pinned_tab_closes_its_page_and_reopens_at_its_pinned_url(&mut run);
+        an_audible_pinned_webkit_tab_retires_when_closed(&mut run);
+        scripted_navigation_recovers_background_webkit_media(&mut run, SITE, false);
+        scripted_navigation_recovers_background_webkit_media(&mut run, CHROMIUM, false);
+        scripted_navigation_recovers_background_webkit_media(&mut run, SITE, true);
+        scripted_navigation_recovers_background_chromium_media(&mut run, SITE, false);
+        scripted_navigation_recovers_background_chromium_media(&mut run, CHROMIUM, false);
+        scripted_navigation_recovers_background_chromium_media(&mut run, CHROMIUM, true);
         an_event_from_the_page_before_a_move_is_not_applied_after_it(&mut run);
         a_popup_held_in_another_profiles_store_opens_fresh_in_the_tabs_store(&mut run);
         a_close_the_webkit_page_queued_before_a_switch_to_chromium_leaves_the_tab_open(&mut run);

@@ -134,7 +134,7 @@ class FilterParserTest {
             val file = java.io.File(directory.file, "list.bin")
             val original = FilterParser.parse(resource("easylist-sample.txt") + "\n" + resource("syntax-sample.txt"), "easylist")
             CompiledListFile.write(file, original, 123, 456)
-            val restored = CompiledListFile.read(file, 123, 456)!!
+            val restored = CompiledListFile.read(file, "easylist", 123, 456)!!
             assertEquals(original.convertedLines, restored.convertedLines)
             assertEquals(original.skipped, restored.skipped)
             assertEquals(original.network.map { listOf(it.key, it.host, it.pattern, it.typeMask, it.party, it.includeDomains, it.excludeDomains) },
@@ -143,10 +143,10 @@ class FilterParserTest {
                 restored.cosmetic.map { listOf(it.selector, it.isException, it.includeDomains, it.excludeDomains) })
             assertEquals(original.badfilters, restored.badfilters)
             assertEquals(original.documentAllows + original.elemhideAllows, restored.documentAllows + restored.elemhideAllows)
-            assertNull(CompiledListFile.read(file, 124, 456))
-            assertNull(CompiledListFile.read(file, 123, 457))
+            assertNull(CompiledListFile.read(file, "easylist", 124, 456))
+            assertNull(CompiledListFile.read(file, "easylist", 123, 457))
             file.writeBytes(file.readBytes().copyOf(200))
-            assertNull(CompiledListFile.read(file, 123, 456))
+            assertNull(CompiledListFile.read(file, "easylist", 123, 456))
             assertFalse(java.io.File(directory.file, "list.bin.tmp").exists())
         }
     }

@@ -409,6 +409,51 @@ fn selection_search_bar_appears_after_its_delay(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn scrolling_over_the_selection_search_bar_dismisses_it(cx: &mut TestAppContext) {
+    let (browser, tab) = web_browser(cx);
+    browser.host.set_page_selection(
+        tab,
+        Some(PageSelection {
+            text: "rust gpui".into(),
+            rect: SelectionRect {
+                x: 200.0,
+                y: 200.0,
+                width: 80.0,
+                height: 16.0,
+            },
+        }),
+    );
+    send(&browser, cx, Msg::Site(SiteMsg::SelectionChanged));
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(200));
+    cx.run_until_parked();
+    browser.redraw(cx);
+    let bar = browser.bounds(cx, "selection-bar").expect("the bar shows");
+    let tabs = browser.tab_count();
+    {
+        let mut visual = gpui::VisualTestContext::from_window(browser.handle.into(), cx);
+        for _ in 0..5 {
+            visual.simulate_event(gpui::ScrollEvent {
+                position: bar.center(),
+                delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(40.))),
+                ..Default::default()
+            });
+            visual.run_until_parked();
+        }
+    }
+    browser.redraw(cx);
+    assert!(
+        browser.bounds(cx, "selection-bar").is_none(),
+        "a scroll over the bar hides it"
+    );
+    assert!(
+        answers(&browser).contains(&SiteAnswer::DismissSelection),
+        "the app drops the page's selection too, so the bar doesn't return"
+    );
+    assert_eq!(browser.tab_count(), tabs, "the scroll doesn't search");
+}
+
+#[gpui::test]
 fn translate_rows_answer_and_open_the_language_menu(cx: &mut TestAppContext) {
     let (browser, tab) = web_browser(cx);
     browser.host.set_site_panel(

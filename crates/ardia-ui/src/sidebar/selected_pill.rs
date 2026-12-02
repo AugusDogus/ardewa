@@ -178,6 +178,45 @@ fn page_key(c: &Chrome) -> String {
     format!("{}:{profile}", c.window.id)
 }
 
+pub fn active_on_page(c: &Chrome, slot_key: &str, active: Option<&TabId>) -> bool {
+    let now = crate::sidebar::motion_clock::now();
+    let (shown, leaving, quiet) = PILLS.with(|cell| {
+        let pills = cell.borrow();
+        let Some(state) = pills.get(slot_key) else {
+            return (false, false, false);
+        };
+        let leaving = state.leaving.as_ref().is_some_and(|(_, _, at)| {
+            crate::sidebar::motion_clock::since(*at) < Duration::from_millis(EXIT_MS)
+        });
+        let selected_changed = state.selected.is_some() && state.selected.as_ref() != active;
+        let quiet = selected_changed || state.quiet_until.is_some_and(|until| now < until);
+        (state.shown.is_some(), leaving, quiet)
+    });
+    if shown || leaving {
+        return true;
+    }
+    if quiet {
+        return false;
+    }
+    let Some(active) = active else {
+        return false;
+    };
+    let handle = scroll_edge::handle(slot_key);
+    let view = handle.bounds();
+    let scale = crate::scale::current();
+    let row = listed_row(c.state, c.window.id.as_str(), active);
+    let Some(top) = list_motion::row_top(c.window.id.as_str(), &row) else {
+        return false;
+    };
+    row_away(
+        top,
+        sidebar::row_height() * scale,
+        f32::from(view.origin.y),
+        f32::from(view.bottom()),
+    )
+    .is_some()
+}
+
 pub fn selected_row_pill(c: &Chrome) -> Option<AnyElement> {
     let window_key = c.window.id.as_str().to_owned();
     let pill_key = page_key(c);

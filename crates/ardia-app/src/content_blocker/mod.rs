@@ -4,6 +4,7 @@ pub mod scripts;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -36,12 +37,18 @@ pub const MAX_HIDING_FILTER: usize = 1024;
 
 type ProfileLock = Arc<futures::lock::Mutex<()>>;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PickerDocument {
+    tab: EngineTabId,
+    browser_id: i32,
+    commits: i32,
+}
+
 #[derive(Default)]
 pub struct BlockerBook {
     extension: Option<Option<PathBuf>>,
     loaded: HashMap<EngineProfileId, String>,
-    pages: HashMap<EngineProfileId, EngineTabId>,
-    windows: HashMap<EngineProfileId, EngineWindowId>,
+    pages: HashMap<EngineProfileId, (EngineWindowId, EngineTabId)>,
     locks: HashMap<EngineProfileId, ProfileLock>,
     uses: HashMap<EngineProfileId, u64>,
     default_profile: Option<EngineProfileId>,
@@ -66,11 +73,7 @@ impl BlockerBook {
     }
 
     pub fn is_page(&self, tab: EngineTabId) -> bool {
-        self.pages.values().any(|known| *known == tab)
-    }
-
-    pub fn is_page_window(&self, window: EngineWindowId) -> bool {
-        self.windows.values().any(|known| *known == window)
+        self.pages.values().any(|(_, known)| *known == tab)
     }
 
     fn keys(&mut self) -> Arc<PickerKeys> {
@@ -79,6 +82,23 @@ impl BlockerBook {
 
     pub fn session_filters(&self, profile: &ProfileId) -> &[String] {
         self.session.get(profile).map_or(&[], Vec::as_slice)
+    }
+
+    pub(crate) fn is_busy(&self, profile: EngineProfileId) -> bool {
+        self.locks
+            .get(&profile)
+            .is_some_and(|lock| lock.try_lock().is_none())
+    }
+
+    pub(crate) fn forget_profile(&mut self, profile: EngineProfileId) {
+        self.loaded.remove(&profile);
+        self.pages.remove(&profile);
+        self.locks.remove(&profile);
+        self.uses.remove(&profile);
+        self.waiting.retain(|id| *id != profile);
+        if self.default_profile == Some(profile) {
+            self.default_profile = None;
+        }
     }
 }
 
@@ -346,17 +366,7 @@ pub fn savable_picked_selector(selector: &str) -> Option<String> {
 }
 
 pub fn delay(duration: Duration) -> oneshot::Receiver<()> {
-    let (done, wait) = oneshot::channel();
-    let spawned = std::thread::Builder::new()
-        .name("ardia-blocker-timer".into())
-        .spawn(move || {
-            std::thread::sleep(duration);
-            let _ = done.send(());
-        });
-    if spawned.is_err() {
-        log::debug!("a content blocker timer didn't start");
-    }
-    wait
+    crate::counted::sleep_under("ardia-blocker-timer", duration)
 }
 
 fn upgrade(me: &Weak<AppCoordinator>) -> Result<Arc<AppCoordinator>, String> {
@@ -436,62 +446,97 @@ impl AppCoordinator {
         }
     }
 
+    fn blocker_window(
+        &self,
+        profile: EngineProfileId,
+    ) -> Result<crate::hidden_windows::HiddenReservation, String> {
+        let engine = self.engine().ok_or("unavailable")?;
+        let mut made_error = None;
+        self.reserve_hidden(
+            profile,
+            crate::hidden_windows::Purpose::Blocker,
+            || match engine.create_window(Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 400.0,
+                height: 300.0,
+            }) {
+                Ok(window) => Some(window),
+                Err(problem) => {
+                    made_error = Some(problem.to_string());
+                    None
+                }
+            },
+            |window| {
+                engine
+                    .window_command(window, WindowCommand::SetInternal { on: true })
+                    .is_ok()
+            },
+        )
+        .ok_or_else(|| made_error.unwrap_or_else(|| "no hidden window".to_owned()))
+    }
+
     fn blocker_page(
         &self,
         profile: EngineProfileId,
         extension: &str,
+        window: EngineWindowId,
     ) -> Result<EngineTabId, String> {
         let engine = self.engine().ok_or("unavailable")?;
         let known = self.bridge.lock().blocker.pages.get(&profile).copied();
-        if let Some(tab) = known
+        if let Some((owner, tab)) = known
+            && owner == window
+            && engine
+                .tabs_for_profile(window, profile)
+                .map_err(|problem| problem.to_string())?
+                .contains(&tab)
             && engine.tab_info(tab).is_ok_and(|info| !info.closed)
         {
             return Ok(tab);
         }
-        let window = {
-            let existing = self.bridge.lock().blocker.windows.get(&profile).copied();
-            match existing.filter(|window| engine.window_info(*window).is_ok()) {
-                Some(window) => window,
-                None => {
-                    let window = engine
-                        .create_window(Rect {
-                            x: 0.0,
-                            y: 0.0,
-                            width: 400.0,
-                            height: 300.0,
-                        })
-                        .map_err(|e| e.to_string())?;
-                    let _ = engine.window_command(window, WindowCommand::SetInternal { on: true });
-                    self.bridge.lock().blocker.windows.insert(profile, window);
-                    window
-                }
-            }
-        };
-        let tab = engine
-            .open_tab(
-                window,
-                OpenTab {
-                    url: format!("{}{}", scripts::origin_of(extension), scripts::PAGE_FILE),
-                    profile,
-                    foreground: true,
-                },
-            )
-            .map_err(|e| e.to_string())?;
-        self.bridge.lock().blocker.pages.insert(profile, tab);
+        let opened = engine.open_tab(
+            window,
+            OpenTab {
+                url: format!("{}{}", scripts::origin_of(extension), scripts::PAGE_FILE),
+                profile,
+                foreground: true,
+            },
+        );
+        let tab = opened.map_err(|problem| problem.to_string())?;
+        self.hidden_tab_added(window, tab);
+        self.bridge
+            .lock()
+            .blocker
+            .pages
+            .insert(profile, (window, tab));
         Ok(tab)
     }
 
+    pub(crate) fn close_blocker_for_profile(&self, profile: EngineProfileId) {
+        self.close_blocker_page(profile);
+        self.close_blocker_window(profile);
+        self.bridge.lock().blocker.forget_profile(profile);
+    }
+
     fn close_blocker_page(&self, profile: EngineProfileId) {
+        if !self.may_close_hidden() {
+            return;
+        }
         let tab = self.bridge.lock().blocker.pages.remove(&profile);
-        if let (Some(tab), Some(engine)) = (tab, self.engine()) {
+        if let (Some((window, tab)), Some(engine)) = (tab, self.engine())
+            && engine
+                .tabs_for_profile(window, profile)
+                .is_ok_and(|tabs| tabs.contains(&tab))
+        {
             let _ = engine.tab_command(tab, TabCommand::CloseNow);
         }
     }
 
     fn close_blocker_window(&self, profile: EngineProfileId) {
-        let window = self.bridge.lock().blocker.windows.remove(&profile);
-        if let (Some(window), Some(engine)) = (window, self.engine()) {
-            let _ = engine.window_command(window, WindowCommand::Close);
+        for window in self.hidden(|book| {
+            book.windows_of(Some(profile), Some(crate::hidden_windows::Purpose::Blocker))
+        }) {
+            self.close_hidden(window);
         }
     }
 
@@ -515,7 +560,6 @@ impl AppCoordinator {
                 (unchanged, bridge.blocker.lock_for(profile))
             };
             if unchanged && let Some(_idle) = lock.try_lock() {
-                me.close_blocker_page(profile);
                 me.close_blocker_window(profile);
             }
         });
@@ -527,14 +571,34 @@ impl AppCoordinator {
         expression: String,
         loads_profile: bool,
     ) -> impl std::future::Future<Output = Result<Value, String>> + 'static {
+        self.blocker_call_with_submission(profile, expression, loads_profile, None)
+    }
+
+    fn blocker_call_with_submission(
+        &self,
+        profile: EngineProfileId,
+        expression: String,
+        loads_profile: bool,
+        submitted: Option<Arc<AtomicBool>>,
+    ) -> impl std::future::Future<Output = Result<Value, String>> + 'static {
         let me = self.weak();
         let lock = self.bridge.lock().blocker.lock_for(profile);
+        let ticket = submitted
+            .as_ref()
+            .and_then(|_| crate::request_ticket::current());
         async move {
             let _turn = lock.lock().await;
-            let deadline = Instant::now() + OP_SECONDS;
+            let deadline = upgrade(&me)?.clock_now() + OP_SECONDS;
             let mut attempts = ATTEMPTS;
+            let mut held: Option<crate::hidden_windows::HiddenReservation> = None;
             let outcome = loop {
                 let coordinator = upgrade(&me)?;
+                if let Err(problem) = crate::request_ticket::check_write(ticket.as_ref()) {
+                    break Err(problem.message);
+                }
+                if coordinator.clock_now() >= deadline {
+                    break Err("the call timed out".to_owned());
+                }
                 if !loads_profile
                     && !coordinator
                         .bridge
@@ -550,7 +614,23 @@ impl AppCoordinator {
                     Err(error) => break Err(error),
                 };
                 let origin = scripts::origin_of(&extension);
-                let tab = match coordinator.blocker_page(profile, &extension) {
+                if held
+                    .as_ref()
+                    .is_some_and(|reservation| !coordinator.hidden_window_open(reservation.window))
+                {
+                    held = None;
+                }
+                if held.is_none() {
+                    match coordinator.blocker_window(profile) {
+                        Ok(reservation) => held = Some(reservation),
+                        Err(error) => break Err(error),
+                    }
+                }
+                let window = held.as_ref().map(|reservation| reservation.window);
+                let tab = match window
+                    .ok_or_else(|| "no hidden window".to_owned())
+                    .and_then(|window| coordinator.blocker_page(profile, &extension, window))
+                {
                     Ok(tab) => tab,
                     Err(error) => break Err(error),
                 };
@@ -558,7 +638,13 @@ impl AppCoordinator {
                 let attempt = match page_loaded(&me, tab, &origin).await {
                     Ok(()) => {
                         let coordinator = upgrade(&me)?;
-                        let left = deadline.saturating_duration_since(Instant::now());
+                        if let Err(problem) = crate::request_ticket::check_write(ticket.as_ref()) {
+                            break Err(problem.message);
+                        }
+                        let left = deadline.saturating_duration_since(coordinator.clock_now());
+                        if left.is_zero() {
+                            break Err("the call timed out".to_owned());
+                        }
                         let fail_next =
                             std::mem::take(&mut coordinator.bridge.lock().blocker.fail_next)
                                 && expression != "null";
@@ -569,6 +655,9 @@ impl AppCoordinator {
                             &expression,
                         );
                         let reply = coordinator.engine().is_some().then(|| {
+                            if let Some(submitted) = &submitted {
+                                submitted.store(true, Ordering::Release);
+                            }
                             coordinator.evaluate_engine_tab(
                                 tab,
                                 &script,
@@ -599,9 +688,10 @@ impl AppCoordinator {
                             .loaded
                             .contains_key(&profile);
                         coordinator.close_blocker_page(profile);
+                        let now = coordinator.clock_now();
                         drop(coordinator);
                         if attempts > 0
-                            && Instant::now() < deadline
+                            && now < deadline
                             && loaded
                             && scripts::retriable(&error, on_own_page)
                         {
@@ -619,6 +709,7 @@ impl AppCoordinator {
                 }
                 coordinator.close_blocker_page_when_idle(profile);
             }
+            drop(held);
             outcome
         }
     }
@@ -816,69 +907,55 @@ impl AppCoordinator {
         });
     }
 
-    fn blocker_default_call(
-        &self,
-        script: &str,
-        args: &[Value],
-    ) -> Option<impl std::future::Future<Output = Result<Value, String>> + 'static> {
-        let default = self.blocker_default_profile()?;
-        Some(self.blocker_call(default, scripts::script_with(script, args), true))
-    }
-
     pub fn content_blocker_command(
         &self,
         command: ContentBlockerCommand,
     ) -> oneshot::Receiver<Result<Value, String>> {
         let (answer, reply) = oneshot::channel();
-        let (call, follow) = match &command {
+        let expression = match &command {
             ContentBlockerCommand::Refresh => {
                 self.refresh_content_blocker();
                 let _ = answer.send(Ok(Value::Null));
                 return reply;
             }
-            ContentBlockerCommand::SetEnabled(on) => (
-                self.blocker_default_call(scripts::SET_ENABLED, &[json!(on), json!(on)]),
-                true,
+            ContentBlockerCommand::SetEnabled(on) => {
+                scripts::script_with(scripts::SET_ENABLED, &[json!(on), json!(on)])
+            }
+            ContentBlockerCommand::SetListEnabled { id, enabled } => {
+                scripts::script_with(scripts::SET_LIST, &[json!(id), json!(enabled)])
+            }
+            ContentBlockerCommand::AddList(url) => {
+                scripts::script_with(scripts::ADD_LIST, &[json!(url)])
+            }
+            ContentBlockerCommand::RemoveList(id) => {
+                scripts::script_with(scripts::REMOVE_LIST, &[json!(id)])
+            }
+            ContentBlockerCommand::SetAllowed { host, allowed } => scripts::script_with(
+                scripts::SET_ALLOWED,
+                &[json!(allowed), json!(host.to_ascii_lowercase())],
             ),
-            ContentBlockerCommand::SetListEnabled { id, enabled } => (
-                self.blocker_default_call(scripts::SET_LIST, &[json!(id), json!(enabled)]),
-                true,
-            ),
-            ContentBlockerCommand::AddList(url) => (
-                self.blocker_default_call(scripts::ADD_LIST, &[json!(url)]),
-                true,
-            ),
-            ContentBlockerCommand::RemoveList(id) => (
-                self.blocker_default_call(scripts::REMOVE_LIST, &[json!(id)]),
-                true,
-            ),
-            ContentBlockerCommand::SetAllowed { host, allowed } => (
-                self.blocker_default_call(
-                    scripts::SET_ALLOWED,
-                    &[json!(allowed), json!(host.to_ascii_lowercase())],
-                ),
-                true,
-            ),
-            ContentBlockerCommand::RemoveAllowed(host) => (
-                self.blocker_default_call(
-                    scripts::REMOVE_ALLOWED,
-                    &[json!(host.to_ascii_lowercase())],
-                ),
-                true,
-            ),
+            ContentBlockerCommand::RemoveAllowed(host) => {
+                scripts::script_with(scripts::REMOVE_ALLOWED, &[json!(host.to_ascii_lowercase())])
+            }
         };
-        let Some(call) = call else {
+        let Some(default) = self.blocker_default_profile() else {
             let _ = answer.send(Err("unavailable".into()));
             return reply;
         };
+        let submitted = Arc::new(AtomicBool::new(false));
+        let call =
+            self.blocker_call_with_submission(default, expression, true, Some(submitted.clone()));
         let adds_list = matches!(command, ContentBlockerCommand::AddList(_));
         let removes_list = matches!(command, ContentBlockerCommand::RemoveList(_));
         let me = self.weak();
         self.spawn(async move {
             let result = call.await;
             note_blocker_write(adds_list, removes_list, &result);
-            if let Some(me) = me.upgrade() {
-                me.blocker_changed(follow && result.is_ok());
+            let submitted = submitted.load(Ordering::Acquire);
+            if let Some(me) = me.upgrade()
+                && (submitted || crate::request_ticket::live())
+            {
+                crate::request_ticket::under(None, || me.blocker_changed(submitted));
             }
             let _ = answer.send(result);
         });
@@ -1157,6 +1234,16 @@ impl AppCoordinator {
         });
     }
 
+    fn picker_document(&self, tab: &TabId) -> Option<PickerDocument> {
+        let tab = self.engine_tab(tab)?;
+        let info = self.engine()?.tab_info(tab).ok()?;
+        Some(PickerDocument {
+            tab,
+            browser_id: info.browser_id,
+            commits: info.committed_document_count,
+        })
+    }
+
     pub(crate) fn start_hiding_element(&self, tab: &TabId) {
         self.start_hiding_element_at(tab, None);
     }
@@ -1183,18 +1270,16 @@ impl AppCoordinator {
         if self.reader_status(tab).active {
             self.toggle_reader(tab.clone());
         }
-        let Some(engine_tab) = self.engine_tab(tab) else {
+        let Some(document) = self.picker_document(tab) else {
             return;
         };
-        let documents = self
-            .engine()
-            .and_then(|engine| engine.tab_info(engine_tab).ok())
-            .map_or(0, |info| info.committed_document_count);
         if let Some(engine) = self.engine() {
-            let _ = engine.tab_command(engine_tab, TabCommand::Focus);
+            let _ = engine.tab_command(document.tab, TabCommand::Focus);
         }
-        let armed = pick::arm();
+        let page = self.tab_views(tab).and_then(|views| views.page_view);
+        let armed = pick::arm(page);
         let Some(start) = self.picker(tab, PickerOp::Start, &menu_pick::start_args(point)) else {
+            pick::take(armed, None);
             return;
         };
         self.bridge.lock().blocker.picking.insert(tab.clone());
@@ -1206,13 +1291,10 @@ impl AppCoordinator {
                 return;
             };
             me.bridge.lock().blocker.picking.remove(&tab);
-            let same_document = me
-                .engine_tab(&tab)
-                .zip(me.engine())
-                .and_then(|(engine_tab, engine)| engine.tab_info(engine_tab).ok())
-                .is_some_and(|info| info.committed_document_count == documents);
-            let confirmed = pick::take(armed) && same_document;
-            me.finish_pick(&tab, &current, &host, result, confirmed);
+            let confirmed = pick::take(armed, result.as_ref());
+            if me.picker_document(&tab) == Some(document) {
+                me.finish_pick(&tab, &current, &host, document, result, confirmed);
+            }
         });
     }
 
@@ -1221,6 +1303,7 @@ impl AppCoordinator {
         tab: &TabId,
         before: &ardia_state::tabs::Tab,
         host: &str,
+        document: PickerDocument,
         result: Option<Value>,
         confirmed: bool,
     ) {
@@ -1236,6 +1319,14 @@ impl AppCoordinator {
             .unwrap_or(false);
         if refused {
             ardia_telemetry::counts::count("element_picks_refused");
+            if result
+                .as_ref()
+                .and_then(|r| r.get("notUnique"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                ardia_telemetry::counts::count("element_picks_not_unique");
+            }
         } else if offered.is_some() && !confirmed {
             ardia_telemetry::counts::count("element_picks_unconfirmed");
         }
@@ -1284,6 +1375,7 @@ impl AppCoordinator {
             self.spawn(async move {
                 let _ = apply.await;
                 if let Some(me) = me.upgrade()
+                    && me.picker_document(&tab) == Some(document)
                     && let Some(reply) = me.picker(&tab, PickerOp::Unhide, &[json!([picked])])
                 {
                     let _ = reply.await;
@@ -1328,16 +1420,12 @@ impl AppCoordinator {
     }
 
     pub(crate) fn note_blocker_event(&self, event: &EngineEvent) {
-        match event {
-            EngineEvent::LoadingChanged {
-                tab,
-                loading: false,
-            } => self.apply_session_hiding(*tab),
-            EngineEvent::WindowClosed { window } => {
-                let mut bridge = self.bridge.lock();
-                bridge.blocker.windows.retain(|_, known| known != window);
-            }
-            _ => {}
+        if let EngineEvent::LoadingChanged {
+            tab,
+            loading: false,
+        } = event
+        {
+            self.apply_session_hiding(*tab);
         }
     }
 
@@ -1408,6 +1496,64 @@ fn note_blocker_write(adds_list: bool, removes_list: bool, result: &Result<Value
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_loaded_profile_inherits_blocker_settings_under_an_expired_socket_ticket() {
+        use ardia_engine::mock::MockCall;
+        use ardia_engine::{BrowserEngine, MockBrowserEngine};
+        use ardia_state::{BrowserState, BrowserStore, ids::IdGen};
+
+        let engine = Arc::new(MockBrowserEngine::started());
+        engine.set_evaluator(|_, code| {
+            let value = if code.contains("whitelist: [...t.whitelist].sort()") {
+                json!({"lists": ["easylist"], "whitelist": ["news.example"]})
+            } else {
+                Value::Null
+            };
+            Ok(Some(json!({"value": value})))
+        });
+        let store = Arc::new(BrowserStore::in_memory(
+            BrowserState::default(),
+            IdGen::new(1),
+        ));
+        let app = AppCoordinator::new(store, engine.clone(), crate::CoordinatorConfig::default());
+        app.set_content_blocker_extension(Some("blocker-fixture".into()));
+        app.start();
+        app.pump();
+        let profile = futures::executor::block_on(engine.load_profile("Profile 1")).unwrap();
+        app.bridge.lock().blocker.default_settled = true;
+        let ticket = crate::request_ticket::Ticket::admitted(
+            Default::default(),
+            Duration::ZERO,
+            Arc::default(),
+        );
+        crate::request_ticket::under(Some(ticket), || {
+            app.content_blocker_profile_loaded(&ProfileId::from("work"), profile);
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            app.pump();
+            app.poll_parked();
+            let calls = engine.calls();
+            if let Some(command) = calls.iter().find_map(|call| match call {
+                MockCall::Profile(
+                    id,
+                    command @ (ProfileCommand::ReleaseNavigationHoldReady
+                    | ProfileCommand::ReleaseNavigationHold { .. }),
+                ) if *id == profile => Some(command),
+                _ => None,
+            }) {
+                assert_eq!(*command, ProfileCommand::ReleaseNavigationHoldReady);
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no blocker navigation hold was released"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
 
     #[test]
     fn state_reads_map_like_the_old_driver() {

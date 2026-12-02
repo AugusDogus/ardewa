@@ -24,6 +24,8 @@ Ardia builds on and ships third-party software under its own licenses, including
 - Sparkle (MIT)
 - Phosphor Icons (MIT, see third_party/phosphor-icons/LICENSE), https://phosphoricons.com: the Developer Mode bar's
   icons in apps/browser/assets/developer-bar
+- Google Material Icons (Apache-2.0, see LICENSE.Apache-2.0), https://github.com/google/material-design-icons:
+  the Refresh icon used for pull to refresh on Android
 - The !bang list by Kagi Search and imput (MIT, see third_party/bangs/LICENSE), from Helium's
   services.helium.imput.net/bangs.json: a snapshot in packages/core/src/bangList.ts
 - liquid-dom by Andras Prifer (MIT, see third_party/liquid-dom/LICENSE), https://github.com/AndrewPrifer/liquid-dom:
@@ -39,8 +41,8 @@ Ardia builds on and ships third-party software under its own licenses, including
   before each copy, image callbacks released on error as on load, an optional still rim key light per lens that
   never follows the pointer)
   (third_party/liquid-glass/engine.ts and dom-snapshot.ts), draw the web Liquid Glass
-  of ardia.dev's demo and of the Linux, Windows and pre-Tahoe Mac app; its glass-layer.tsx mount is adapted in
-  packages/demo/src/shims/web/liquidGlass.tsx and apps/desktop/src/shims/web/liquidGlass.tsx
+  of ardia.dev's demo and of the pre-Tahoe Mac app; its glass-layer.tsx mount is adapted in
+  packages/demo/src/shims/web/liquidGlass.tsx
 - React Native and React Native macOS (MIT)
 - Phonon 31M (Apache-2.0), copyright Gradium, https://huggingface.co/gradium/phonon-31m-en, with its voices from
   https://huggingface.co/gradium/phonon-voices (Apache-2.0), run through Gradium's ptts package (MIT or Apache-2.0),

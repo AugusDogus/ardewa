@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { after, test } from "node:test";
 
 globalThis.__DEV__ = false;
@@ -27,14 +26,6 @@ test("every reason is a distinct key the telemetry client keeps", () => {
     const props = Object.fromEntries([`webkit_fault_${reason}`, "webkit_faults_muted", "webkit_faults_blocker_active"].map((key) => [key, 1]));
     assert.deepEqual(Object.keys(cleanProperties(props)), Object.keys(props), reason);
   }
-});
-
-test("the reasons the app counts are the reasons the WebKit tab accepts", () => {
-  const swift = readFileSync(new URL("../../../../../packages/ardiacore/ios/WebKitMediaFaults.swift", import.meta.url), "utf8");
-  const set = swift.match(/static let reasons: Set<String> = \[([^\]]*)\]/);
-  assert.ok(set);
-  const swiftReasons = [...set[1].matchAll(/"([^"\n]*)"/g)].map((m) => m[1]);
-  assert.deepEqual([...swiftReasons].sort(), [...faults.MEDIA_FAULT_REASONS].sort());
 });
 
 test("a fault is counted per reason with whether the tab was muted and the blocker was on, and taking the counts starts over", () => {

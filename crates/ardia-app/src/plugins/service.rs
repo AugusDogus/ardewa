@@ -211,6 +211,21 @@ struct Call {
 }
 
 #[derive(Default)]
+struct Popovers {
+    next_generation: u64,
+    by_window: HashMap<WindowId, (u64, PluginPopover)>,
+}
+
+impl Popovers {
+    fn insert(&mut self, window: WindowId, popover: PluginPopover) -> u64 {
+        self.next_generation = self.next_generation.wrapping_add(1);
+        let token = self.next_generation;
+        self.by_window.insert(window, (token, popover));
+        token
+    }
+}
+
+#[derive(Default)]
 struct State {
     listings: BTreeMap<String, Listing>,
     records: BTreeMap<String, PluginRecord>,
@@ -220,7 +235,6 @@ struct State {
     toolbar_state: HashMap<(String, String), ToolbarUpdate>,
     side_panels: HashMap<WindowId, SidePanel>,
     retained: HashMap<WindowId, Vec<SidePanel>>,
-    popovers: HashMap<WindowId, PluginPopover>,
     command_views: HashMap<WindowId, CommandView>,
     quick_pick: Option<(QuickPickRequest, Prompt)>,
     input_box: Option<(InputBoxRequest, Prompt)>,
@@ -282,6 +296,7 @@ pub struct PluginService {
     env: Arc<dyn PluginEnv>,
     secrets: PluginSecrets,
     state: Mutex<State>,
+    popovers: Mutex<Popovers>,
     storage_ops: Mutex<()>,
     scanning: Mutex<()>,
 }
@@ -333,6 +348,15 @@ impl State {
             .filter(|n| self.active(n).is_some())
             .cloned()
             .collect()
+    }
+
+    fn can_retry_control(&self) -> bool {
+        !self.control_retried
+            && self
+                .listings
+                .keys()
+                .filter_map(|name| self.active(name))
+                .any(|manifest| manifest.permissions.control)
     }
 
     fn ready_run(&self, name: &str) -> Option<u64> {
@@ -423,6 +447,7 @@ impl PluginService {
             env,
             secrets,
             state: Mutex::new(State::default()),
+            popovers: Mutex::new(Popovers::default()),
             storage_ops: Mutex::new(()),
             scanning: Mutex::new(()),
         });
@@ -1469,15 +1494,13 @@ impl PluginService {
                 state.command_views.remove(&w);
                 closed += 1;
             }
-            let windows: Vec<WindowId> = state
-                .popovers
-                .iter()
-                .filter(|(_, p)| p.plugin == name && matches_view(&p.view))
-                .map(|(w, _)| w.clone())
-                .collect();
-            for w in windows {
-                state.popovers.remove(&w);
-                closed += 1;
+            {
+                let mut popovers = self.popovers.lock();
+                let before = popovers.by_window.len();
+                popovers
+                    .by_window
+                    .retain(|_, (_, p)| !(p.plugin == name && matches_view(&p.view)));
+                closed += before - popovers.by_window.len();
             }
             let panel_ids: Vec<(WindowId, String)> = state
                 .side_panels
@@ -3031,14 +3054,18 @@ impl PluginService {
                 return None;
             }
         };
-        if !self.send_to(name, run, &line) {
+        let admission = crate::request_ticket::admit_write();
+        if admission.is_err() || !self.send_to(name, run, &line) {
             let call = {
                 let mut state = self.state.lock();
                 state.dropped_unsent.remove(&id);
                 state.calls.remove(&id)
             };
             if let Some(call) = call {
-                (call.done)(Err(format!("Couldn't reach {name}.")));
+                (call.done)(Err(admission.err().map_or_else(
+                    || format!("Couldn't reach {name}."),
+                    |error| error.message,
+                )));
             }
             return None;
         }
@@ -3418,7 +3445,10 @@ impl PluginService {
                 .retained
                 .values_mut()
                 .for_each(|r| r.retain(|p| p.plugin != name));
-            state.popovers.retain(|_, p| p.plugin != name);
+            self.popovers
+                .lock()
+                .by_window
+                .retain(|_, (_, p)| p.plugin != name);
             state.command_views.retain(|_, v| v.plugin != name);
             patch
         };
@@ -3570,6 +3600,62 @@ pub fn sanitized_rows(result: &Value) -> Vec<ardia_state::omnibox::providers::Pr
         });
     }
     rows
+}
+
+impl PluginService {
+    pub(crate) fn popover_token(&self, window: &WindowId) -> Option<u64> {
+        self.popovers
+            .lock()
+            .by_window
+            .get(window)
+            .map(|(token, _)| *token)
+    }
+
+    pub(crate) fn close_popover_in(&self, window: &WindowId) -> bool {
+        let removed = self.popovers.lock().by_window.remove(window).is_some();
+        if removed {
+            self.env.notify();
+        }
+        removed
+    }
+
+    pub(crate) fn close_popover_if(&self, window: &WindowId, expected: u64) -> bool {
+        let removed = {
+            let mut popovers = self.popovers.lock();
+            if popovers
+                .by_window
+                .get(window)
+                .is_some_and(|(token, _)| *token == expected)
+            {
+                popovers.by_window.remove(window).is_some()
+            } else {
+                false
+            }
+        };
+        if removed {
+            self.env.notify();
+        }
+        removed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_test_popover(&self, window: WindowId) -> u64 {
+        self.popovers.lock().insert(
+            window,
+            PluginPopover {
+                plugin: "test-plugin".into(),
+                item: "test-item".into(),
+                view: "panel".into(),
+                anchor: ardia_ui::plugins::model::Anchor::default(),
+            },
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_state_locked<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _guard = self.state.lock();
+        f()
+    }
 }
 
 impl PluginHost for PluginService {
@@ -3774,13 +3860,15 @@ impl PluginHost for PluginService {
     }
 
     fn popover(&self, window: &WindowId) -> Option<PluginPopover> {
-        self.state.lock().popovers.get(window).cloned()
+        self.popovers
+            .lock()
+            .by_window
+            .get(window)
+            .map(|(_, popover)| popover.clone())
     }
 
     fn close_popover(&self, window: &WindowId) {
-        if self.state.lock().popovers.remove(window).is_some() {
-            self.env.notify();
-        }
+        let _ = self.close_popover_in(window);
     }
 
     fn toolbar_items(&self) -> Vec<ToolbarEntry> {
@@ -3829,15 +3917,17 @@ impl PluginHost for PluginService {
             return;
         }
         {
-            let mut state = self.state.lock();
-            let open = state
-                .popovers
+            let state = self.state.lock();
+            let still_active = state.active(plugin).is_some();
+            let mut popovers = self.popovers.lock();
+            let open = popovers
+                .by_window
                 .get(window)
-                .is_some_and(|p| p.plugin == plugin && p.item == item);
+                .is_some_and(|(_, p)| p.plugin == plugin && p.item == item);
             if open {
-                state.popovers.remove(window);
-            } else if let Some(view) = spec.view {
-                state.popovers.insert(
+                popovers.by_window.remove(window);
+            } else if still_active && let Some(view) = spec.view {
+                popovers.insert(
                     window.clone(),
                     PluginPopover {
                         plugin: plugin.to_owned(),
@@ -4437,8 +4527,8 @@ mod socket_methods;
 mod themes;
 mod watch;
 
-pub use hooks::{is_decide_event, is_plugin_connection};
+pub use hooks::{PLUGIN_CONNECTIONS, is_decide_event, is_plugin_connection};
 pub use socket_methods::{PLUGIN_CALL_WAIT, Serving, SocketAnswer, is_socket_method};
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests;

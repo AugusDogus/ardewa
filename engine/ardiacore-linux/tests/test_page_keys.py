@@ -41,12 +41,10 @@ class PageKeysTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(result.stdout, 'ok\n')
 
-    def test_the_event_is_the_one_the_mac_sends_and_the_shared_page_handles(self):
+    def test_the_event_is_the_one_the_shared_page_handles(self):
         core = (DESKTOP / 'ac_desktop_page_keys.h').read_text()
         self.assertIn('kCommandEvent[] = "command"', core)
         self.assertIn('kEscapeCommand[] = "escape"', core)
-        self.assertIn('[target emit:@"command" payload:@{@"command" : @"escape", @"text" : @""}];',
-                      (REPO / 'packages/ardiacore/ios/ArdiaWindowController.mm').read_text())
         self.assertIn('onCommand: "command"', (REPO / 'packages/ardiacore/src/pageEvents.ts').read_text())
         self.assertIn('else if (command === "escape") escapePressed(tabId, "page");',
                       (REPO / 'apps/browser/src/components/window/TabWebView.tsx').read_text())

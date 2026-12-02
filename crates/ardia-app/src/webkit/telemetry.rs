@@ -37,6 +37,7 @@ pub const WEBKIT_COUNTS: &[(&str, &str)] = &[
     ("workerClick", "webkit_worker_clicks"),
     ("translation", "webkit_translations"),
     ("siteSettingApplied", "webkit_site_settings_applied"),
+    ("filePanel", "webkit_file_panels"),
     ("uploadFiltered", "webkit_uploads_filtered"),
     ("screenShareRequest", "webkit_screen_share_requests"),
     ("screenShareAllowed", "webkit_screen_share_allowed"),
@@ -561,6 +562,68 @@ pub fn media_fault_reasons() -> Vec<String> {
         out.push(reason.to_owned());
     }
     out
+}
+
+#[derive(Debug, Default)]
+pub struct SessionFaults {
+    reasons: BTreeMap<String, u64>,
+    sites: BTreeMap<&'static str, u64>,
+    muted: u64,
+    blocker_active: u64,
+}
+
+impl SessionFaults {
+    pub fn note(&mut self, reason: &str, site: &'static str, muted: bool, blocker_active: bool) {
+        *self.reasons.entry(reason.to_owned()).or_default() += 1;
+        *self.sites.entry(site).or_default() += 1;
+        self.muted += u64::from(muted);
+        self.blocker_active += u64::from(blocker_active);
+    }
+
+    pub fn line(&self) -> String {
+        if self.reasons.is_empty() {
+            return "WebKit media faults this session: none".to_owned();
+        }
+        let listed = |counts: Vec<(String, u64)>| {
+            counts
+                .into_iter()
+                .map(|(name, count)| format!("{name} {count}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let mut parts = vec![
+            listed(self.reasons.iter().map(|(r, n)| (r.clone(), *n)).collect()),
+            format!(
+                "sites: {}",
+                listed(
+                    self.sites
+                        .iter()
+                        .map(|(s, n)| ((*s).to_owned(), *n))
+                        .collect()
+                )
+            ),
+        ];
+        if self.muted > 0 {
+            parts.push(format!("muted {}", self.muted));
+        }
+        if self.blocker_active > 0 {
+            parts.push(format!("blocker on {}", self.blocker_active));
+        }
+        format!("WebKit media faults this session: {}", parts.join("; "))
+    }
+}
+
+pub fn media_fault_site(origin: &str) -> Option<&'static str> {
+    let rest = origin.strip_prefix("https://")?;
+    let host = rest.split([':', '/']).next()?.to_ascii_lowercase();
+    ardia_state::engines::PROTECTED_VIDEO_SITES
+        .iter()
+        .copied()
+        .find(|site| host == *site || host.ends_with(&format!(".{site}")))
+}
+
+pub fn known_media_fault(reason: &str) -> bool {
+    media_fault_reasons().iter().any(|known| known == reason)
 }
 
 pub fn note_webkit_media_fault(reason: &str, muted: bool, blocker_active: bool) {

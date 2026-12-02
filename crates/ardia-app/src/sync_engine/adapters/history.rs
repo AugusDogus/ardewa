@@ -185,6 +185,10 @@ impl Adapter for HistoryAdapter {
         }))
     }
 
+    fn apply_waits(&self) -> bool {
+        !data_engine::profile_open(&self.cx, &self.profile)
+    }
+
     fn apply(
         &mut self,
         visible: &IndexMap<String, Value>,
@@ -564,6 +568,63 @@ mod tests {
                 .unwrap()
                 .get("https://b.com/")
                 .is_some()
+        );
+        assert!(sa.base.get("h:https://b.com/").is_some());
+    }
+
+    #[test]
+    fn history_for_a_profile_the_engine_hasnt_opened_waits_untried_and_lands_once_it_opens() {
+        let now = ardia_state::store::now_ms();
+        let transport = MemoryTransport::default();
+        let (a, engine_a) = fake::context(
+            state_with(vec![entry("https://a.com/", "A", &[now - 100])]),
+            "AAAA",
+        );
+        let (b, _) = fake::context(
+            state_with(vec![entry("https://b.com/", "B", &[now - 40])]),
+            "BBBB",
+        );
+        let profile = ProfileId::default_profile();
+        let mut sa = ScopeState {
+            joined: true,
+            ..ScopeState::default()
+        };
+        let mut sb = ScopeState {
+            joined: true,
+            ..ScopeState::default()
+        };
+        let cycle = |cx: &CycleContext, scope: &mut ScopeState, device: &str| {
+            run_cycle(
+                &transport,
+                "p:x",
+                scope,
+                device,
+                vec![adapter(cx, &profile)],
+            )
+        };
+        cycle(&a, &mut sa, "AAAA");
+        cycle(&b, &mut sb, "BBBB");
+        engine_a.closed.lock().push(profile.clone());
+        engine_a.calls.lock().clear();
+        for _ in 0..3 {
+            cycle(&a, &mut sa, "AAAA");
+        }
+        assert!(
+            !engine_a.names().iter().any(|name| name == "ac_history_add"),
+            "nothing is written into a profile the engine hasn't opened"
+        );
+        assert!(sa.unapplied.iter().any(|key| key == "h:https://b.com/"));
+        assert!(sa.base.get("h:https://b.com/").is_none());
+        engine_a.closed.lock().clear();
+        cycle(&a, &mut sa, "AAAA");
+        assert!(
+            a.host
+                .state()
+                .history_of(&profile)
+                .unwrap()
+                .get("https://b.com/")
+                .is_some(),
+            "the waiting visit lands once the profile opens"
         );
         assert!(sa.base.get("h:https://b.com/").is_some());
     }

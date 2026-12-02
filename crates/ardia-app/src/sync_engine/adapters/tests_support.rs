@@ -22,7 +22,19 @@ impl MemoryTransport {
         format!("F{:025}", *next)
     }
 
+    pub fn copy(&self) -> MemoryTransport {
+        MemoryTransport {
+            files: Mutex::new(self.files.lock().clone()),
+            next: Mutex::new(*self.next.lock()),
+            injected: Mutex::new(*self.injected.lock()),
+        }
+    }
+
     pub fn inject(&self, scope: &str, device: &str, ops: Vec<(&str, Value)>) {
+        self.inject_at(scope, device, ardia_state::store::now_ms(), ops);
+    }
+
+    pub fn inject_at(&self, scope: &str, device: &str, at: i64, ops: Vec<(&str, Value)>) {
         let seq = {
             let mut injected = self.injected.lock();
             *injected += 1;
@@ -33,16 +45,12 @@ impl MemoryTransport {
             kind: "log".into(),
             device: device.to_owned(),
             seq,
-            at: ardia_state::store::now_ms(),
+            at,
             ops: ops
                 .into_iter()
                 .map(|(k, v)| Op {
                     k: k.to_owned(),
-                    h: ardia_state::sync_engine::format_hlc(
-                        ardia_state::store::now_ms(),
-                        0,
-                        device,
-                    ),
+                    h: ardia_state::sync_engine::format_hlc(at, 0, device),
                     v,
                 })
                 .collect(),

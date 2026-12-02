@@ -361,17 +361,7 @@ async fn open_world(
 }
 
 pub fn sleep(duration: Duration) -> oneshot::Receiver<()> {
-    let (done, wait) = oneshot::channel();
-    let started = std::thread::Builder::new()
-        .name("ardia-translate-timer".into())
-        .spawn(move || {
-            std::thread::sleep(duration);
-            let _ = done.send(());
-        });
-    if let Err(problem) = started {
-        log::debug!("a translation timer didn't start: {problem}");
-    }
-    wait
+    crate::counted::sleep_under("translate", duration)
 }
 
 pub fn error_text(error: &str) -> String {

@@ -1,6 +1,10 @@
 use std::collections::{HashMap, HashSet};
 
+use ardia_state::model::PageKind;
+use ardia_state::tabs::Tab;
 use ardia_state::{BrowserState, ProfileId, TabId, WindowId};
+
+use crate::host_data::MediaCapture;
 use serde_json::Value;
 
 pub const SKIP_SECONDS: f64 = 15.0;
@@ -108,6 +112,15 @@ impl NowPlaying {
         self.duration.is_none()
     }
 
+    fn has_action(&self, action: &str) -> bool {
+        self.actions.iter().any(|a| a == action)
+    }
+
+    pub fn is_call(&self, capture: MediaCapture) -> bool {
+        CALL_ACTIONS.iter().any(|action| self.has_action(action))
+            || (self.is_live() && (capture.camera || capture.microphone))
+    }
+
     pub fn position_at(&self, now_ms: f64) -> f64 {
         let elapsed = if self.is_playing() {
             (now_ms - self.timestamp) / 1000.0 * if self.rate == 0.0 { 1.0 } else { self.rate }
@@ -127,6 +140,8 @@ impl NowPlaying {
         }
     }
 }
+
+const CALL_ACTIONS: [&str; 3] = ["togglemicrophone", "togglecamera", "hangup"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TransportIcons {
@@ -376,8 +391,12 @@ pub fn is_tab_shown(state: &BrowserState, tab: &TabId, profile: Option<&ProfileI
             .is_some_and(|split| split.contains(tab.as_str()))
 }
 
+pub fn can_report_media(tab: &Tab) -> bool {
+    !matches!(tab.page.kind, PageKind::Asleep | PageKind::Frozen { .. }) && !tab.live.discarded
+}
+
 fn is_hidden_player_tab(state: &BrowserState, tab: &TabId) -> bool {
-    let Some(t) = state.tab(tab.as_str()) else {
+    let Some(t) = state.tab(tab.as_str()).filter(|t| can_report_media(t)) else {
         return false;
     };
     let Some(w) = state.window(t.window_id.as_str()) else {
@@ -393,7 +412,9 @@ fn is_hidden_player_tab(state: &BrowserState, tab: &TabId) -> bool {
 
 fn pinned_with_media_controls(state: &BrowserState, tab: &TabId) -> bool {
     state.settings.sidebar_media_controls
-        && state.tab(tab.as_str()).is_some_and(|t| t.pin.is_some())
+        && state
+            .tab(tab.as_str())
+            .is_some_and(|t| t.pin.is_some() && can_report_media(t))
 }
 
 fn mini_player_candidate(session: &Session) -> bool {
@@ -403,6 +424,18 @@ fn mini_player_candidate(session: &Session) -> bool {
 }
 
 impl MediaBook {
+    pub fn forget(&mut self, tab: &TabId) -> bool {
+        let had_session = self.sessions.remove(tab).is_some();
+        self.dismissed.remove(tab);
+        self.left_paused.remove(tab);
+        self.pip_open.remove(tab);
+        self.hidden_before.remove(tab);
+        self.own_players.retain(|_, picked| picked != tab);
+        self.shared_players
+            .retain(|_, picked| picked.as_ref() != Some(tab));
+        had_session
+    }
+
     pub fn session(&self, tab: &TabId) -> Option<&Session> {
         self.sessions.get(tab)
     }
@@ -687,6 +720,51 @@ mod tests {
             "controllable": controllable,
         }))
         .unwrap()
+    }
+
+    fn live(actions: &[&str]) -> NowPlaying {
+        NowPlaying::sanitized(&json!({
+            "title": "Meet - abc-defg-hij",
+            "playbackState": "playing",
+            "duration": null,
+            "hasVideo": true,
+            "actions": actions,
+            "controllable": true,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_call_is_told_from_playback_by_call_actions_or_a_camera_or_microphone() {
+        let none = MediaCapture::default();
+        let mic = MediaCapture {
+            microphone: true,
+            ..MediaCapture::default()
+        };
+        let screen = MediaCapture {
+            screen: true,
+            ..MediaCapture::default()
+        };
+        assert!(
+            live(&["togglemicrophone", "togglecamera", "hangup"]).is_call(none),
+            "a page with Media Session call actions is a call"
+        );
+        assert!(
+            live(&[]).is_call(mic),
+            "a live session in a tab using the microphone is a call"
+        );
+        assert!(
+            !live(&["play", "pause"]).is_call(none),
+            "a live stream keeps its playback controls"
+        );
+        assert!(
+            !live(&["play", "pause"]).is_call(screen),
+            "sharing the screen alone doesn't make a live stream a call"
+        );
+        assert!(
+            !report("playing", true).is_call(mic),
+            "a video with a length is never a call"
+        );
     }
 
     #[test]

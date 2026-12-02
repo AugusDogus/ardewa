@@ -5,7 +5,8 @@ import { dataGroups, dataIdOf, sharingProfiles } from "../profiles/profiles";
 import { isRegularWindow } from "../windows/small";
 import { writingFromSync } from "./syncWrites";
 import { noteTopAppsSharing, sharingStartedBySync } from "../telemetry/topAppsSharing";
-import { conform, pinnedGroupsOf, pinsMayDiffer, profilesOf, sectionOf, tileSig, union, type Item, type Section } from "./pinMirror";
+import { conform, pinnedGroupsOf, pinsMayDiffer, profilesOf, sectionOf, union, type Item, type Section } from "./pinMirror";
+import { isTopAppItem, tilesSig, topAppItems, withTileChanges } from "./tileMirror";
 
 type Sharing = Pick<BrowserState, "profiles">;
 type Circles = Pick<BrowserState, "profiles" | "profileOrder">;
@@ -54,8 +55,7 @@ export function sharingChanged(s: Circles, prev: Circles): boolean {
   return circlesKey(s) !== circlesKey(prev);
 }
 
-const topAppItems = (x: Section) => x.items.filter((i) => !i.group && isTopApp(i.tab));
-const topAppSig = (x: Section) => topAppItems(x).map((i) => tileSig(i.tab)).join("\n");
+const topAppSig = (x: Section) => tilesSig(topAppItems(x));
 
 type ParkedPin = ParkedPins["tabs"][number];
 const isParkedTile = (p: ParkedPin) => !p.groupId && !isPinnedRow(p);
@@ -86,46 +86,6 @@ function withParkedTiles(s: BrowserState, profileId: string, tiles: Item[]): Bro
 
 type Member = { window: string | null; profileId: string };
 
-const keyOf = (i: Item) => pinKeyOf(i.tab);
-
-const EDITABLE = ["pinnedUrl", "customTitle", "customIcon", "tileLetters", "reopenAtPinnedUrl", "pin"] as const;
-const sameField = (a: unknown, b: unknown) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
-
-function withChange(target: Item[], before: Item[], after: Item[], blocked: Set<string>): Item[] {
-  const beforeOf = new Map(before.map((i) => [keyOf(i), i]));
-  const afterKeys = new Set(after.map(keyOf));
-  const held = new Set(target.map(keyOf));
-  const reentering = new Set(after.map(keyOf).filter((k) => !beforeOf.has(k) && held.has(k) && !blocked.has(k)));
-  const out = target
-    .filter((i) => afterKeys.has(keyOf(i)) || !beforeOf.has(keyOf(i)))
-    .map((i) => {
-      const now = after.find((a) => keyOf(a) === keyOf(i));
-      if (!now || blocked.has(keyOf(i))) return i;
-      if (reentering.has(keyOf(i))) return { ...i, tab: { ...i.tab, pin: now.tab.pin } };
-      const was = beforeOf.get(keyOf(i));
-      if (!was) return i;
-      const edited = EDITABLE.filter((f) => !sameField(was.tab[f], now.tab[f]));
-      return edited.length ? { ...i, tab: { ...i.tab, ...Object.fromEntries(edited.map((f) => [f, now.tab[f]])) } } : i;
-    });
-  const shared = (keys: string[]) => keys.filter((k) => (beforeOf.has(k) && afterKeys.has(k)) || reentering.has(k));
-  const sourceOrder = shared(after.map(keyOf));
-  if (reentering.size || shared(before.map(keyOf)).join("\n") !== sourceOrder.join("\n")) {
-    const inOut = new Set(out.map(keyOf));
-    const order = sourceOrder.filter((k) => inOut.has(k));
-    const slots = out.map((i, n) => (order.includes(keyOf(i)) ? n : -1)).filter((n) => n >= 0);
-    const byKey = new Map(out.map((i) => [keyOf(i), i]));
-    slots.forEach((slot, n) => (out[slot] = byKey.get(order[n]!)!));
-  }
-  after.forEach((item, n) => {
-    const key = keyOf(item);
-    if (beforeOf.has(key) || blocked.has(key) || out.some((i) => keyOf(i) === key)) return;
-    let anchor = -1;
-    for (let m = n - 1; m >= 0 && anchor < 0; m--) anchor = out.findIndex((i) => keyOf(i) === keyOf(after[m]!));
-    out.splice(anchor + 1, 0, item);
-  });
-  return out;
-}
-
 const shownAnywhere = (s: BrowserState, p: string) => Object.values(s.windows).some((w) => isRegularWindow(w) && profilesOf(s, w).has(p));
 
 function keepEmptiedParks(s: BrowserState, prev: BrowserState, circles: string[][]): BrowserState | null {
@@ -135,7 +95,7 @@ function keepEmptiedParks(s: BrowserState, prev: BrowserState, circles: string[]
   return { ...s, parkedPins: { ...s.parkedPins, ...Object.fromEntries(emptied.map((p) => [p, { tabs: [], groups: [] }])) } };
 }
 
-export function mirrorTopApps(s: BrowserState, prev: BrowserState): BrowserState | null {
+export function mirrorTopApps(s: BrowserState, prev: BrowserState, authored: BrowserState = s): BrowserState | null {
   const key = circlesKey(s);
   const recorded = key !== s.topAppsMerged ? { ...s, topAppsMerged: key } : s;
   const onlyRecorded = recorded === s ? null : recorded;
@@ -149,6 +109,7 @@ export function mirrorTopApps(s: BrowserState, prev: BrowserState): BrowserState
   if (!joining.size && !pinsMayDiffer(s, prev) && s.parkedPins === prev.parkedPins) return onlyRecorded;
   const order = [...new Set([...s.ui.focusOrder, ...s.windowOrder])].filter((id) => isRegularWindow(s.windows[id]));
   const prevGroups = pinnedGroupsOf(prev);
+  const authoredGroups = pinnedGroupsOf(authored);
   const hadPlace = (p: string) => shownAnywhere(prev, p);
   let next: BrowserState = kept ?? recorded;
   const copiedProfiles = new Set<string>();
@@ -177,34 +138,31 @@ export function mirrorTopApps(s: BrowserState, prev: BrowserState): BrowserState
     const sections = members.map(sectionNow);
     const sigs = sections.map(topAppSig);
     if (new Set(sigs).size === 1) continue;
-    const sectionBefore = ({ window: w, profileId: p }: Member): Section => {
+    const beforeSections = members.map(({ window: w, profileId: p }) => {
       const before = w ? prev.windows[w] : undefined;
-      return isRegularWindow(before) && profilesOf(prev, before).has(p) ? sectionOf(prev, before, p, prevGroups) : parkedSection(prev, p);
-    };
-    const wasParked = (p: string) => (!hadPlace(p) && prev.parkedPins[p] ? topAppSig(parkedSection(prev, p)) : null);
-    const was = ({ window: w, profileId: p }: Member) => {
-      if (!w) return hadPlace(p) || !prev.parkedPins[p] ? null : topAppSig(parkedSection(prev, p));
-      const before = prev.windows[w];
-      return isRegularWindow(before) && profilesOf(prev, before).has(p) ? topAppSig(sectionOf(prev, before, p, prevGroups)) : wasParked(p);
-    };
-    const source = turnedOn
-      ? -1
-      : members.findIndex((m, i) => {
-          const before = was(m);
-          return before !== null && before !== sigs[i];
-        });
-    const old = members.map((m, i) => (was(m) === null ? null : i)).filter((i): i is number => i !== null);
+      if (isRegularWindow(before) && profilesOf(prev, before).has(p)) return sectionOf(prev, before, p, prevGroups);
+      return !hadPlace(p) && prev.parkedPins[p] ? parkedSection(prev, p) : null;
+    });
+    const old = beforeSections.flatMap((section, i) => section ? [i] : []);
+    const edits = turnedOn ? [] : old.flatMap((i) => {
+      const { window: w, profileId: p } = members[i]!;
+      const before = topAppItems(beforeSections[i]!);
+      const after = topAppItems(w ? sectionOf(authored, authored.windows[w]!, p, authoredGroups) : parkedSection(authored, p));
+      if (tilesSig(before) === tilesSig(after)) return [];
+      const present = new Set(after.map(({ tab }) => pinKeyOf(tab)));
+      return [{ i, before, after, removed: before.some(({ tab }) => !present.has(pinKeyOf(tab))) }];
+    });
+    const edit = edits.find(({ removed }) => removed) ?? edits[0];
+    const source = edit?.i ?? -1;
     const receives = (i: number) => source >= 0 || turnedOn || (old.length > 0 && !old.includes(i));
     const merged = source >= 0 ? [] : topAppItems(union((old.length ? old : members.map((_, i) => i)).map((i) => ({ ...sections[i]!, items: topAppItems(sections[i]!) }))));
-    const before = source >= 0 ? topAppItems(sectionBefore(members[source]!)) : [];
-    const after = source >= 0 ? topAppItems(sections[source]!) : [];
     members.forEach(({ window: w, profileId: p }, i) => {
       if (i === source || !receives(i)) return;
-      const blocked = new Set(sections[i]!.items.filter((x) => x.group || !isTopApp(x.tab)).map((x) => pinKeyOf(x.tab)));
+      const blocked = new Set(sections[i]!.items.filter((x) => !isTopAppItem(x)).map((x) => pinKeyOf(x.tab)));
       if (!w) for (const e of next.parkedPins[p]?.tabs ?? []) if (!isParkedTile(e)) blocked.add(e.id);
       const own = topAppItems(sections[i]!);
-      const tiles = source >= 0 ? withChange(own, before, after, blocked) : merged.filter((x) => !blocked.has(pinKeyOf(x.tab)));
-      if (tiles.map((x) => tileSig(x.tab)).join("\n") === sigs[i]) return;
+      const tiles = edit ? withTileChanges(own, edit.before, edit.after, blocked, "keepDetails") : merged.filter((x) => !blocked.has(pinKeyOf(x.tab)));
+      if (tilesSig(tiles) === sigs[i]) return;
       if (!w) {
         next = withParkedTiles(next, p, tiles);
         copied(circle, p, own, tiles);
@@ -212,7 +170,7 @@ export function mirrorTopApps(s: BrowserState, prev: BrowserState): BrowserState
       }
       if (!next.windows[w]) return;
       const section = sectionOf(next, next.windows[w]!, p, pinnedGroupsOf(next));
-      next = conform(next, w, p, { ...section, items: [...section.items.filter((x) => x.group || !isTopApp(x.tab)), ...tiles] });
+      next = conform(next, w, p, { ...section, items: [...section.items.filter((x) => !isTopAppItem(x)), ...tiles] });
       copied(circle, p, own, tiles);
     });
   }

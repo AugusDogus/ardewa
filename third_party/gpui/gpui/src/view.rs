@@ -550,7 +550,8 @@ fn prepaint_view(
         }
 
         let global_id = global_id.unwrap();
-        if let Some(enclosing) = window.cached_view_stack.last_mut() {
+        let caching_disabled = window.is_view_caching_disabled();
+        if !caching_disabled && let Some(enclosing) = window.cached_view_stack.last_mut() {
             enclosing.push(global_id.clone());
         }
         window.with_element_state::<ViewElementState, _>(global_id, |element_state, window| {
@@ -564,6 +565,7 @@ fn prepaint_view(
             // and the view keeps using its cache.
             let rendered = window.rendered_frame.generation;
             if let Some(mut element_state) = element_state
+                && !caching_disabled
                 && !element_state.stale
                 && rendered != NEVER_DRAWN
                 && element_state.prepainted_in == rendered
@@ -638,7 +640,7 @@ fn prepaint_view(
                         rem_size,
                     },
                     rem_dependent,
-                    stale: false,
+                    stale: caching_disabled,
                     nested_views,
                     prepainted_in: window.next_frame.generation,
                     painted_in: NEVER_DRAWN,
@@ -743,11 +745,26 @@ fn paint_view(
 ) {
     window.with_rendered_view(entity_id, |window| {
         let caching_disabled = window.is_inspector_picking(cx);
+        let capturing = window.is_view_caching_disabled();
         if cached && !caching_disabled {
             window.with_element_state::<ViewElementState, _>(
                 global_id.unwrap(),
                 |element_state, window| {
                     let mut element_state = element_state.unwrap();
+
+                    if capturing {
+                        if let Some(element) = element {
+                            let refreshing = mem::replace(&mut window.refreshing, true);
+                            let ((), accessed_entities) =
+                                cx.detect_accessed_entities(|cx| element.paint(window, cx));
+                            element_state.accessed_entities.extend(accessed_entities);
+                            window.refreshing = refreshing;
+                        } else {
+                            window.reuse_paint(element_state.paint_range.clone());
+                        }
+                        element_state.stale = true;
+                        return ((), element_state);
+                    }
 
                     let paint_start = window.paint_index();
                     let opacity = window.element_opacity();

@@ -86,6 +86,7 @@ pub struct Sorted {
 #[derive(Clone, Debug, PartialEq)]
 pub struct SortPlan {
     pub order: Vec<TabId>,
+    pub moved: Vec<TabId>,
     pub sorted: Sorted,
 }
 
@@ -206,17 +207,25 @@ fn sorted_slots(
         .collect()
 }
 
-fn tab_order(
+fn tab_arrangement(
     state: &BrowserState,
     window: &WindowId,
     entries: &[Entry],
     slots: &[usize],
-) -> Vec<TabId> {
-    slots
-        .iter()
-        .filter_map(|at| entries.get(*at))
-        .flat_map(|entry| in_window_order(state, window, entry.tab_ids()))
-        .collect()
+) -> (Vec<TabId>, Vec<TabId>) {
+    let mut order = Vec::new();
+    let mut moved = Vec::new();
+    for (at, from) in slots.iter().copied().enumerate() {
+        let Some(entry) = entries.get(from) else {
+            continue;
+        };
+        let tabs = in_window_order(state, window, entry.tab_ids());
+        if at != from && sorts(entry) {
+            moved.extend(tabs.iter().cloned());
+        }
+        order.extend(tabs);
+    }
+    (order, moved)
 }
 
 pub fn sortable_count(state: &BrowserState, target: &SortTarget) -> usize {
@@ -239,8 +248,10 @@ pub fn sort_plan(state: &BrowserState, target: &SortTarget, key: SortKey) -> Opt
         .filter(|e| sorts(e))
         .map(|e| e.tab_ids().len())
         .sum();
+    let (order, moved) = tab_arrangement(state, &target.window, &entries, &slots);
     Some(SortPlan {
-        order: tab_order(state, &target.window, &entries, &slots),
+        order,
+        moved,
         sorted: Sorted {
             target: target.clone(),
             before,
@@ -254,7 +265,7 @@ pub fn can_sort(state: &BrowserState, target: &SortTarget, key: SortKey) -> bool
     sort_plan(state, target, key).is_some()
 }
 
-pub fn undo_order(state: &BrowserState, sorted: &Sorted) -> Option<Vec<TabId>> {
+fn undo_arrangement(state: &BrowserState, sorted: &Sorted) -> Option<(Vec<TabId>, Vec<TabId>)> {
     let entries = entries_of(state, &sorted.target)?;
     let now: Vec<String> = entries.iter().map(entry_key).collect();
     let live: HashSet<&String> = now.iter().collect();
@@ -277,11 +288,16 @@ pub fn undo_order(state: &BrowserState, sorted: &Sorted) -> Option<Vec<TabId>> {
             now.iter().position(|e| e == wanted).unwrap_or(0)
         })
         .collect();
-    Some(tab_order(state, &sorted.target.window, &entries, &slots))
+    Some(tab_arrangement(
+        state,
+        &sorted.target.window,
+        &entries,
+        &slots,
+    ))
 }
 
 pub fn can_undo_sort(state: &BrowserState, sorted: &Sorted) -> bool {
-    undo_order(state, sorted).is_some()
+    undo_arrangement(state, sorted).is_some()
 }
 
 fn remember(sorted: Sorted) -> u64 {
@@ -324,6 +340,7 @@ pub fn sort_messages(state: &BrowserState, target: &SortTarget, key: SortKey) ->
         Msg::Store(Action::ArrangeTabs {
             window: target.window.clone(),
             tabs: plan.order,
+            moved: plan.moved,
         }),
         Msg::Store(Action::PushToast {
             window: target.window.clone(),
@@ -343,10 +360,11 @@ pub fn undo_messages(state: &BrowserState, arg: &str) -> Vec<Msg> {
     let Some(sorted) = arg.parse::<u64>().ok().and_then(recalled) else {
         return Vec::new();
     };
-    match undo_order(state, &sorted) {
-        Some(order) => vec![Msg::Store(Action::ArrangeTabs {
+    match undo_arrangement(state, &sorted) {
+        Some((order, moved)) => vec![Msg::Store(Action::ArrangeTabs {
             window: sorted.target.window.clone(),
             tabs: order,
+            moved,
         })],
         None => Vec::new(),
     }
@@ -538,6 +556,7 @@ mod tests {
             .dispatch(Action::ArrangeTabs {
                 window: window.clone(),
                 tabs: plan.order,
+                moved: plan.moved,
             })
             .expect("sorted");
         assert!(can_undo_sort(&store.snapshot(), &sorted));
@@ -545,6 +564,7 @@ mod tests {
             .dispatch(Action::ArrangeTabs {
                 window,
                 tabs: vec![ids[2].clone(), ids[1].clone(), ids[0].clone()],
+                moved: vec![ids[2].clone(), ids[0].clone()],
             })
             .expect("moved");
         assert!(!can_undo_sort(&store.snapshot(), &sorted));
@@ -601,6 +621,97 @@ mod tests {
             group_command(&format!("title:{group_id}"), &window),
             Some((inner, SortKey::Title))
         );
+    }
+
+    #[test]
+    fn sorting_past_a_fixed_nested_group_keeps_its_stale_rows_from_overwriting_top_apps() {
+        use std::sync::Arc;
+
+        let (store, main, tabs) = store_with(&[
+            ("https://zulu.test/", "Zulu"),
+            ("https://mail.test/", "Mail"),
+            ("https://memo.test/", "Memo"),
+            ("https://alpha.test/", "Alpha"),
+        ]);
+        let parent = store
+            .dispatch(Action::GroupTabs {
+                tabs: tabs.clone(),
+                name: "Parent".into(),
+                pinned: true,
+            })
+            .unwrap()
+            .group
+            .unwrap();
+        store
+            .dispatch(Action::GroupTabs {
+                tabs: tabs[1..3].to_vec(),
+                name: "Nested".into(),
+                pinned: true,
+            })
+            .unwrap();
+        let other = store
+            .dispatch(Action::OpenWindow {
+                kind: WindowKind::Main,
+                profile: None,
+                url: None,
+                frame: None,
+            })
+            .unwrap()
+            .window
+            .unwrap();
+        store
+            .dispatch(Action::FocusWindow {
+                window: main.clone(),
+            })
+            .unwrap();
+        let mut state = store.snapshot().as_ref().clone();
+        let mail = state.tabs[&tabs[1]].pin_key().to_owned();
+        let replica = state.windows[&other]
+            .tab_ids
+            .iter()
+            .find(|id| state.tabs[*id].pin_key() == mail)
+            .unwrap()
+            .clone();
+        for g in Arc::make_mut(&mut state.groups).values_mut() {
+            if g.window_id == other && g.tab_ids.contains(&replica) {
+                Arc::make_mut(g).tab_ids.retain(|id| id != &replica);
+            }
+        }
+        Arc::make_mut(Arc::make_mut(&mut state.tabs).get_mut(&replica).unwrap()).pin =
+            Some(ardia_state::model::TabPin::TILE);
+
+        let target = SortTarget::group(&main, &parent);
+        let plan = sort_plan(&state, &target, SortKey::Site).unwrap();
+        assert_eq!(
+            plan.order,
+            [
+                tabs[3].clone(),
+                tabs[1].clone(),
+                tabs[2].clone(),
+                tabs[0].clone()
+            ]
+        );
+        assert_eq!(plan.moved, [tabs[3].clone(), tabs[0].clone()]);
+        let ids = IdGen::with_launch("sort-fixed");
+        let Some(Msg::Store(sort)) = sort_messages(&state, &target, SortKey::Site)
+            .into_iter()
+            .next()
+        else {
+            panic!("expected a sort");
+        };
+        let (state, _) = state.reduce(sort, 100, &ids).unwrap();
+        let (_, undo_moved) = undo_arrangement(&state, &plan.sorted).unwrap();
+        assert_eq!(undo_moved, [tabs[0].clone(), tabs[3].clone()]);
+        for window in [&main, &other] {
+            assert!(state.windows[window].tab_ids.iter().any(|id| {
+                let tab = &state.tabs[id];
+                tab.pin_key() == mail
+                    && tab
+                        .pin
+                        .as_ref()
+                        .is_some_and(ardia_state::model::TabPin::is_tile)
+            }));
+        }
     }
 
     #[test]

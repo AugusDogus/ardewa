@@ -10,6 +10,7 @@ pub struct PageUpdate {
     pub can_go_back: Option<bool>,
     pub can_go_forward: Option<bool>,
     pub audible: Option<bool>,
+    pub discarded: Option<bool>,
     pub theme_color: Option<Option<RgbaColor>>,
     pub icon_theme: Option<Option<IconTheme>>,
     pub security: Option<SecurityState>,
@@ -170,6 +171,10 @@ pub enum Action {
         tab: TabId,
         pin: Option<TabPin>,
     },
+    DropPinnedRows {
+        tabs: Vec<TabId>,
+        before: Option<TabId>,
+    },
     PinTabs {
         tabs: Vec<TabId>,
         pin: Option<TabPin>,
@@ -277,6 +282,7 @@ pub enum Action {
     ArrangeTabs {
         window: WindowId,
         tabs: Vec<TabId>,
+        moved: Vec<TabId>,
     },
     CleanUpTabs {
         tabs: Vec<TabId>,

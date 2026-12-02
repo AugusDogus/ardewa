@@ -303,6 +303,10 @@ pub fn shared_sections_for(
     sections
 }
 
+pub(super) fn has_sidebar_row(state: &BrowserState, tab: &Tab) -> bool {
+    !tab.live.peek && !state.hidden_empty_card(tab) && (tab.live_item.is_none() || tab.is_pinned())
+}
+
 fn build_sections(
     state: &BrowserState,
     window: &str,
@@ -311,8 +315,7 @@ fn build_sections(
     let tabs: Vec<Arc<Tab>> = state
         .view_tabs(window, profile)
         .into_iter()
-        .filter(|t| !t.live.peek && !state.hidden_empty_card(t))
-        .filter(|t| t.live_item.is_none() || t.pin.is_some())
+        .filter(|t| has_sidebar_row(state, t))
         .cloned()
         .collect();
     let pinned_members = groups::pinned_group_members(&state.groups);

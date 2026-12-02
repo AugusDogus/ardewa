@@ -429,7 +429,10 @@ pub fn freeze_event(hang: &Hang, uptime: Duration) -> Map<String, Value> {
     fields.insert("freeze_ms".into(), freeze_ms.into());
     fields.insert("input_wait_ms".into(), (hang.input_wait_us / 1_000).into());
     fields.insert("action_in_flight".into(), hang.action_in_flight.into());
-    fields.insert("activity".into(), hang.culprit.into());
+    fields.insert(
+        "activity".into(),
+        crate::names::field_name(hang.culprit).into(),
+    );
     fields.insert(
         "uptime".into(),
         bucket(&UPTIMES, uptime.as_secs() / 60).into(),

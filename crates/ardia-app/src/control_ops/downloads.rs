@@ -1,7 +1,9 @@
 use ardia_engine::services::{DownloadCommand, Services};
 use ardia_state::BrowserState;
 use ardia_state::actions::Action;
-use ardia_state::downloads::{Download, DownloadState, download_session};
+use ardia_state::downloads::{
+    Download, DownloadState, download_belongs_to, download_engine_profile, download_session,
+};
 use serde_json::{Value, json};
 
 use super::kit::{bad, didnt, failed, now, page, profile_arg, refused, shown};
@@ -32,7 +34,7 @@ fn row(d: &Download) -> Value {
         "total": ardia_state::json::js_number(d.total),
         "speed": ardia_state::json::js_number(d.speed),
         "mimeType": d.mime_type,
-        "profile": d.profile.clone().unwrap_or_default(),
+        "profile": download_engine_profile(d),
         "startTime": d.start_time.map(ardia_state::json::js_number),
     })
 }
@@ -66,10 +68,11 @@ fn engine_dir(c: &AppCoordinator, s: &BrowserState, p: &Value) -> Result<String,
 
 fn list(c: &AppCoordinator, _: u64, p: &Value) -> Result<Value, ControlError> {
     let s = now(c);
-    let engine = match p.get("profile") {
+    let wanted_profile = match p.get("profile") {
         Some(_) => {
             let profile = profile_arg(&s, p.get("profile"))?;
-            Some((s.engine_profile(&profile), c.service_profile_dir(&profile)))
+            let dir = c.service_profile_dir(&profile);
+            Some((profile, dir))
         }
         None => None,
     };
@@ -77,10 +80,12 @@ fn list(c: &AppCoordinator, _: u64, p: &Value) -> Result<Value, ControlError> {
     let rows = own_downloads(&s)
         .iter()
         .filter(|d| {
-            let of = d.profile.clone().unwrap_or_default();
-            engine
-                .as_ref()
-                .is_none_or(|(name, dir)| of == *name || dir.as_deref() == Some(of.as_str()))
+            wanted_profile.as_ref().is_none_or(|(profile, dir)| {
+                download_belongs_to(&s, d, profile)
+                    || dir
+                        .as_deref()
+                        .is_some_and(|dir| d.profile.as_deref() == Some(dir))
+            })
         })
         .filter(|d| wanted.is_none_or(|w| state_name(d) == w))
         .map(row)
@@ -440,3 +445,80 @@ pub const METHODS: &[SocketMethod] = &[
         wait: None,
     },
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ardia_engine::{BrowserEngine, MockBrowserEngine};
+    use ardia_state::ids::IdGen;
+    use ardia_state::profiles::Profile;
+    use ardia_state::{BrowserStore, ProfileId};
+    use ardia_theme::ProfileColor;
+    use std::sync::Arc;
+
+    #[test]
+    fn list_keeps_trailing_space_and_nested_profile_folders_distinct() {
+        let _scope = crate::control_scope::ControlScope::isolated();
+        let blank_id = ProfileId::new("blank-prefix");
+        let nested_id = ProfileId::new("nested-prefix");
+        let mut blank_profile = Profile::new(blank_id.clone(), "Blank", ProfileColor::Purple, 0);
+        blank_profile.data_id = Some("Profile ".into());
+        let mut nested_profile = Profile::new(nested_id.clone(), "Nested", ProfileColor::Blue, 0);
+        nested_profile.data_id = Some("Profile Profile ".into());
+        let mut state = BrowserState::from_session(
+            ardia_state::persistence::session::SessionData::fresh(Default::default()),
+            0,
+        );
+        Arc::make_mut(&mut state.profiles).insert(blank_id.clone(), Arc::new(blank_profile));
+        Arc::make_mut(&mut state.profile_order).push(blank_id.clone());
+        Arc::make_mut(&mut state.profiles).insert(nested_id.clone(), Arc::new(nested_profile));
+        Arc::make_mut(&mut state.profile_order).push(nested_id.clone());
+        let store = Arc::new(BrowserStore::in_memory(
+            state,
+            IdGen::with_launch("control-dl-list"),
+        ));
+        let engine: Arc<dyn BrowserEngine> = Arc::new(MockBrowserEngine::started());
+        let app = AppCoordinator::new(
+            store,
+            engine,
+            crate::coordinator::CoordinatorConfig::default(),
+        );
+        app.start();
+        for (id, folder) in [
+            ("blank-dl", "/data/Chromium/Profile "),
+            ("nested-dl", "/data/Chromium/Profile Profile "),
+        ] {
+            let download: Download = serde_json::from_value(json!({
+                "id": id,
+                "url": format!("https://dl.example/{id}"),
+                "filename": id,
+                "path": format!("/tmp/{id}"),
+                "state": "finished",
+                "received": 1,
+                "total": 1,
+                "profile": folder,
+            }))
+            .unwrap();
+            app.dispatch_quietly(Action::UpsertDownload {
+                download: Box::new(download),
+            });
+        }
+        let blank_rows = list(&app, 0, &json!({ "profile": blank_id.as_str() })).unwrap();
+        let ids: Vec<&str> = blank_rows["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item["id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["blank-dl"]);
+
+        let nested_rows = list(&app, 0, &json!({ "profile": nested_id.as_str() })).unwrap();
+        let nested_ids: Vec<&str> = nested_rows["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item["id"].as_str())
+            .collect();
+        assert_eq!(nested_ids, vec!["nested-dl"]);
+    }
+}

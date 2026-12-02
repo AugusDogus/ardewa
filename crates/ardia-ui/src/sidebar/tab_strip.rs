@@ -38,7 +38,18 @@ pub fn strip_minimum(selected: bool, has_favicon: bool) -> f32 {
     }
 }
 
-type ScrollMemo = (ScrollHandle, Option<TabId>);
+#[derive(Clone, Debug, PartialEq)]
+struct Revealed {
+    tab: TabId,
+    span: (f32, f32),
+    viewport: f32,
+    shown: bool,
+    keep_until: Option<std::time::Instant>,
+}
+
+const KEEP_REVEALING: std::time::Duration = std::time::Duration::from_millis(400);
+
+type ScrollMemo = (ScrollHandle, Option<Revealed>);
 
 thread_local! {
     static MEASURED: RefCell<HashMap<(String, u32), f32>> = RefCell::new(HashMap::new());
@@ -415,6 +426,9 @@ fn press_handlers_in(
     let in_folder = ardia_state::groups::innermost_group_of(&c.state.groups, tab.id.as_str())
         .is_some_and(|inner| ardia_state::groups::depth(&c.state.groups, inner.as_str()) > 0);
     let drop_window = c.window.id.clone();
+    let drag_window = c.window.id.clone();
+    let drag_split_members = split_members.clone();
+    let ghost_window_id = c.window.id.clone();
     let payload = drag_payload(c, tab);
     this.child(crate::sidebar::strip_hover::anchor_probe(
         c.window.id.as_str(),
@@ -478,20 +492,38 @@ fn press_handlers_in(
         this.on_drag(payload, move |drag, _, window, cx| {
             crate::content::split_view::note_strip_drag(&strip_key, &drag.tab);
             let drag = drag.clone();
+            let pointer = crate::scale::logical_point(window.mouse_position());
             if let Some((index, cells)) = &dock {
-                let (x, _) = crate::scale::logical_point(window.mouse_position());
-                crate::sidebar::dock_drag::begin(&strip_key, *index, cells.clone(), false, x);
+                crate::sidebar::dock_drag::begin(
+                    &strip_key,
+                    *index,
+                    cells.clone(),
+                    false,
+                    pointer.0,
+                );
+            } else {
+                crate::sidebar::strip_drag::begin_local(
+                    &drag_window,
+                    &drag.tab,
+                    drag_split_members.clone(),
+                    pointer,
+                );
             }
             let inner = cx.new(|_| TabDragGhost::new(drag));
             let window = strip_key.clone();
+            let window_id = ghost_window_id.clone();
             cx.new(|_| DockGhost {
                 window,
+                window_id,
                 inner: Some(inner.into()),
             })
         })
     })
     .on_drop(move |drag: &TabDrag, window, cx| {
         if dock_commit(&dock_key, &drop_emit, window, cx) {
+            return;
+        }
+        if local_commit(&drop_window, &drop_emit, window, cx) {
             return;
         }
         if !split_members.contains(&drag.tab) {
@@ -512,6 +544,332 @@ fn press_handlers_in(
             cx,
         );
     })
+}
+
+fn retarget_local_later(
+    window_id: WindowId,
+    after: std::time::Duration,
+    win: &mut gpui::Window,
+    cx: &mut gpui::App,
+) {
+    win.spawn(cx, async move |cx| {
+        cx.background_executor().timer(after).await;
+        let _ = cx.update(|window, cx| {
+            let now = crate::sidebar::motion_clock::now();
+            let (changed, next) = crate::sidebar::strip_drag::retarget_local(&window_id, now);
+            if changed {
+                window.refresh();
+            }
+            if let Some(after) = next {
+                retarget_local_later(window_id, after, window, cx);
+            }
+        });
+    })
+    .detach();
+}
+
+fn local_commit(
+    window_id: &WindowId,
+    emit: &crate::msg::Emit,
+    window: &mut gpui::Window,
+    cx: &mut gpui::App,
+) -> bool {
+    let now = crate::sidebar::motion_clock::now();
+    let Some(drop) = crate::sidebar::strip_drag::take_local_drop(window_id, now) else {
+        return false;
+    };
+    let in_multi_split = drop.from_split.len() > 1;
+    match drop.spot {
+        crate::sidebar::strip_drag::StripSpot::Move(to) => {
+            if drop.from == Some(to) && !in_multi_split {
+                window.refresh();
+                return true;
+            }
+            if in_multi_split {
+                emit.send(
+                    Msg::Store(Action::RemoveFromSplit {
+                        tab: drop.tab.clone(),
+                    }),
+                    window,
+                    cx,
+                );
+            }
+            let rest: Vec<&crate::sidebar::strip_drag::StripSlot> = drop
+                .slots
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| Some(*i) != drop.from)
+                .map(|(_, s)| s)
+                .collect();
+            let before = rest
+                .get(to)
+                .and_then(|s| s.tabs.iter().find(|t| *t != &drop.tab).cloned());
+            emit.send(
+                Msg::DropTab {
+                    tab: drop.tab.clone(),
+                    before: None,
+                    group: None,
+                    pin: Some(false),
+                },
+                window,
+                cx,
+            );
+            emit.send(
+                Msg::Store(Action::MoveTabs {
+                    tabs: vec![drop.tab],
+                    window: window_id.clone(),
+                    before,
+                }),
+                window,
+                cx,
+            );
+        }
+        crate::sidebar::strip_drag::StripSpot::Group(target) => {
+            if in_multi_split && !drop.from_split.contains(&target) {
+                emit.send(
+                    Msg::Store(Action::RemoveFromSplit {
+                        tab: drop.tab.clone(),
+                    }),
+                    window,
+                    cx,
+                );
+            }
+            let mut tabs = drop
+                .slots
+                .iter()
+                .find_map(|s| match &s.kind {
+                    crate::sidebar::strip_drag::SlotKind::Split { lead, panes, .. }
+                        if lead == &target =>
+                    {
+                        Some(panes.clone())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| vec![target.clone()]);
+            if !tabs.contains(&drop.tab) {
+                tabs.push(drop.tab.clone());
+            }
+            emit.send(
+                Msg::DropTab {
+                    tab: drop.tab,
+                    before: Some(target),
+                    group: None,
+                    pin: Some(false),
+                },
+                window,
+                cx,
+            );
+            emit.send(
+                Msg::Store(Action::CreateGroup {
+                    tabs,
+                    name: String::new(),
+                }),
+                window,
+                cx,
+            );
+        }
+        crate::sidebar::strip_drag::StripSpot::IntoGroup(group) => {
+            if in_multi_split {
+                emit.send(
+                    Msg::Store(Action::RemoveFromSplit {
+                        tab: drop.tab.clone(),
+                    }),
+                    window,
+                    cx,
+                );
+            }
+            emit.send(
+                Msg::DropTab {
+                    tab: drop.tab,
+                    before: None,
+                    group: Some(group),
+                    pin: Some(false),
+                },
+                window,
+                cx,
+            );
+        }
+        crate::sidebar::strip_drag::StripSpot::Split(target, half) => {
+            let split_slot = drop.slots.iter().find_map(|s| match &s.kind {
+                crate::sidebar::strip_drag::SlotKind::Split {
+                    lead,
+                    panes,
+                    full,
+                    stacked,
+                } if lead == &target => Some((panes.clone(), *full, *stacked)),
+                _ => None,
+            });
+            match split_slot {
+                Some((_, true, _)) => {
+                    emit.send(
+                        Msg::Store(crate::content::split_view::maxed_out_toast(window_id)),
+                        window,
+                        cx,
+                    );
+                }
+                Some((panes, false, stacked)) => {
+                    let anchor = match half {
+                        crate::sidebar::drag::SplitHalf::Left => panes.first().cloned(),
+                        crate::sidebar::drag::SplitHalf::Right => panes.last().cloned(),
+                    };
+                    if let Some(anchor) = anchor {
+                        let side = match (half, stacked) {
+                            (crate::sidebar::drag::SplitHalf::Left, false) => {
+                                ardia_state::splits::SplitSide::Left
+                            }
+                            (crate::sidebar::drag::SplitHalf::Right, false) => {
+                                ardia_state::splits::SplitSide::Right
+                            }
+                            (crate::sidebar::drag::SplitHalf::Left, true) => {
+                                ardia_state::splits::SplitSide::Top
+                            }
+                            (crate::sidebar::drag::SplitHalf::Right, true) => {
+                                ardia_state::splits::SplitSide::Bottom
+                            }
+                        };
+                        emit.send(
+                            Msg::Store(Action::DropIntoSplit {
+                                tab: drop.tab,
+                                anchor,
+                                side,
+                            }),
+                            window,
+                            cx,
+                        );
+                    }
+                }
+                None => {
+                    let side = match half {
+                        crate::sidebar::drag::SplitHalf::Left => {
+                            ardia_state::splits::SplitSide::Left
+                        }
+                        crate::sidebar::drag::SplitHalf::Right => {
+                            ardia_state::splits::SplitSide::Right
+                        }
+                    };
+                    emit.send(
+                        Msg::Store(Action::DropIntoSplit {
+                            tab: drop.tab,
+                            anchor: target,
+                            side,
+                        }),
+                        window,
+                        cx,
+                    );
+                }
+            }
+        }
+    }
+    window.refresh();
+    true
+}
+
+fn strip_group_drop_ring(c: &Chrome, shown: f32) -> AnyElement {
+    let tokens = crate::sidebar::row_look::tokens_of(c);
+    let (alpha, y, blur) = crate::sidebar::tab_row::GROUP_LIFT;
+    div()
+        .absolute()
+        .left_0()
+        .right_0()
+        .top(px(ITEM_TOP))
+        .h(px(ITEM_HEIGHT))
+        .debug_selector(|| "strip-group-drop-ring".into())
+        .rounded(px(tab_radius()))
+        .border(px(crate::sidebar::tab_row::GROUP_RING_WIDTH))
+        .border_color(tokens.drop_mark)
+        .bg(tokens.folder_drop_fill)
+        .shadow(vec![crate::primitives::controls::shadow(
+            gpui::Hsla::black().opacity(alpha),
+            y,
+            blur,
+        )])
+        .opacity(shown)
+        .flex()
+        .items_center()
+        .justify_end()
+        .pr(px(CHIP_PAD_RIGHT + 2.0))
+        .child(icon(
+            Icon::Folder,
+            crate::sidebar::tab_row::GROUP_GLYPH,
+            tokens.drop_mark,
+        ))
+        .into_any_element()
+}
+
+fn strip_split_preview(
+    c: &Chrome,
+    tab: &Tab,
+    look: crate::sidebar::drag::PreviewLook,
+    active: bool,
+) -> AnyElement {
+    let (rest, empty) = crate::sidebar::drag::active_pane_tones(c);
+    let inset = 3.0f32;
+    let gap = 3.0f32;
+    let corner = (tab_radius() - inset).max(0.0);
+    let height = ITEM_HEIGHT - inset * 2.0;
+    let total_width = look.width.unwrap_or(MAX_CHIP);
+    let slot_w = ((total_width - inset * 2.0 - gap) / 2.0).max(0.0);
+    let pitch = slot_w + gap;
+    let compact = slot_w < 44.0;
+    let pane = div()
+        .h(px(height))
+        .rounded(px(corner))
+        .bg(rest)
+        .px(px(if compact { 2.0 } else { 5.0 }))
+        .flex()
+        .items_center()
+        .when(compact, |d| d.justify_center())
+        .gap(px(4.))
+        .child(render_favicon(&c.favicon(tab), 14.0, c.p))
+        .when(!compact, |d| {
+            d.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(fade_label(tab_title(tab), c.p.text_tab, 11.0)),
+            )
+        });
+    let dragged = crate::sidebar::strip_drag::local_dragged(&c.window.id)
+        .and_then(|id| c.state.tab(id.as_str()).cloned());
+    let slot = div()
+        .h(px(height))
+        .rounded(px(corner))
+        .bg(empty)
+        .px(px(if compact { 2.0 } else { 5.0 }))
+        .flex()
+        .items_center()
+        .when(compact, |d| d.justify_center())
+        .gap(px(4.))
+        .when_some(dragged, |d, moving| {
+            d.child(render_favicon(&c.favicon(&moving), 14.0, c.p))
+                .when(!compact, |d| {
+                    d.child(div().flex_1().min_w_0().child(fade_label(
+                        tab_title(&moving),
+                        c.p.text_selected,
+                        11.0,
+                    )))
+                })
+        });
+    let place = |x: f32, d: gpui::Div| {
+        d.absolute()
+            .top(px(inset))
+            .left(px(inset + x))
+            .w(px(slot_w))
+            .flex_none()
+    };
+    div()
+        .absolute()
+        .left_0()
+        .right_0()
+        .top(px(ITEM_TOP))
+        .h(px(ITEM_HEIGHT))
+        .debug_selector(|| "strip-split-preview".into())
+        .rounded(px(tab_radius()))
+        .when(!active, |d| d.bg(c.p.tab_selected))
+        .opacity(look.shown)
+        .child(place((1.0 - look.to_left) * pitch, slot))
+        .child(place(look.to_left * pitch, pane))
+        .into_any_element()
 }
 
 fn send_strip_drop(
@@ -572,6 +930,9 @@ fn group_drop(
             .cloned()
     });
     move |drag: &TabDrag, window, cx| {
+        if local_commit(&window_id, &emit, window, cx) {
+            return;
+        }
         send_strip_drop(
             &emit,
             &window_id,
@@ -599,6 +960,7 @@ fn folder_drop(
         .as_ref()
         .and_then(|t| drop_lane(c.state, c.window.id.as_str(), t));
     move |drag: &TabDrag, window, cx| {
+        crate::sidebar::strip_drag::cancel_local(&window_id);
         if let Some(target) = &target {
             send_strip_drop(
                 &emit,
@@ -644,8 +1006,10 @@ fn strip_still() -> bool {
 }
 
 fn tab_chip_tucked(c: &Chrome, tab: &Tab, width: f32, tuck: Option<TabId>) -> AnyElement {
-    let p = *c.p;
     let active = c.is_active(&tab.id);
+    let surface = c.surface();
+    let c = if active { &surface } else { c };
+    let p = *c.p;
     let compact = !active && tuck.is_none() && width < TITLE_MIN_CHIP;
     let closable = active || tuck.is_some() || width >= CLOSE_MIN_CHIP;
     let band = if active && !floating() {
@@ -656,7 +1020,7 @@ fn tab_chip_tucked(c: &Chrome, tab: &Tab, width: f32, tuck: Option<TabId>) -> An
     let site_ink = band.map(|_| crate::content::toolbar::ink_for(c, Some(tab)));
     let ink = match site_ink {
         Some(site) => site.text,
-        None if active => p.text_selected,
+        None if active => p.tab_selected_text,
         None => p.text_tab,
     };
     let closing = closable
@@ -691,37 +1055,40 @@ fn tab_chip_tucked(c: &Chrome, tab: &Tab, width: f32, tuck: Option<TabId>) -> An
                 FAVICON,
                 render_favicon(&c.favicon(tab), FAVICON, c.p),
             ))
-            .when(compact && sound, |this| {
-                this.child(
-                    div()
-                        .absolute()
-                        .right(px(-AUDIO_BADGE / 2.0 + 2.0))
-                        .bottom(px(-AUDIO_BADGE / 2.0 + 2.0))
-                        .size(px(AUDIO_BADGE))
-                        .rounded_full()
-                        .bg(hsla(c.look.theme.window_tint[0]))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            crate::primitives::icons::symbol_icon(
-                                if mute.is_some() {
-                                    "speaker.slash.fill"
-                                } else {
-                                    "speaker.wave.2.fill"
-                                },
-                                if mute.is_some() {
-                                    Icon::SpeakerSlash
-                                } else {
-                                    Icon::Speaker
-                                },
-                                7.,
-                                p.text_tab,
-                            )
-                            .fit_within(AUDIO_BADGE - 2.0, AUDIO_BADGE - 2.0),
-                        ),
-                )
-            }),
+            .when(
+                compact && sound && c.host.tab_capture(&tab.id).is_none(),
+                |this| {
+                    this.child(
+                        div()
+                            .absolute()
+                            .right(px(-AUDIO_BADGE / 2.0 + 2.0))
+                            .bottom(px(-AUDIO_BADGE / 2.0 + 2.0))
+                            .size(px(AUDIO_BADGE))
+                            .rounded_full()
+                            .bg(hsla(c.look.theme.window_tint[0]))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                crate::primitives::icons::symbol_icon(
+                                    if mute.is_some() {
+                                        "speaker.slash.fill"
+                                    } else {
+                                        "speaker.wave.2.fill"
+                                    },
+                                    if mute.is_some() {
+                                        Icon::SpeakerSlash
+                                    } else {
+                                        Icon::Speaker
+                                    },
+                                    7.,
+                                    p.text_tab,
+                                )
+                                .fit_within(AUDIO_BADGE - 2.0, AUDIO_BADGE - 2.0),
+                            ),
+                    )
+                },
+            ),
     )
     .when(!compact && sound, |this| {
         let muted = mute.is_some();
@@ -838,7 +1205,12 @@ fn tab_chip_tucked(c: &Chrome, tab: &Tab, width: f32, tuck: Option<TabId>) -> An
                 ),
         )
     });
-    let row = press_handlers(c, tab, row);
+    let now = crate::sidebar::motion_clock::now();
+    let split_look = crate::sidebar::strip_drag::split_preview(&c.window.id, &tab.id, width, now);
+    let group_hold = crate::sidebar::strip_drag::group_preview(&c.window.id, &tab.id, now);
+    let row = press_handlers(c, tab, row).when_some(split_look.as_ref(), |this, look| {
+        this.opacity(1.0 - look.shown)
+    });
     div()
         .id(row_id("strip", tab.id.as_str()))
         .debug_selector({
@@ -851,13 +1223,21 @@ fn tab_chip_tucked(c: &Chrome, tab: &Tab, width: f32, tuck: Option<TabId>) -> An
         .h(px(STRIP_HEIGHT))
         .when(active, |this| this.child(selected_shape(c, width, band)))
         .child(row)
+        .when_some(split_look, |this, look| {
+            this.child(strip_split_preview(c, tab, look, active))
+        })
+        .when_some(group_hold, |this, (shown, _)| {
+            this.child(strip_group_drop_ring(c, shown))
+        })
         .into_any_element()
 }
 
 fn split_chip(c: &Chrome, tabs: &[TabId], width: f32) -> AnyElement {
-    let p = *c.p;
     let focused = tabs.iter().find(|t| c.is_active(t)).cloned();
     let active = focused.is_some();
+    let surface = c.surface();
+    let c = if active { &surface } else { c };
+    let p = *c.p;
     let first = tabs.first().cloned().unwrap_or_else(|| TabId::new(""));
     let band_tab = focused.as_ref().unwrap_or(&first);
     let shown = c.state.tab(band_tab.as_str());
@@ -882,7 +1262,7 @@ fn split_chip(c: &Chrome, tabs: &[TabId], width: f32) -> AnyElement {
             let color = match site {
                 Some(s) if is_focused => s.text,
                 Some(s) => s.secondary,
-                None if is_focused => p.text_selected,
+                None if is_focused => p.tab_selected_text,
                 None => p.text_tab,
             };
             let part = div()
@@ -925,11 +1305,18 @@ fn split_chip(c: &Chrome, tabs: &[TabId], width: f32) -> AnyElement {
                         .flex_1()
                         .min_w_0()
                         .ml(px(CHIP_LABEL_GAP))
+                        .debug_selector({
+                            let id = id.clone();
+                            move || format!("strip-split-title:{id}")
+                        })
                         .child(fade_label(tab_title(tab), color, 12.)),
                 );
             Some(press_handlers(c, tab, part).into_any_element())
         })
         .collect();
+    let now = crate::sidebar::motion_clock::now();
+    let split_look = crate::sidebar::strip_drag::split_preview(&c.window.id, &first, width, now);
+    let group_hold = crate::sidebar::strip_drag::group_preview(&c.window.id, &first, now);
     div()
         .id(SharedString::from(format!("strip-split:{first}")))
         .flex_none()
@@ -944,8 +1331,17 @@ fn split_chip(c: &Chrome, tabs: &[TabId], width: f32) -> AnyElement {
                 !active,
                 Some(0.0),
             )
+            .when_some(split_look.as_ref(), |this, look| {
+                this.opacity(1.0 - look.shown)
+            })
             .children(parts),
         )
+        .when_some(split_look.zip(shown), |this, (look, tab)| {
+            this.child(strip_split_preview(c, tab, look, active))
+        })
+        .when_some(group_hold, |this, (shown, _)| {
+            this.child(strip_group_drop_ring(c, shown))
+        })
         .into_any_element()
 }
 
@@ -1445,6 +1841,33 @@ fn strip_group(c: &Chrome, g: GroupView, ctx: &StripCtx, measures: &Measures) ->
                         .text_color(if shown.is_some() { p.text } else { p.text_tab })
                         .truncate()
                         .child(SharedString::from(name)),
+                )
+                .when_some(
+                    crate::sidebar::strip_drag::into_group_preview(
+                        &c.window.id,
+                        id,
+                        crate::sidebar::motion_clock::now(),
+                    ),
+                    |this, (shown_ring, _)| {
+                        let tokens = crate::sidebar::row_look::tokens_of(c);
+                        let (alpha, y, blur) = crate::sidebar::tab_row::GROUP_LIFT;
+                        this.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .debug_selector(|| "strip-into-group-ring".into())
+                                .rounded(px(tab_radius()))
+                                .border(px(crate::sidebar::tab_row::GROUP_RING_WIDTH))
+                                .border_color(tokens.drop_mark)
+                                .bg(tokens.folder_drop_fill)
+                                .shadow(vec![crate::primitives::controls::shadow(
+                                    gpui::Hsla::black().opacity(alpha),
+                                    y,
+                                    blur,
+                                )])
+                                .opacity(shown_ring),
+                        )
+                    },
                 ),
         )
         .into_any_element()
@@ -1747,6 +2170,7 @@ pub fn dock_commit(
 
 pub struct DockGhost {
     window: String,
+    window_id: WindowId,
     inner: Option<gpui::AnyView>,
 }
 
@@ -1767,6 +2191,7 @@ impl Render for DockGhost {
 impl Drop for DockGhost {
     fn drop(&mut self) {
         crate::sidebar::dock_drag::cancel(&self.window);
+        crate::sidebar::strip_drag::cancel_local(&self.window_id);
     }
 }
 
@@ -1958,8 +2383,10 @@ fn dock_folder_cell(
             let (x, _) = crate::scale::logical_point(window.mouse_position());
             crate::sidebar::dock_drag::begin(&window_key, index, cells.clone(), true, x);
             let window = window_key.clone();
+            let window_id = WindowId::new(window.as_str());
             cx.new(|_| DockGhost {
                 window,
+                window_id,
                 inner: None,
             })
         })
@@ -2070,6 +2497,50 @@ fn strip_scrolls_toward(strip: &ScrollHandle, dx: f32) -> bool {
     let at = f32::from(strip.offset().x);
     let end = -f32::from(strip.max_offset().x);
     (dx > 0.0 && at < -0.5) || (dx < 0.0 && at > end + 0.5)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RevealReason {
+    Selected,
+    LayoutMoved,
+}
+
+fn reveal_viewport(page_width: f32, new_tab_pinned: bool, pinned_room: f32) -> f32 {
+    if new_tab_pinned {
+        (page_width - pinned_room).max(0.0)
+    } else {
+        page_width
+    }
+}
+
+fn reveal_reason(
+    last: Option<&Revealed>,
+    active: &TabId,
+    span: Option<(f32, f32)>,
+    viewport: f32,
+    now: std::time::Instant,
+) -> Option<RevealReason> {
+    let moved = |a: f32, b: f32| (a - b).abs() >= 0.5;
+    match last {
+        Some(last) if &last.tab == active => {
+            let span = span.unwrap_or_default();
+            let changed = moved(last.span.0, span.0)
+                || moved(last.span.1, span.1)
+                || moved(last.viewport, viewport);
+            let keeping = last.keep_until.is_some_and(|until| now < until);
+            (changed && (last.shown || keeping)).then_some(RevealReason::LayoutMoved)
+        }
+        _ => Some(RevealReason::Selected),
+    }
+}
+
+fn user_took_the_strip(window: &WindowId) {
+    SCROLLS.with(|s| {
+        let mut scrolls = s.borrow_mut();
+        if let Some(revealed) = scrolls.get_mut(window).and_then(|entry| entry.1.as_mut()) {
+            revealed.keep_until = None;
+        }
+    });
 }
 
 fn scroll_of(window: &WindowId) -> ScrollMemo {
@@ -2185,7 +2656,10 @@ fn strip_body(c: &Chrome, frame: StripFrame) -> AnyElement {
         .size_full()
         .relative()
         .child(body)
-        .children(crate::sidebar::strip_hover::overlay(c, strip_bottom))
+        .children(crate::sidebar::strip_hover::overlay(
+            &c.surface(),
+            strip_bottom,
+        ))
         .into_any_element()
 }
 
@@ -2350,7 +2824,7 @@ fn strip_items(c: &Chrome, frame: &StripFrame) -> AnyElement {
         .unwrap_or(0);
     let (scroll, revealed) = scroll_of(&c.window.id);
     let scrolled = -crate::scale::points(scroll.offset().x);
-    let max_scroll = -crate::scale::points(scroll.max_offset().x);
+    let max_scroll = crate::sidebar::strip_modes::max_scroll(&scroll);
     let home = crate::sidebar::strip_modes::with(&c.window.id, |s| {
         s.steer(
             c.state,
@@ -2364,32 +2838,83 @@ fn strip_items(c: &Chrome, frame: &StripFrame) -> AnyElement {
             pointer_in,
         )
     });
+    let span = layout
+        .slots
+        .iter()
+        .find(|s| s.tabs.contains(&active))
+        .map(|slot| {
+            let whole = (dock_span(dock) + slot.left, slot.width);
+            if slot.tabs.len() < 2 {
+                return whole;
+            }
+            let slot_spans: Vec<crate::sidebar::strip_modes::SlotSpan> = layout
+                .slots
+                .iter()
+                .map(|s| crate::sidebar::strip_modes::SlotSpan {
+                    tabs: s.tabs.clone(),
+                    left: dock_span(dock) + s.left,
+                    width: s.width,
+                })
+                .collect();
+            crate::sidebar::strip_modes::group_member_spans(
+                &entries,
+                &slot_spans,
+                &active,
+                layout.widths,
+                &measures,
+            )
+            .get(&active)
+            .copied()
+            .unwrap_or(whole)
+        });
+    let viewport = reveal_viewport(page_width, pinned, room_for_new_tab + count_room);
+    let pad = EDGE_FADE + GAP;
+    let target = |from: f32| {
+        span.and_then(|(x, w)| reveal_offset(x, w, from, viewport, pad))
+            .map(|to| to.min(max_scroll))
+            .filter(|to| (to - from).abs() >= 0.5)
+    };
+    let mut keep_until = None;
+    let mut aimed = None;
     if let Some(x) = home {
         crate::sidebar::strip_modes::cancel_snap(&c.window.id);
         scroll.set_offset(point(px(-x), px(0.)));
-        SCROLLS.with(|s| {
-            if let Some(entry) = s.borrow_mut().get_mut(&c.window.id) {
-                entry.1 = Some(active.clone());
-            }
-        });
-    } else if revealed.as_ref() != Some(&active) {
-        let span = layout
-            .slots
-            .iter()
-            .find(|s| s.tabs.contains(&active))
-            .map(|s| (dock_span(dock) + s.left, s.width));
-        if let Some((x, w)) = span
-            && let Some(to) = reveal_offset(x, w, scrolled, page_width, EDGE_FADE + GAP)
+    } else {
+        let reason = reveal_reason(revealed.as_ref(), &active, span, viewport, now);
+        keep_until = match reason {
+            Some(RevealReason::Selected | RevealReason::LayoutMoved) => Some(now + KEEP_REVEALING),
+            _ => revealed
+                .as_ref()
+                .and_then(|r| r.keep_until)
+                .filter(|until| now < *until),
+        };
+        if keep_until.is_some()
+            && let Some(to) = target(scrolled)
         {
             crate::sidebar::strip_modes::cancel_snap(&c.window.id);
             scroll.set_offset(point(px(-to), px(0.)));
-        }
-        SCROLLS.with(|s| {
-            if let Some(entry) = s.borrow_mut().get_mut(&c.window.id) {
-                entry.1 = Some(active.clone());
+            aimed = Some(to);
+            if reason == Some(RevealReason::LayoutMoved) {
+                ardia_telemetry::counts::count("strip_selected_kept_in_view");
             }
-        });
+        }
     }
+    let shown = target(aimed.unwrap_or(scrolled)).is_none();
+    let revealing = keep_until.is_some()
+        && span.is_some_and(|(x, w)| {
+            reveal_offset(x, w, aimed.unwrap_or(scrolled), viewport, pad).is_some()
+        });
+    SCROLLS.with(|s| {
+        if let Some(entry) = s.borrow_mut().get_mut(&c.window.id) {
+            entry.1 = Some(Revealed {
+                tab: active.clone(),
+                span: span.unwrap_or_default(),
+                viewport,
+                shown,
+                keep_until,
+            });
+        }
+    });
     let rows: Vec<&Entry> = entries
         .iter()
         .filter(|e| !matches!(e, Entry::Dock(_)))
@@ -2431,8 +2956,10 @@ fn strip_items(c: &Chrome, frame: &StripFrame) -> AnyElement {
         })
         .collect();
     let still = strip_still();
+    let landed = crate::sidebar::strip_drag::take_landed(&c.window.id);
     let glide_widths = seeded
         && !still
+        && landed.is_none()
         && held.is_none()
         && was_count == count
         && (was_width - page_width).abs() <= 0.5;
@@ -2450,6 +2977,22 @@ fn strip_items(c: &Chrome, frame: &StripFrame) -> AnyElement {
     }
     let (offsets, shown, ghosts, running, hovered_now) =
         crate::sidebar::strip_motion::with(&c.window.id, |m| {
+            let mut landed_shown: Vec<(String, f32)> = Vec::new();
+            if let Some(landed) = &landed {
+                for (key, delta) in &landed.offsets {
+                    if let Some(base) = m
+                        .drawn_xs
+                        .get(key)
+                        .copied()
+                        .or_else(|| m.xs.get(key).map(|(x, _)| *x))
+                    {
+                        let shown_x = base + *delta;
+                        m.drawn_xs.insert(key.clone(), shown_x);
+                        let existing = m.slides.get(key).map_or(0.0, |s| s.offset(now));
+                        landed_shown.push((key.clone(), shown_x + existing));
+                    }
+                }
+            }
             m.advance(
                 shots,
                 &c.state.tabs,
@@ -2458,6 +3001,25 @@ fn strip_items(c: &Chrome, frame: &StripFrame) -> AnyElement {
                 now,
                 still,
             );
+            if !still {
+                for (key, shown_x) in landed_shown {
+                    if !m.slides.contains_key(&key)
+                        && let Some((new_x, _)) = m.xs.get(&key)
+                        && (shown_x - *new_x).abs() >= 0.5
+                    {
+                        m.slides.insert(
+                            key,
+                            crate::sidebar::strip_motion::Slide {
+                                from: shown_x - *new_x,
+                                start: now,
+                            },
+                        );
+                    }
+                }
+            }
+            if let Some(dragged) = landed.as_ref().and_then(|l| l.dragged.as_ref()) {
+                m.slides.remove(dragged);
+            }
             m.remember(layout.widths, end);
             let offsets: HashMap<String, f32> = m
                 .slides
@@ -2472,6 +3034,64 @@ fn strip_items(c: &Chrome, frame: &StripFrame) -> AnyElement {
             (offsets, shown, m.ghosts.clone(), m.running(now), m.hovered)
         });
     let _ = hovered_now;
+    let strip_slots: Vec<crate::sidebar::strip_drag::StripSlot> = rows
+        .iter()
+        .zip(layout.slots.iter())
+        .filter_map(|(e, slot)| {
+            let key = top_key(e)?;
+            let kind = match e {
+                Entry::Member(Member::Tab(id)) => {
+                    crate::sidebar::strip_drag::SlotKind::Tab(id.clone())
+                }
+                Entry::Member(Member::Split { tabs, .. }) => {
+                    let lead = tabs.first()?.clone();
+                    let split = c.state.split_of(lead.as_str());
+                    let full = split
+                        .is_some_and(|s| s.tab_ids().len() >= ardia_state::splits::MAX_SPLIT_PANES);
+                    let stacked = split.is_some_and(|s| {
+                        s.orientation == ardia_state::model::Orientation::Vertical
+                    });
+                    crate::sidebar::strip_drag::SlotKind::Split {
+                        lead,
+                        panes: tabs.clone(),
+                        full,
+                        stacked,
+                    }
+                }
+                Entry::Group { id, collapsed, .. } => crate::sidebar::strip_drag::SlotKind::Group {
+                    id: id.clone(),
+                    chip_width: group_chip(id),
+                    collapsed: *collapsed,
+                },
+                _ => return None,
+            };
+            Some(crate::sidebar::strip_drag::StripSlot {
+                key,
+                left: slot.left,
+                width: slot.width,
+                tabs: slot.tabs.clone(),
+                kind,
+            })
+        })
+        .collect();
+    let strip_bottom = if frame.floating {
+        PEEK_TOP + PEEK_HEIGHT
+    } else {
+        STRIP_HEIGHT
+    };
+    crate::sidebar::strip_drag::note_strip(
+        &c.window.id,
+        crate::sidebar::strip_drag::StripSnapshot {
+            origin_x: frame.origin + left + dock_span(dock) - scrolled,
+            strip_bottom,
+            hold_groups: c.state.settings.tab_hold == ardia_state::settings::TabHold::Group,
+            reduced_motion: still,
+            default_width: layout.widths.chip,
+            slots: strip_slots,
+        },
+    );
+    let local_hidden = crate::sidebar::strip_drag::local_hidden_slot(&c.window.id);
+    let local_moving = crate::sidebar::strip_drag::local_moving(&c.window.id, now);
     let content = end + GAP + room_for_new_tab;
     let strength = crate::sidebar::strip_motion::edge_strength(scrolled, page_width, content);
     let clip_shown = if scrolled < 0.5 { 0.0 } else { flare };
@@ -2614,8 +3234,12 @@ fn strip_items(c: &Chrome, frame: &StripFrame) -> AnyElement {
     for e in &entries {
         let off_screen = cull
             && !matches!(e, Entry::Dock(_))
+            && local_hidden != Some(slot_index)
             && layout.slots.get(slot_index).is_some_and(|slot| {
-                (slot.left + slot.width < seen_from || slot.left > seen_to)
+                let shift = crate::sidebar::strip_drag::slot_offset(&c.window.id, slot_index, now);
+                let left = slot.left + shift;
+                (left + slot.width < seen_from || left > seen_to)
+                    && (slot.left + slot.width < seen_from || slot.left > seen_to)
                     && !active_tab.as_ref().is_some_and(|t| slot.tabs.contains(t))
             });
         if off_screen {
@@ -2660,13 +3284,19 @@ fn strip_items(c: &Chrome, frame: &StripFrame) -> AnyElement {
         if insert == Some(slot_index) {
             items.push(incoming_gap(layout.widths.chip));
         }
+        let current_slot = slot_index;
         slot_index += 1;
         let Some(element) = element else {
             continue;
         };
         let key = top_key(e).unwrap_or_default();
-        let opacity = shown.get(&key).copied().unwrap_or(1.0);
-        let offset = offsets.get(&key).copied().unwrap_or(0.0);
+        let opacity = if local_hidden == Some(current_slot) {
+            0.0
+        } else {
+            shown.get(&key).copied().unwrap_or(1.0)
+        };
+        let offset = offsets.get(&key).copied().unwrap_or(0.0)
+            + crate::sidebar::strip_drag::slot_offset(&c.window.id, current_slot, now);
         items.push(
             div()
                 .flex_none()
@@ -2730,6 +3360,7 @@ fn strip_items(c: &Chrome, frame: &StripFrame) -> AnyElement {
                 if even {
                     crate::sidebar::strip_modes::user_scrolled(&snap_window, &strip, window, cx);
                 }
+                user_took_the_strip(&snap_window);
                 let dx = match event.delta {
                     gpui::ScrollDelta::Pixels(delta) => f32::from(delta.x),
                     gpui::ScrollDelta::Lines(lines) => lines.x,
@@ -2798,8 +3429,27 @@ fn strip_items(c: &Chrome, frame: &StripFrame) -> AnyElement {
                 crate::scale::points(b.origin.y + event.event.position.y),
             );
             let tab = event.drag(cx).tab.clone();
+            let local_at = crate::scale::logical_point(event.event.position);
+            let (local_changed, hold) = crate::sidebar::strip_drag::local_moved(
+                &move_window,
+                local_at,
+                crate::sidebar::motion_clock::now(),
+            );
+            if local_changed {
+                w.refresh();
+            }
+            if let Some(after) = hold {
+                retarget_local_later(move_window.clone(), after, w, cx);
+            }
             if crate::sidebar::strip_drag::moved(&move_window, &tab, at) {
                 cx.refresh_windows();
+            }
+        })
+        .on_drop({
+            let drop_window = c.window.id.clone();
+            let drop_emit = c.emit.clone();
+            move |_: &TabDrag, w, cx| {
+                local_commit(&drop_window, &drop_emit, w, cx);
             }
         })
         .on_mouse_up(MouseButton::Left, move |_, w, cx| {
@@ -2818,11 +3468,16 @@ fn strip_items(c: &Chrome, frame: &StripFrame) -> AnyElement {
         .child(measure_probe(probes))
         .child(bounds_probe(c.window.id.clone()))
         .child(crate::sidebar::strip_motion::frame_driver(
-            running || dragging_in.is_some() || (glow > 0.0 && glow < 1.0),
+            running
+                || revealing
+                || local_moving
+                || dragging_in.is_some()
+                || (glow > 0.0 && glow < 1.0),
         ))
         .child(
             div()
                 .id("tab-strip-clip")
+                .debug_selector(|| "tab-strip-clip".into())
                 .absolute()
                 .left(px(left - flare + clip_shown))
                 .top_0()
@@ -2844,14 +3499,17 @@ fn strip_items(c: &Chrome, frame: &StripFrame) -> AnyElement {
                         .gap(px(GAP))
                         .pl(px(flare))
                         .pr(px(if pinned { flare.max(GAP) } else { flare }))
-                        .child(
-                            div()
-                                .absolute()
-                                .left(px(flare))
-                                .top_0()
-                                .size_full()
-                                .children(ghosts.iter().map(|g| ghost_chip(c, g, now))),
-                        )
+                        .when(!ghosts.is_empty(), |this| {
+                            this.child(
+                                div()
+                                    .absolute()
+                                    .left(px(flare))
+                                    .top_0()
+                                    .w_0()
+                                    .h_0()
+                                    .children(ghosts.iter().map(|g| ghost_chip(c, g, now))),
+                            )
+                        })
                         .children(items)
                         .when(!pinned, |this| {
                             this.child(

@@ -43,6 +43,46 @@ impl FilePanelAsk {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FileChooserAsk {
+    pub multiple: bool,
+    pub files: bool,
+    pub main_frame: bool,
+    pub origin: String,
+    pub documents: i32,
+    pub window: Option<EngineWindowId>,
+}
+
+impl FileChooserAsk {
+    pub fn from_question(question: &Value) -> Option<Self> {
+        let (multiple, files) = match question.get("mode").and_then(Value::as_str)? {
+            "open" => (false, true),
+            "openMultiple" => (true, true),
+            "folder" => (false, false),
+            _ => return None,
+        };
+        let documents = question.get("documents").and_then(Value::as_i64)?;
+        Some(Self {
+            multiple,
+            files,
+            main_frame: question
+                .get("mainFrame")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            origin: question
+                .get("origin")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            documents: i32::try_from(documents).ok()?,
+            window: question
+                .get("window")
+                .and_then(Value::as_u64)
+                .and_then(EngineWindowId::from_raw),
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ArmedPanel {
     NotArmed,
@@ -129,6 +169,11 @@ pub trait HostPolicy: Send + Sync {
         ArmedPanel::NotArmed
     }
 
+    fn armed_file_chooser(&self, tab: EngineTabId, ask: &FileChooserAsk) -> ArmedPanel {
+        let _ = (tab, ask);
+        ArmedPanel::NotArmed
+    }
+
     fn holds_terminate(&self) -> bool {
         false
     }
@@ -190,6 +235,32 @@ mod tests {
         let ask = FilePanelAsk::from_question(&json!({ "save": false, "multiple": true }));
         assert!(ask.files && ask.multiple && !ask.save);
         assert_eq!(policy.armed_file_panel(window, &ask), ArmedPanel::NotArmed);
+        let chooser = FileChooserAsk::from_question(&json!({
+            "mode": "openMultiple", "mainFrame": true, "origin": "https://a.test", "documents": 3, "window": 7
+        }))
+        .expect("an open chooser");
+        assert!(chooser.multiple && chooser.files && chooser.main_frame);
+        assert_eq!(
+            (chooser.origin.as_str(), chooser.documents, chooser.window),
+            ("https://a.test", 3, EngineWindowId::from_raw(7))
+        );
+        let folder = FileChooserAsk::from_question(&json!({
+            "mode": "folder", "mainFrame": true, "origin": "https://a.test", "documents": 3
+        }))
+        .expect("a folder chooser");
+        assert!(!folder.multiple && !folder.files);
+        assert_eq!(
+            policy.armed_file_chooser(EngineTabId::from_raw(1).unwrap(), &chooser),
+            ArmedPanel::NotArmed
+        );
+        for refused in [
+            json!({ "mode": "save", "documents": 1 }),
+            json!({ "mode": "open" }),
+            json!({ "mode": "open", "documents": 4_294_967_296_i64 }),
+            json!({ "documents": 1 }),
+        ] {
+            assert_eq!(FileChooserAsk::from_question(&refused), None, "{refused}");
+        }
         assert_eq!(ArmedPanel::NotArmed.to_answer(), Value::Null);
         assert_eq!(
             ArmedPanel::Chose(vec!["/a".into()]).to_answer(),

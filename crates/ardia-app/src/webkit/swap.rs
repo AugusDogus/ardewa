@@ -261,11 +261,13 @@ impl AppCoordinator {
     }
 
     pub(crate) fn tab_on_screen(&self, tab: &TabId) -> bool {
-        self.bridge
+        let shown = self
+            .bridge
             .lock()
             .shown
             .values()
-            .any(|shown| shown.contains(tab))
+            .any(|shown| shown.contains(tab));
+        shown
             || self
                 .store()
                 .snapshot()

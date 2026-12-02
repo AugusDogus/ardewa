@@ -139,12 +139,3 @@ test("a sidebar rename field reads its caret against the row it sits in: a #787D
   assert.match(readFileSync(fileURLToPath(new URL("../sidebar/GroupBlock.tsx", import.meta.url)), "utf8"), /<RenameField[^>]*surface=\{dropInto \? theme\.tabPressed : ink\.clear\}/s, "the group header passes its fill");
 });
 
-test("the macOS multiline editor patch keeps selected text in the field's foreground ink", () => {
-  const patch = readFileSync(fileURLToPath(new URL("../../../../../patches/react-native-macos@0.81.9.patch", import.meta.url)), "utf8");
-  const start = patch.indexOf("diff --git a/Libraries/Text/TextInput/Multiline/RCTUITextView.mm");
-  assert.ok(start >= 0, "RCTUITextView.mm is patched");
-  const end = patch.indexOf("diff --git ", start + 1);
-  const section = patch.slice(start, end > 0 ? end : undefined);
-  assert.match(section, /selectTextAttributes\[NSForegroundColorAttributeName\] = _defaultTextAttributes\[NSForegroundColorAttributeName\] \?: \[NSColor selectedTextColor\];/);
-  assert.match(section, /\[self ardia_refreshSelectionLook\];/);
-});

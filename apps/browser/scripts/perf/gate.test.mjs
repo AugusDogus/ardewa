@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { parentOf } from "./bench-sweep.mjs";
+import { exited as pidExited, parentOf } from "./bench-sweep.mjs";
 
 const gate = join(dirname(fileURLToPath(import.meta.url)), "gate.sh");
 const APP = `const { writeFileSync, appendFileSync } = require("node:fs");
@@ -199,26 +199,7 @@ test("a pass whose bundle can't be kept exits 70, not 0", () => {
   }
 });
 
-const exited = (pid) => {
-  if (process.platform === "linux") {
-    try {
-      return readFileSync(`/proc/${pid}/stat`, "utf8").split(") ").pop().startsWith("Z");
-    } catch {
-      return true;
-    }
-  }
-  return spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" }).stdout.trim().startsWith("Z");
-};
-
-const alive = (pid) => {
-  if (!(pid > 0)) return false;
-  try {
-    process.kill(pid, 0);
-  } catch {
-    return false;
-  }
-  return !exited(pid);
-};
+const alive = (pid) => pid > 0 && !pidExited(pid);
 
 function withRealLock(s) {
   const real = join(dirname(gate), "../../../../scripts/agent/locked");

@@ -372,9 +372,12 @@ mod checks {
 
     #[cfg(test)]
     pub fn reset_for_tests() {
+        STATE.store(UNSET, Relaxed);
         if let Ok(mut slot) = LEDGER.lock() {
             *slot = None;
         }
+        MAIN_ALLOCATIONS.with(|n| n.set(0));
+        FRAME_ALLOCATIONS_FROM.with(|from| from.set(None));
         FRAME_SPANS.with(|spans| {
             if let Ok(mut spans) = spans.try_borrow_mut() {
                 spans.clear();
@@ -595,9 +598,14 @@ impl<T: ?Sized + std::fmt::Debug> std::fmt::Debug for RwLock<T> {
 }
 
 #[cfg(all(test, debug_assertions))]
+pub(crate) fn reset_for_tests() {
+    checks::reset_for_tests();
+}
+
+#[cfg(all(test, debug_assertions))]
 mod tests {
     use super::*;
-    use crate::record::{mark_main_thread, reset_for_tests};
+    use crate::record::mark_main_thread;
     use crate::tests::GLOBALS;
 
     fn lock_globals() -> std::sync::MutexGuard<'static, ()> {
@@ -614,8 +622,7 @@ mod tests {
     #[test]
     fn main_thread_blocking_is_noted_once_per_call_site() {
         let _guard = lock_globals();
-        reset_for_tests();
-        checks::reset_for_tests();
+        crate::record::reset_for_tests();
         set_enabled(true);
         mark_main_thread();
         for _ in 0..3 {
@@ -635,7 +642,7 @@ mod tests {
     #[test]
     fn short_lock_waits_pass_and_long_ones_are_noted() {
         let _guard = lock_globals();
-        checks::reset_for_tests();
+        crate::record::reset_for_tests();
         set_enabled(true);
         mark_main_thread();
         let mutex = std::sync::Mutex::new(0);
@@ -654,8 +661,7 @@ mod tests {
     #[test]
     fn slow_frames_name_their_window_phase_and_spans() {
         let _guard = lock_globals();
-        reset_for_tests();
-        checks::reset_for_tests();
+        crate::record::reset_for_tests();
         set_enabled(true);
         mark_main_thread();
         let started = Instant::now();
@@ -699,7 +705,7 @@ mod tests {
     #[test]
     fn silenced_strict_mode_records_nothing() {
         let _guard = lock_globals();
-        checks::reset_for_tests();
+        crate::record::reset_for_tests();
         set_enabled(false);
         mark_main_thread();
         blocking(Blocking::Ipc);
@@ -711,7 +717,7 @@ mod tests {
     #[test]
     fn the_wrapped_locks_note_long_waits_on_the_main_thread() {
         let _guard = lock_globals();
-        checks::reset_for_tests();
+        crate::record::reset_for_tests();
         set_enabled(true);
         mark_main_thread();
         let shared = std::sync::Arc::new(Mutex::new(0_u32));
@@ -741,7 +747,7 @@ mod tests {
     #[test]
     fn image_decodes_on_the_main_thread_are_noted() {
         let _guard = lock_globals();
-        checks::reset_for_tests();
+        crate::record::reset_for_tests();
         set_enabled(true);
         mark_main_thread();
         drop(crate::span(crate::Span::ImageDecode));
@@ -749,5 +755,42 @@ mod tests {
         let found = findings();
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0]["kind"], "image_decode");
+    }
+
+    #[test]
+    fn reset_for_tests_clears_strict_state_and_pending_frame_tracking() {
+        let _guard = lock_globals();
+        crate::record::reset_for_tests();
+        set_enabled(true);
+        mark_main_thread();
+        blocking(Blocking::File);
+        frame_began();
+        note_span(
+            "settings.query",
+            crate::record::ns_at(Instant::now()),
+            Duration::from_millis(6),
+        );
+        set_enabled(false);
+
+        crate::record::reset_for_tests();
+
+        assert_eq!(alloc_mark(), 0);
+        set_enabled(true);
+        assert!(findings().is_empty());
+        let started = Instant::now();
+        let slow = PresentedFrame {
+            draw_start: started,
+            layout_start: started,
+            layout: Duration::from_millis(9),
+            prepaint: Duration::from_millis(1),
+            paint: Duration::from_millis(1),
+            draw_end: started + Duration::from_millis(11),
+            submitted_at: started + Duration::from_millis(11),
+            target_presented_at: None,
+        };
+        frame(FrameSlot::Settings, &slow);
+        let settings = &snapshot_json()["frames"]["settings"];
+        assert_eq!(settings["worst_spans"], serde_json::json!([]));
+        assert_eq!(settings["worst_allocations"], 0);
     }
 }

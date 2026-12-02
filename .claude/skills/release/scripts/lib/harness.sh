@@ -10,15 +10,11 @@ signing_identity() {
 }
 
 sparkle_sdk() {
-  local pods="$harness_root/apps/browser/macos/Pods/Sparkle"
   if [ -n "${SPARKLE_SDK:-}" ]; then
     [ -d "$SPARKLE_SDK/Sparkle.framework/Modules" ] || { echo "error: SPARKLE_SDK ($SPARKLE_SDK) holds no Sparkle.framework with Modules" >&2; return 1; }
     printf '%s\n' "$SPARKLE_SDK"
-  elif [ -d "$pods/Sparkle.framework/Modules" ]; then
-    printf '%s\n' "$pods"
   else
-    echo "error: no Sparkle SDK to build the test host with: run pod install, or set SPARKLE_SDK to a folder holding the Sparkle release's Sparkle.framework" >&2
-    return 1
+    "$harness_root/scripts/release/sparkle.sh" || { echo "error: no Sparkle SDK to build the test host with (above): set SPARKLE_SDK to a folder holding the Sparkle release's Sparkle.framework" >&2; return 1; }
   fi
 }
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """live.py --old OLD.app --new NEW.app --out DIR --seed-from DIR [--only N[,N...]] [--triage] [--list]
 
-Live half of the configuration-matrix checker. Runs on a Mac with a screen (mbp2) under the pointer lock.
+Live half of the configuration-matrix checker. Runs on a Mac with a screen (mini) under the pointer lock.
 Seeds the old React Native app and the GPUI port from one RN session.json per configuration, drives the same
 real input in both (cua-driver), and captures each key window over a fixed colour backdrop with WindowServer
 (real Liquid Glass). The sidebar is hidden with cmd-S and floated by hovering the window edge. Minimalism's

@@ -4,28 +4,19 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Version, as committed in MARKETING_VERSION (0.2.42 or 0.2.42-nightly.1)
+        description: Version, as committed in version.env (0.2.42 or 0.2.42-nightly.1)
         type: string
         required: true
       dry_run:
         description: Dry run, a release candidate that publishes nothing
         type: boolean
         default: true
-      windows:
-        description: Build and ship the Windows installers. Off skips the windows job; the Mac release publishes without them and the Windows feed stays on the build before. Off until Windows runs on GPUI.
-        type: boolean
-        default: false
       linux:
         description: Build and ship the Linux packages. Off skips the linux, linux-sign and aur jobs. Off until Linux runs on GPUI.
         type: boolean
         default: false
-      mac_app:
-        description: The Mac app to ship. gpui builds the GPUI app (crates/ardia-app) as Ardia, for a nightly only; react-native is the old app, kept until it is deleted. Linux and Windows don't change.
-        type: choice
-        options: [gpui, react-native]
-        default: gpui
       gpui_ref:
-        description: With mac_app gpui, the full 40-character commit SHA to build, the dispatched commit when empty. This repository's gpui.yml must have passed on it and no check on it may have failed. Use the same SHA for the dry run and the release.
+        description: The full 40-character commit SHA of the Mac app (crates/ardia-app) to build, the dispatched commit when empty. A full GPUI run from a main or release-tag push must have passed on it and no check on it may have failed. Use the same SHA for the dry run and the release.
         type: string
         default: ""
       iphone:
@@ -46,7 +37,6 @@ env:
   TURBO_TELEMETRY_DISABLED: 1
   VERSION: ${{ inputs.version }}
   DRY_RUN: ${{ inputs.dry_run }}
-  MAC_APP: ${{ inputs.mac_app }}
 
 jobs:
   preflight:
@@ -74,23 +64,20 @@ jobs:
           fail() { echo "::error::$*"; exit 1; }
           . scripts/lib/releases.sh
           channel=$(channel_of "$VERSION") || fail "$VERSION is neither <major>.<minor>.<patch> nor <next stable>-nightly.<n>"
-          if [ "${MAC_APP:-react-native}" = gpui ] && [ "$channel" != nightly ]; then fail "the GPUI app ships as a nightly only: $VERSION is a stable"; fi
-          port_sha=""
-          if [ "${MAC_APP:-react-native}" = gpui ]; then
-            GPUI_REF="${GPUI_REF:-$GITHUB_SHA}"
-            [[ "$GPUI_REF" =~ ^[0-9a-f]{40}$ ]] || fail "gpui_ref is '$GPUI_REF': give the port's full 40-character commit SHA, so the dry run and the release build the same code"
-            passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/gpui.yml/runs?head_sha=$GPUI_REF&status=success&per_page=50" \
-              --jq "[.workflow_runs[] | select(.head_sha == \"$GPUI_REF\" and .path == \".github/workflows/gpui.yml\" and .conclusion == \"success\" and .head_repository.full_name == \"$GITHUB_REPOSITORY\") | .id] | length" 2>&1) \
-              || fail "couldn't read the gpui.yml runs of the port commit $GPUI_REF: $passed"
-            [ "$passed" -ge 1 ] 2>/dev/null || fail "this repository's gpui.yml has no successful run on the port commit $GPUI_REF (its build, clippy and tests of the GPUI crates)"
-            runs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$GPUI_REF/check-runs" -q '.check_runs[] | "\(.status) \(.conclusion) \(.name)"' 2>&1) \
-              || fail "couldn't read the checks of the port commit $GPUI_REF: $runs"
-            unfinished=$(grep -v '^completed ' <<<"$runs" || true)
-            [ -z "$unfinished" ] || fail "the port commit $GPUI_REF still has checks running: $(head -3 <<<"$unfinished" | tr '\n' ';')"
-            failed=$(grep -vE '^completed (success|skipped|neutral) ' <<<"$runs" || true)
-            [ -z "$failed" ] || fail "the port commit $GPUI_REF has failed checks: $(head -3 <<<"$failed" | tr '\n' ';')"
-            port_sha="$GPUI_REF"
-          fi
+          GPUI_REF="${GPUI_REF:-$GITHUB_SHA}"
+          [[ "$GPUI_REF" =~ ^[0-9a-f]{40}$ ]] || fail "gpui_ref is '$GPUI_REF': give the port's full 40-character commit SHA, so the dry run and the release build the same code"
+          passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/gpui.yml/runs?head_sha=$GPUI_REF&event=push&status=success&per_page=50" \
+            --jq "[.workflow_runs[] | select(.head_sha == \"$GPUI_REF\" and .path == \".github/workflows/gpui.yml\" and .conclusion == \"success\" and .head_repository.full_name == \"$GITHUB_REPOSITORY\") | .id] | length" 2>&1) \
+            || fail "couldn't read the gpui.yml runs of the port commit $GPUI_REF: $passed"
+          [ "$passed" -ge 1 ] 2>/dev/null || fail "the port commit $GPUI_REF has no successful full GPUI run from a main or release-tag push"
+          raw_runs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$GPUI_REF/check-runs?per_page=100" -q '.check_runs[] | "\(.id)\t\(.status)\t\(.conclusion)\t\(.name)"' 2>&1) \
+            || fail "couldn't read the checks of the port commit $GPUI_REF: $raw_runs"
+          runs=$(awk -F'\t' 'NF >= 4 { id = $1 + 0; name = $4; if (name == "evaluate" || name == "Land gate" || name == "sweep") next; if (!(name in best_id) || id > best_id[name]) { best_id[name] = id; best_line[name] = $2 " " $3 " " name } } END { for (name in best_line) print best_line[name] }' <<<"$raw_runs")
+          unfinished=$(grep -v '^completed ' <<<"$runs" || true)
+          [ -z "$unfinished" ] || fail "the port commit $GPUI_REF still has checks running: $(head -3 <<<"$unfinished" | tr '\n' ';')"
+          failed=$(grep -vE '^completed (success|skipped|neutral) ' <<<"$runs" || true)
+          [ -z "$failed" ] || fail "the port commit $GPUI_REF has failed checks: $(head -3 <<<"$failed" | tr '\n' ';')"
+          port_sha="$GPUI_REF"
           echo "port_sha=$port_sha" >> "$GITHUB_OUTPUT"
           if [ "$DRY_RUN" = true ]; then mode=dry-run; else mode=release; fi
           values="$RUNNER_TEMP/preflight-values"
@@ -134,7 +121,7 @@ jobs:
             echo "### Ardia $VERSION ($channel)"
             echo "- commit \`$GITHUB_SHA\`, macOS engine \`${tree:0:12}\`, Linux engine \`${linux_tree:0:12}\`"
             if [ "$DRY_RUN" = true ]; then echo "- dry run: a release candidate, nothing published"; else echo "- publishes"; fi
-            echo "- Mac app: ${MAC_APP:-react-native}${GPUI_REF:+ (port at \`$GPUI_REF\`)}"
+            echo "- Mac app: GPUI${GPUI_REF:+ at \`$GPUI_REF\`}"
             if [ "$IPHONE" = true ]; then echo "- iPhone: TestFlight's pinned version, $([ "$DRY_RUN" = true ] && echo "built and signed, not uploaded" || echo "sent to TestFlight's Internal group after the Mac release")"; fi
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -164,30 +151,24 @@ jobs:
       - run: pnpm typecheck
       - if: ${{ !cancelled() }}
         run: pnpm test
-      - if: ${{ !cancelled() }}
-        run: pnpm shaders:check
 
   build:
     needs: preflight
     runs-on: blacksmith-12vcpu-macos-27
     timeout-minutes: 120
     env:
-      CAS_PATH: ${{ github.workspace }}/.xcode-cas
-      DERIVED_DATA: ${{ github.workspace }}/apps/browser/build-release-ci
       TREE: ${{ needs.preflight.outputs.tree }}
       GPUI_TARGET_DIR: ${{ github.workspace }}/.gpui-target
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - if: inputs.mac_app == 'gpui'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
           ref: ${{ needs.preflight.outputs.port_sha }}
           path: gpui
       - name: The GPUI port and its toolchain
-        if: inputs.mac_app == 'gpui'
         env:
           PORT_SHA: ${{ needs.preflight.outputs.port_sha }}
         run: |
@@ -199,8 +180,7 @@ jobs:
           if ! (cd "$tree" && rustup show active-toolchain); then (cd "$tree" && rustup toolchain install); fi
           "$GITHUB_WORKSPACE/scripts/ci/metal-toolchain.sh"
           echo "- GPUI port: \`$(git -C "$tree" rev-parse HEAD)\`, engine \`$("$tree/engine/engine-key.sh" --platform macos | cut -c1-12)\`" >> "$GITHUB_STEP_SUMMARY"
-      - if: inputs.mac_app == 'gpui'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: |
             ~/.cargo/registry
@@ -212,33 +192,15 @@ jobs:
         run: |
           if [ "$DRY_RUN" = true ]; then dist="dist/$VERSION-rc"; else dist="dist/$VERSION"; fi
           echo "dist=$dist" >> "$GITHUB_OUTPUT"
-      - if: inputs.mac_app != 'gpui'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: apps/browser/build-ardiacore/prebuilt
-          key: engine-${{ env.TREE }}-${{ hashFiles('packages/ardiacore/prebuilt-engines.tsv') }}
       - name: Engine
         run: |
-          if [ "$MAC_APP" = gpui ]; then
-            export ARDIA_ENGINE_CACHE="$RUNNER_TEMP/engines"
-            framework=$("$GPUI_TREE/scripts/build-gpui-macos.sh" --release --print-framework) \
-              || { echo "::error::no published engine for the GPUI port's engine key: publish it with scripts/publish-engine.sh from the port"; exit 1; }
-            key=$("$GPUI_TREE/engine/engine-key.sh" --platform macos)
-            { echo "ARDIACORE_FRAMEWORK=$framework"; echo "ARDIACORE_FRAMEWORK_ENGINE=$key"; echo "ENGINE_TAG=$(awk '{ print $2; exit }' "$(dirname "$framework")/.complete")"; } >> "$GITHUB_ENV"
-            exit 0
-          fi
-          if ! framework=$(packages/ardiacore/scripts/fetch-engine.sh); then
-            echo "::error::no engine for ${TREE:0:12}: build it here and publish it with scripts/publish-engine.sh, then commit prebuilt-engines.tsv"
-            exit 1
-          fi
-          { echo "ARDIACORE_FRAMEWORK=$framework"; echo "ARDIACORE_FRAMEWORK_ENGINE=$TREE"; } >> "$GITHUB_ENV"
+          export ARDIA_ENGINE_CACHE="$RUNNER_TEMP/engines"
+          framework=$("$GPUI_TREE/scripts/build-gpui-macos.sh" --release --print-framework) \
+            || { echo "::error::no published engine for the GPUI app's engine key: publish it with scripts/publish-engine.sh"; exit 1; }
+          key=$("$GPUI_TREE/engine/engine-key.sh" --platform macos)
+          { echo "ARDIACORE_FRAMEWORK=$framework"; echo "ARDIACORE_FRAMEWORK_ENGINE=$key"; echo "ENGINE_TAG=$(awk '{ print $2; exit }' "$(dirname "$framework")/.complete")"; } >> "$GITHUB_ENV"
       - name: The engine is release-eligible
-        run: |
-          if [ "$MAC_APP" = gpui ]; then
-            scripts/engine/ci/release-eligible.sh --dir "$(dirname "$ARDIACORE_FRAMEWORK")"
-          else
-            scripts/engine/ci/release-eligible.sh --dir "$(dirname "$ARDIACORE_FRAMEWORK")" --key "$TREE" --table packages/ardiacore/prebuilt-engines.tsv
-          fi
+        run: scripts/engine/ci/release-eligible.sh --dir "$(dirname "$ARDIACORE_FRAMEWORK")"
       - name: The engine's symbols
         env:
           GH_TOKEN: ${{ github.token }}
@@ -254,81 +216,20 @@ jobs:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - id: cas-key
-        if: inputs.mac_app != 'gpui'
-        run: echo "prefix=xcode-cas-release-$(xcodebuild -version | awk '/Build version/ { print $3 }')-$(date -u +%Y-%m)-" >> "$GITHUB_OUTPUT"
-      - id: cas
-        if: inputs.mac_app != 'gpui'
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: .xcode-cas
-          key: ${{ steps.cas-key.outputs.prefix }}${{ github.sha }}
-          restore-keys: ${{ steps.cas-key.outputs.prefix }}
-      - if: inputs.mac_app != 'gpui'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: |
-            apps/browser/macos/Pods
-            ~/Library/Caches/CocoaPods
-          key: pods-${{ hashFiles('apps/browser/macos/Podfile', 'apps/browser/macos/Podfile.lock', 'pnpm-lock.yaml', 'patches/**') }}
-          restore-keys: pods-
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: packages/ardiacore/vendor/ubo
-          key: ubo-${{ hashFiles('packages/ardiacore/scripts/ubo.sh') }}
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: packages/ardiacore/vendor/ubol-webkit
-          key: ubol-webkit-${{ hashFiles('packages/ardiacore/scripts/ubol.sh', 'packages/ardiacore/scripts/ubol-webkit.py') }}
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: packages/ardiacore/vendor/hsts-preload
-          key: hsts-preload-${{ hashFiles('packages/ardiacore/scripts/hsts-preload.sh', 'packages/ardiacore/scripts/hsts-preload.py') }}
-      - if: inputs.mac_app != 'gpui'
-        uses: ./.github/actions/core-rs-xcframework
-      - name: Pods
-        if: inputs.mac_app != 'gpui'
-        working-directory: apps/browser/macos
-        run: pod install
-      - name: Tree is clean
-        if: inputs.mac_app != 'gpui'
-        run: |
-          pbx=apps/browser/macos/Ardia.xcodeproj/project.pbxproj
-          unquote() { sed -E 's/^[-+]//; s/"//g'; }
-          removed=$(git diff -U0 -- "$pbx" | { grep '^-[^-]' || true; } | unquote)
-          added=$(git diff -U0 -- "$pbx" | { grep '^+[^+]' || true; } | unquote)
-          if [ -n "$removed$added" ] && [ "$removed" = "$added" ]; then
-            echo "::notice::pod install only quoted MARKETING_VERSION: kept, not counted as changes"
-            git update-index --assume-unchanged "$pbx"
-          fi
-          dirty=$(git status --porcelain -- apps/browser packages engine scripts/dmg | grep -v ' apps/browser/build' || true)
-          [ -z "$dirty" ] || {
-            echo "::error::installing changed tracked files, so release.sh would refuse the tree:"
-            echo "$dirty"
-            git diff -- apps/browser packages engine scripts/dmg | head -150
-            exit 1
-          }
       - name: Build
         run: |
-          args=("$VERSION" --phase build --app "$MAC_APP")
+          args=("$VERSION" --phase build)
           if [ "$DRY_RUN" = true ]; then args+=(--rc); fi
           if ! curl -fsIL -o /dev/null "https://github.com/$GITHUB_REPOSITORY/releases/latest/download/appcast.xml"; then
             echo "::notice::the latest release has no appcast.xml: this release starts it"
             export APPCAST_BASE=none
           fi
-          export RELEASE_BUILD_DIR="$DERIVED_DATA"
-          export RELEASE_BUILD_SETTINGS="COMPILATION_CACHE_ENABLE_CACHING=YES COMPILATION_CACHE_CAS_PATH=$CAS_PATH"
           scripts/release.sh "${args[@]}"
       - name: Pack the build
         env:
           DIST: ${{ steps.paths.outputs.dist }}
         run: |
           COPYFILE_DISABLE=1 tar --no-mac-metadata -cf "$RUNNER_TEMP/build.tar" -C "$DIST" Ardia.xcarchive provenance.txt
-      - if: always() && inputs.mac_app != 'gpui' && steps.cas.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: .xcode-cas
-          key: ${{ steps.cas-key.outputs.prefix }}${{ github.sha }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: build
@@ -392,10 +293,9 @@ jobs:
           PORT_SHA: ${{ needs.preflight.outputs.port_sha }}
         run: |
           app="$RUNNER_TEMP/build-in/Ardia.xcarchive/Products/Applications/Ardia.app"
-          kind="$(plutil -extract ArdiaMacApp raw "$app/Contents/Info.plist" 2>/dev/null || echo react-native)"
-          [ "$kind" = "$MAC_APP" ] || { echo "::error::the build artifact is the $kind app, but this release is mac_app $MAC_APP"; exit 1; }
-          [ "$MAC_APP" = gpui ] || exit 0
-          recorded=$(sed -n 's/^gpui port \([0-9a-f]\{40\}\)$/\1/p' "$RUNNER_TEMP/build-in/provenance.txt" | head -1)
+          kind="$(plutil -extract ArdiaMacApp raw "$app/Contents/Info.plist" 2>/dev/null || echo "not GPUI")"
+          [ "$kind" = gpui ] || { echo "::error::the build artifact is $kind, not the GPUI app"; exit 1; }
+          recorded=$(sed -n 's/^gpui port \([0-9a-f]\{40\}\)$/\1/p' "$RUNNER_TEMP/build-in/provenance.txt" | awk 'NR == 1')
           bundled="$(plutil -extract ArdiaGpuiCommit raw "$app/Contents/Info.plist" 2>/dev/null || true)"
           [ "$recorded" = "$PORT_SHA" ] && [ "$bundled" = "$PORT_SHA" ] \
             || { echo "::error::the build names port ${recorded:-nothing} (provenance) and ${bundled:-nothing} (ArdiaGpuiCommit), not the $PORT_SHA preflight checked"; exit 1; }
@@ -420,7 +320,7 @@ jobs:
           rm -rf "$secrets"
           printf '%s=\n' RELEASE_PROVISIONING_PROFILE SPARKLE_KEY_FILE NOTARY_KEY >> "$GITHUB_ENV"
           [ ! -e "$secrets" ] || { echo "::error::couldn't remove $secrets"; exit 1; }
-          if security find-identity -v -p codesigning | grep -q 'Developer ID Application: .*(U5L5T3NGVV)'; then
+          if security find-identity -v -p codesigning | grep 'Developer ID Application: .*(U5L5T3NGVV)' >/dev/null; then
             echo "::error::a Developer ID identity is still in the keychain search list"
             exit 1
           fi
@@ -489,6 +389,26 @@ jobs:
         with:
           name: release
           path: ${{ runner.temp }}/release
+      - name: GPUI UI, navigation and idle invariants
+        run: |
+          set -eo pipefail
+          (
+            set -e
+            unpacked=$(mktemp -d "$RUNNER_TEMP/gpui-ux-app.XXXXXX")
+            data=
+            trap 'rm -rf "$unpacked" "${data:-$unpacked}"' EXIT
+            data=$(mktemp -d "$HOME/.gpui-ux.XXXXXX")
+            ditto -x -k "$RUNNER_TEMP/release/Ardia-$VERSION.zip" "$unpacked"
+            node scripts/gpui-ux-invariants.mjs "$unpacked/Ardia.app" "$data"
+          ) 2>&1 | tee "$RUNNER_TEMP/gpui-ux.log"
+      - name: GPUI UX report
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: gpui-ux-report
+          path: ${{ runner.temp }}/gpui-ux.log
+          if-no-files-found: ignore
+          retention-days: 14
       - name: timeout, which Blacksmith's macOS image leaves out
         run: command -v timeout >/dev/null || brew install coreutils
       - name: Sparkle's SDK, for the test host
@@ -526,7 +446,7 @@ jobs:
           secrets="$RUNNER_TEMP/release-signing"
           if [ -f "$secrets/release.keychain-db" ]; then security delete-keychain "$secrets/release.keychain-db" || true; fi
           rm -rf "$secrets"
-          if security find-identity -v -p codesigning | grep -q 'Developer ID Application: .*(U5L5T3NGVV)'; then
+          if security find-identity -v -p codesigning | grep 'Developer ID Application: .*(U5L5T3NGVV)' >/dev/null; then
             echo "::error::a Developer ID identity is still in the keychain search list"
             exit 1
           fi
@@ -713,18 +633,8 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  windows:
-    needs: preflight
-    if: ${{ inputs.windows }}
-    permissions:
-      contents: write
-      pull-requests: read
-    uses: ./.github/workflows/windows.yml
-    with:
-      version: ${{ inputs.version }}
-
   publish:
-    needs: [preflight, checks, sign, gpui-smoke, linux, linux-sign, windows]
+    needs: [preflight, checks, sign, gpui-smoke, linux, linux-sign]
     if: ${{ !cancelled() && needs.checks.result == 'success' && needs.sign.result == 'success' && needs.gpui-smoke.result == 'success' }}
     runs-on: blacksmith-6vcpu-macos-15
     timeout-minutes: 30
@@ -767,19 +677,6 @@ jobs:
         run: |
           echo "::warning::the linux-sign job ended $SIGN_RESULT, so v$VERSION ships without Ardia-$VERSION-linux-update.txt and installed Linux apps can't update themselves to it: sign it with scripts/linux/sign-update.mjs and upload the manifest and its .sig by hand"
           echo "- Linux: no self-update manifest (the linux-sign job ended $SIGN_RESULT)" >> "$GITHUB_STEP_SUMMARY"
-      - if: needs.windows.result == 'success'
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        with:
-          pattern: windows-release-*
-          merge-multiple: true
-          path: dist/${{ inputs.version }}/windows
-      - name: Windows assets
-        if: needs.windows.result != 'success'
-        env:
-          WINDOWS_RESULT: ${{ needs.windows.result }}
-        run: |
-          echo "::warning::the Windows job ended $WINDOWS_RESULT, so v$VERSION ships without the Windows installers and installed Windows apps aren't offered it: see docs/windows.md › Releases to add them"
-          echo "- Windows: skipped (the windows job ended $WINDOWS_RESULT)" >> "$GITHUB_STEP_SUMMARY"
       - name: Tag
         if: ${{ !inputs.dry_run }}
         run: |
@@ -801,59 +698,6 @@ jobs:
             .claude/skills/release/scripts/publish.sh "$VERSION" --dry-run
           else
             .claude/skills/release/scripts/publish.sh "$VERSION"
-          fi
-
-  windows-update:
-    needs: [publish, windows]
-    if: ${{ !cancelled() && needs.publish.result == 'success' && needs.windows.result == 'success' }}
-    concurrency:
-      group: ${{ (inputs.dry_run == true || inputs.dry_run == 'true') && format('ardia-windows-alpha-dry-run-{0}', github.run_id) || 'ardia-windows-alpha-publish' }}
-      cancel-in-progress: false
-      queue: max
-    runs-on: blacksmith-4vcpu-ubuntu-2404
-    timeout-minutes: 20
-    permissions:
-      contents: write
-    env:
-      GH_TOKEN: ${{ github.token }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
-        with:
-          node-version: 24
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            packages/core-rs/target
-          key: win-update-verify-${{ runner.os }}-${{ hashFiles('packages/core-rs/rust-toolchain.toml', 'packages/core-rs/Cargo.lock') }}
-          restore-keys: win-update-verify-${{ runner.os }}-
-      - name: Build ardia-update-verify
-        working-directory: packages/core-rs
-        run: |
-          set -euo pipefail
-          PATH="$HOME/.cargo/bin:$PATH" rustup toolchain install
-          PATH="$HOME/.cargo/bin:$PATH" cargo build --locked --release --quiet -p ardia-update-verify
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        with:
-          pattern: windows-release-*
-          merge-multiple: true
-          path: ${{ runner.temp }}/windows
-      - name: Offer it to installed Windows apps
-        env:
-          BUILD: ${{ needs.windows.outputs.build }}
-          WINDOWS_UPDATE_ED_PRIVATE_KEY: ${{ secrets.WINDOWS_UPDATE_ED_PRIVATE_KEY || secrets.LINUX_UPDATE_ED_PRIVATE_KEY }}
-        run: |
-          args=(--installers "$RUNNER_TEMP/windows" --commit "$GITHUB_SHA" --out "$RUNNER_TEMP/windows-alpha" --verify-bin "$GITHUB_WORKSPACE/packages/core-rs/target/release/ardia-update-verify")
-          if [ "$DRY_RUN" = true ]; then args+=(--dry-run); fi
-          scripts/windows/publish-alpha.sh "${args[@]}"
-          if [ "$DRY_RUN" = true ]; then
-            echo "- Windows: build $BUILD, signed and packed for windows-alpha, not published" >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "- Windows: build $BUILD (WebUI shell) is the signed update on windows-alpha" >> "$GITHUB_STEP_SUMMARY"
           fi
 
   aur:

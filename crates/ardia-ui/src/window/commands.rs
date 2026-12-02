@@ -13,7 +13,7 @@ use crate::host::{DevToolsPanel, PageCommand, UtilityWindowKind};
 use crate::msg::{FindMsg, Msg, RenameTarget};
 use crate::pages::{OpenPlan, PageKind, plan_open};
 use crate::popovers::menu_items::link_text;
-use crate::settings::rows::Pane;
+use crate::settings::SettingsDestination;
 use crate::window::browser_window::BrowserWindowView;
 
 fn is_web_page(url: &str) -> bool {
@@ -67,6 +67,12 @@ impl BrowserWindowView {
             window,
             cx,
         );
+    }
+
+    fn window_profile(&self) -> Option<ProfileId> {
+        self.state
+            .window(self.window_id.as_str())
+            .map(|w| w.profile_id.clone())
     }
 
     fn profile_step(&self, delta: i32) -> Option<ProfileId> {
@@ -192,14 +198,32 @@ impl BrowserWindowView {
             .unwrap_or_default()
     }
 
-    fn copy_url(&mut self, markdown: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn command_page(&self, command: Command) -> Option<Arc<Tab>> {
+        if command.acts_on_peek()
+            && let Some(peek) = self.state.shown_peek(self.window_id.as_str())
+            && let Some(page) = self.state.tab(peek.tab_id.as_str())
+        {
+            ardia_telemetry::counts::count("peek_page_commands");
+            return Some(page.clone());
+        }
+        self.active_tab()
+    }
+
+    fn copy_url(
+        &mut self,
+        markdown: bool,
+        page: Option<Arc<Tab>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let selected: Vec<Arc<Tab>> = self
             .selected_tabs()
             .iter()
             .filter_map(|id| self.state.tab(id.as_str()).cloned())
             .filter(|t| !t.url.is_empty())
             .collect();
-        if selected.len() > 1 {
+        let peek_shown = self.state.shown_peek(self.window_id.as_str()).is_some();
+        if selected.len() > 1 && !peek_shown {
             let refs: Vec<&Tab> = selected.iter().map(|t| t.as_ref()).collect();
             if let Some(text) = link_text(&refs, markdown) {
                 ardia_telemetry::counts::count("url_copies");
@@ -209,7 +233,7 @@ impl BrowserWindowView {
             }
             return;
         }
-        let Some(tab) = self.active_tab().filter(|t| !t.url.is_empty()) else {
+        let Some(tab) = page.filter(|t| !t.url.is_empty()) else {
             return;
         };
         let Some(text) = link_text(&[tab.as_ref()], markdown) else {
@@ -414,11 +438,18 @@ impl BrowserWindowView {
                     .filter(|c| c.parent_id.as_ref() == Some(&at.id))
                     .cloned()
                     .collect();
-                let mut filed = Vec::new();
+                let mut child_by_tab: std::collections::HashMap<&TabId, usize> =
+                    std::collections::HashMap::new();
+                for (ix, child) in children.iter().enumerate() {
+                    for tab in &child.tab_ids {
+                        child_by_tab.entry(tab).or_insert(ix);
+                    }
+                }
+                let mut filed = std::collections::HashSet::new();
                 for tab in &at.tab_ids {
-                    if let Some(child) = children.iter().find(|c| c.tab_ids.contains(tab)) {
-                        if !filed.contains(&child.id) {
-                            filed.push(child.id.clone());
+                    if let Some(&ix) = child_by_tab.get(tab) {
+                        let child = &children[ix];
+                        if filed.insert(child.id.clone()) {
                             stack.push((Arc::clone(child), Some(folder.clone())));
                         }
                         continue;
@@ -571,11 +602,12 @@ impl BrowserWindowView {
     pub(crate) fn run_pressed_command(
         &mut self,
         id: &str,
+        shortcut_modifiers: Option<ardia_state::shortcuts::Modifiers>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if !self.press_shown_tab_number(id, window, cx) {
-            self.run_command(id, window, cx);
+            self.run_command_with_modifiers(id, shortcut_modifiers, window, cx);
         }
     }
 
@@ -608,6 +640,16 @@ impl BrowserWindowView {
     }
 
     pub(crate) fn run_command(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.run_command_with_modifiers(id, None, window, cx);
+    }
+
+    fn run_command_with_modifiers(
+        &mut self,
+        id: &str,
+        shortcut_modifiers: Option<ardia_state::shortcuts::Modifiers>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if id == crate::sidebar::strip_modes::STRIP_LIST_COMMAND {
             ardia_telemetry::counts::count("tab_strip_list_opens_from_count");
             crate::sidebar::search_tabs::open(self, window, cx);
@@ -790,7 +832,7 @@ impl BrowserWindowView {
             return;
         }
         let window_id = self.window_id.clone();
-        let active = self.active_tab();
+        let active = self.command_page(command);
         let tab = active.as_ref().map(|t| t.id.clone());
         let send = |this: &mut Self, msg: Msg, window: &mut Window, cx: &mut Context<Self>| {
             this.handle(msg, window, cx)
@@ -848,6 +890,12 @@ impl BrowserWindowView {
             }
             Command::CloseTab if arg.is_none() && self.panel.is_open() && !self.panel.is_hero() => {
                 self.close_panel(window, cx)
+            }
+            Command::CloseTab
+                if arg.is_none() && self.state.shown_peek(window_id.as_str()).is_some() =>
+            {
+                ardia_telemetry::counts::count("close_tab_closed_peek");
+                self.dispatch(Action::ClosePeek { window: window_id }, window, cx)
             }
             Command::CloseTab if self.selected_tabs().len() > 1 => {
                 let tabs = self.selected_tabs();
@@ -910,8 +958,8 @@ impl BrowserWindowView {
             Command::UndoClearTabs => {
                 self.dispatch(Action::UndoClear { window: window_id }, window, cx)
             }
-            Command::CopyUrl => self.copy_url(false, window, cx),
-            Command::CopyUrlAsMarkdown => self.copy_url(true, window, cx),
+            Command::CopyUrl => self.copy_url(false, active, window, cx),
+            Command::CopyUrlAsMarkdown => self.copy_url(true, active, window, cx),
             Command::FindInPage | Command::FindAndReplace if arg.is_some() => {
                 let find = if matches!(command, Command::FindInPage) {
                     FindMsg::Open
@@ -967,8 +1015,16 @@ impl BrowserWindowView {
                         Command::ZoomOut => -1,
                         _ => 0,
                     };
-                    send(self, Msg::Zoom { tab, step }, window, cx);
-                    self.site_msg(crate::site::SiteMsg::ZoomChanged, window, cx);
+                    send(
+                        self,
+                        Msg::Zoom {
+                            tab: tab.clone(),
+                            step,
+                        },
+                        window,
+                        cx,
+                    );
+                    self.site_msg(crate::site::SiteMsg::ZoomChanged(tab), window, cx);
                 }
             }
             Command::DevTools
@@ -986,19 +1042,8 @@ impl BrowserWindowView {
             }
             Command::ViewSource => {
                 if let Some(page) = active.as_ref().filter(|t| is_web_page(&t.url)) {
-                    self.dispatch(
-                        Action::NewTab {
-                            window: window_id,
-                            tab: NewTab {
-                                url: Some(format!("view-source:{}", page.url)),
-                                opener: Some(page.id.clone()),
-                                profile: Some(page.profile_id.clone()),
-                                ..NewTab::default()
-                            },
-                        },
-                        window,
-                        cx,
-                    );
+                    self.host
+                        .page_command(page.id.clone(), PageCommand::ViewSource);
                 }
             }
             Command::NextTab => self.dispatch(
@@ -1028,7 +1073,27 @@ impl BrowserWindowView {
                         self.dispatch(Action::ActivateTab { tab }, window, cx)
                     }
                     crate::sidebar::tab_switcher::Step::Opened => {
-                        if !self.host.switcher_keys_held() {
+                        use ardia_state::ctrl_tab_keys::{SWITCHER_BACKWARD, SWITCHER_FORWARD};
+                        use ardia_state::shortcuts::{Modifiers, Platform};
+
+                        let binding = if arg == Some("backward") {
+                            SWITCHER_BACKWARD
+                        } else {
+                            SWITCHER_FORWARD
+                        };
+                        self.switcher_modifiers = shortcut_modifiers.unwrap_or_else(|| {
+                            self.state
+                                .shortcut_map(Platform::current())
+                                .primary(binding)
+                                .map_or(Modifiers::NONE, |shortcut| shortcut.modifiers)
+                        });
+                        let modifiers = self.switcher_modifiers;
+                        let can_track_release =
+                            shortcut_modifiers.is_none() || window.is_window_active();
+                        if !can_track_release
+                            || !(modifiers.control || modifiers.command || modifiers.option)
+                            || !self.host.switcher_keys_held(modifiers)
+                        {
                             self.run_command(crate::sidebar::tab_switcher::COMMIT_ID, window, cx);
                             return;
                         }
@@ -1173,16 +1238,23 @@ impl BrowserWindowView {
                 window,
                 cx,
             ),
-            Command::OpenSettings => {
-                send(self, Msg::Utility(UtilityWindowKind::Settings), window, cx)
+            Command::OpenSettings
+            | Command::ManagePlugins
+            | Command::ManageExtensions
+            | Command::Autofill
+            | Command::KeyboardShortcuts => {
+                let msg =
+                    match SettingsDestination::from_command(command, arg, self.window_profile()) {
+                        Some(Some(destination)) => Msg::SettingsTo(destination),
+                        _ => Msg::Utility(UtilityWindowKind::Settings),
+                    };
+                send(self, msg, window, cx)
             }
             Command::ClearBrowsingData => {
                 crate::pages::history::request_clear_data(&window_id);
                 self.open_internal(PageKind::History, window, cx);
                 cx.notify();
             }
-            Command::ManagePlugins => send(self, Msg::SettingsAt(Pane::Plugins), window, cx),
-            Command::ManageExtensions => send(self, Msg::SettingsAt(Pane::Extensions), window, cx),
             Command::PinExtensions => send(self, Msg::PinDialog(true), window, cx),
             Command::AddExtension => send(
                 self,
@@ -1209,8 +1281,6 @@ impl BrowserWindowView {
                     );
                 }
             }
-            Command::Autofill => send(self, Msg::SettingsAt(Pane::Autofill), window, cx),
-            Command::KeyboardShortcuts => send(self, Msg::SettingsAt(Pane::Shortcuts), window, cx),
             Command::ImportBrowserData => {
                 send(self, Msg::Utility(UtilityWindowKind::Import), window, cx)
             }

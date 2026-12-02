@@ -141,6 +141,18 @@ static BOOL OnlySoftDiscardKeeps(NSArray<NSNumber*>* kept) {
   return tuple.IsValid() ? base::SysUTF8ToNSString(tuple.Serialize()) : @"";
 }
 
+- (NSString*)documentOrigin {
+  if (!_contents) {
+    return nil;
+  }
+  content::NavigationEntry* entry = _contents->GetController().GetLastCommittedEntry();
+  if (!entry || entry->IsInitialEntry()) {
+    return nil;
+  }
+  const url::Origin& origin = _contents->GetPrimaryMainFrame()->GetLastCommittedOrigin();
+  return origin.opaque() ? @"" : base::SysUTF8ToNSString(origin.Serialize());
+}
+
 - (id)suppressInput {
   return _contents ? [[ArdiaCoreInputSuppression alloc] initWithContents:_contents] : nil;
 }

@@ -200,7 +200,6 @@ pub fn shown_downloads(state: &BrowserState, window: &WindowId) -> ShownDownload
                 .downloads
                 .items()
                 .iter()
-                .rev()
                 .filter(|download| download_visible_in(state, download, window))
                 .cloned()
                 .collect()
@@ -1066,7 +1065,14 @@ mod tests {
             "a deleted file can't be trashed"
         );
         let kept = download_menu(&done, true, false);
-        assert_eq!(kept.last().unwrap().title, "Move to Trash");
+        assert_eq!(
+            kept.last().unwrap().title,
+            if cfg!(target_os = "windows") {
+                "Move to Recycle Bin"
+            } else {
+                "Move to Trash"
+            }
+        );
     }
 
     #[test]
@@ -1104,5 +1110,88 @@ mod tests {
             "a newly finished download checks the files again"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shown_downloads_lists_newest_first_for_live_and_saved_downloads() {
+        let store = ardia_state::BrowserStore::in_memory(
+            BrowserState::from_session(
+                ardia_state::persistence::session::SessionData::fresh(Default::default()),
+                0,
+            ),
+            ardia_state::ids::IdGen::with_launch("downloads-order"),
+        );
+        let window = store
+            .dispatch(Action::OpenWindow {
+                kind: WindowKind::Main,
+                profile: None,
+                url: None,
+                frame: None,
+            })
+            .expect("window opens")
+            .window
+            .expect("window id");
+        let mut state = (*store.snapshot()).clone();
+        let make = |id: &str, name: &str, start_time: f64| {
+            let mut d = download(DownloadState::Finished);
+            d.id = DownloadId::new(id);
+            d.filename = name.into();
+            d.url = format!("https://files.example/{name}");
+            d.path = format!("/nowhere/{name}");
+            d.start_time = Some(start_time);
+            d
+        };
+        let mut live = DownloadList::default();
+        live.upsert(make("oldest", "oldest.zip", 1_000.0));
+        live.upsert(make("newer", "newer.zip", 2_000.0));
+        live.upsert(make("newest", "newest.zip", 3_000.0));
+        state.downloads = Arc::new(live.clone());
+        let shown = shown_downloads(&state, &window);
+        let live_ids: Vec<&str> = shown.items.iter().map(|d| d.id.as_str()).collect();
+        let live_keys: Vec<&str> = shown.keys.iter().map(|k| k.as_ref()).collect();
+        assert_eq!(live_ids, ["newest", "newer", "oldest"]);
+        assert_eq!(live_keys, ["newest", "newer", "oldest"]);
+
+        state.downloads = Arc::new(DownloadList::from_saved(live.saved()));
+        let saved = shown_downloads(&state, &window);
+        let saved_names: Vec<&str> = saved.items.iter().map(|d| d.filename.as_str()).collect();
+        assert_eq!(saved_names, ["newest.zip", "newer.zip", "oldest.zip"]);
+    }
+
+    #[gpui::test]
+    fn the_downloads_page_renders_newest_download_above_older_ones(cx: &mut gpui::TestAppContext) {
+        let browser = crate::tests::support::Browser::open(cx);
+        for (id, start_time) in [("oldest", 1_000.0), ("newer", 2_000.0), ("newest", 3_000.0)] {
+            let mut d = download(DownloadState::Finished);
+            d.id = DownloadId::new(id);
+            d.filename = format!("{id}.zip");
+            d.url = format!("https://files.example/{id}.zip");
+            d.path = format!("/nowhere/{id}.zip");
+            d.start_time = Some(start_time);
+            browser.act(
+                cx,
+                Action::UpsertDownload {
+                    download: Box::new(d),
+                },
+            );
+        }
+        browser.new_tab(cx, "ardia://downloads");
+        browser.redraw(cx);
+        let newest = browser
+            .bounds(cx, "download-more-newest")
+            .expect("newest download card");
+        let newer = browser
+            .bounds(cx, "download-more-newer")
+            .expect("newer download card");
+        let oldest = browser
+            .bounds(cx, "download-more-oldest")
+            .expect("oldest download card");
+        assert!(
+            newest.top() < newer.top() && newer.top() < oldest.top(),
+            "newest ({:?}) < newer ({:?}) < oldest ({:?})",
+            newest.top(),
+            newer.top(),
+            oldest.top()
+        );
     }
 }

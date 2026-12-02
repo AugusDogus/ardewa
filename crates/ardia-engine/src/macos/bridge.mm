@@ -103,6 +103,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <map>
+#include <set>
 #include <pthread.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -205,6 +206,48 @@ static NSString *StageSharedImage(NSData *image) {
 @end
 
 namespace {
+void ReplyForDelegateAttempt(uint64_t attempt, BOOL quit);
+}
+
+@interface ABExpiredDelegateAttempt : NSObject
+@property(nonatomic, assign) uint64_t attempt;
+@property(nonatomic, weak) id delegate;
+@end
+
+@implementation ABExpiredDelegateAttempt
+@end
+
+@interface ABTerminateAppProxy : NSProxy
+@property(nonatomic, assign) uint64_t attempt;
+@property(nonatomic, strong) NSApplication *target;
+@end
+
+@implementation ABTerminateAppProxy
+
+- (void)replyToApplicationShouldTerminate:(BOOL)shouldTerminate {
+  ReplyForDelegateAttempt(self.attempt, shouldTerminate);
+}
+
+- (BOOL)respondsToSelector:(SEL)aSelector {
+  if (aSelector == @selector(replyToApplicationShouldTerminate:)) return YES;
+  return [self.target respondsToSelector:aSelector];
+}
+
+- (BOOL)isKindOfClass:(Class)aClass {
+  return [self.target isKindOfClass:aClass];
+}
+
+- (NSMethodSignature *)methodSignatureForSelector:(SEL)sel {
+  return [self.target methodSignatureForSelector:sel];
+}
+
+- (void)forwardInvocation:(NSInvocation *)invocation {
+  [invocation invokeWithTarget:self.target];
+}
+
+@end
+
+namespace {
 
 ArdiaBridgeHost gHost = {};
 std::atomic<bool> gHostInstalled{false};
@@ -219,6 +262,7 @@ bool gScrollObserverWanted = false;
 std::atomic<bool> gGuardInstalled{false};
 
 NSString *const kBadArgument = @"ArdiaBadArgument";
+NSString *const kUnknownProfile = @"ArdiaUnknownProfile";
 
 [[noreturn]] void Bad(NSString *what) {
   @throw [NSException exceptionWithName:kBadArgument reason:what userInfo:nil];
@@ -379,9 +423,208 @@ uint64_t gTerminateAsked = 0;
 uint64_t gTerminateAsks = 0;
 double gTerminateCheckSeconds = 30;
 
-void AnswerTerminate(bool quit) {
+using TerminateReply = NSApplicationTerminateReply (*)(id, SEL, NSApplication *);
+
+std::set<IMP> &TerminateWrappers() {
+  static std::set<IMP> wrappers;
+  return wrappers;
+}
+
+id gTerminateDelegate = nil;
+IMP gTerminateDelegateAnswer = nullptr;
+bool gAnsweringTerminate = false;
+uint64_t gDelegateTerminateAsked = 0;
+id gDelegateTerminateWaiting = nil;
+IMP gReplyToTerminate = nullptr;
+bool gBridgeReplyingTerminate = false;
+
+NSMutableArray<ABExpiredDelegateAttempt *> *ExpiredAsyncDelegates() {
+  static NSMutableArray<ABExpiredDelegateAttempt *> *expired = [NSMutableArray array];
+  return expired;
+}
+
+void PruneExpiredAsyncDelegates() {
+  NSMutableArray<ABExpiredDelegateAttempt *> *expired = ExpiredAsyncDelegates();
+  for (NSInteger i = (NSInteger)expired.count - 1; i >= 0; --i) {
+    if (!expired[(NSUInteger)i].delegate) [expired removeObjectAtIndex:(NSUInteger)i];
+  }
+}
+
+void RetireExpiredAsyncAttempt(uint64_t attempt) {
+  if (attempt == 0) return;
+  NSMutableArray<ABExpiredDelegateAttempt *> *expired = ExpiredAsyncDelegates();
+  for (NSInteger i = (NSInteger)expired.count - 1; i >= 0; --i) {
+    if (expired[(NSUInteger)i].attempt == attempt) [expired removeObjectAtIndex:(NSUInteger)i];
+  }
+}
+
+bool HasLiveExpiredAsyncDelegate() {
+  PruneExpiredAsyncDelegates();
+  return ExpiredAsyncDelegates().count > 0;
+}
+
+NSString *NativeQuit(uint64_t asked) {
+  return [NSString stringWithFormat:@"%llu", (unsigned long long)asked];
+}
+
+bool ParseTerminateAttempt(NSDictionary *args, uint64_t *out) {
+  id value = args[@"attempt"];
+  if (!value || value == NSNull.null) {
+    *out = 0;
+    return true;
+  }
+  if (![value isKindOfClass:NSString.class]) return false;
+  NSString *text = (NSString *)value;
+  const NSUInteger len = text.length;
+  if (len == 0 || (len > 1 && [text characterAtIndex:0] == '0')) return false;
+  uint64_t parsed = 0;
+  for (NSUInteger i = 0; i < len; ++i) {
+    const unichar c = [text characterAtIndex:i];
+    if (c < '0' || c > '9') return false;
+    const uint64_t digit = (uint64_t)(c - '0');
+    if (parsed > (UINT64_MAX - digit) / 10) return false;
+    parsed = parsed * 10 + digit;
+  }
+  if (parsed == 0) return false;
+  *out = parsed;
+  return true;
+}
+
+void CallOriginalReplyToTerminate(id app, SEL cmd, BOOL quit) {
+  if (gReplyToTerminate) {
+    reinterpret_cast<void (*)(id, SEL, BOOL)>(gReplyToTerminate)(app, cmd, quit);
+  } else {
+    [app replyToApplicationShouldTerminate:quit];
+  }
+}
+
+void ReplyToTerminate(bool quit) {
+  gBridgeReplyingTerminate = true;
+  @try {
+    [NSApp replyToApplicationShouldTerminate:quit ? YES : NO];
+  } @finally {
+    gBridgeReplyingTerminate = false;
+  }
+}
+
+void ReplyForDelegateAttempt(uint64_t attempt, BOOL quit) {
+  if (attempt == 0 || attempt != gDelegateTerminateAsked) {
+    RetireExpiredAsyncAttempt(attempt);
+    NSLog(@"[ardia-engine] a late delegate reply for an ended system quit was ignored");
+    return;
+  }
+  gDelegateTerminateAsked = 0;
+  gDelegateTerminateWaiting = nil;
+  ReplyToTerminate(quit ? true : false);
+}
+
+void ReplyToTerminateGuarded(id app, SEL cmd, BOOL quit) {
+  if (gBridgeReplyingTerminate) {
+    CallOriginalReplyToTerminate(app, cmd, quit);
+    return;
+  }
+  if (gDelegateTerminateAsked != 0) {
+    if (HasLiveExpiredAsyncDelegate()) {
+      [ExpiredAsyncDelegates() removeObjectAtIndex:0];
+      NSLog(@"[ardia-engine] an untagged delegate reply while a timed-out delegate is still live was ignored");
+      return;
+    }
+    gDelegateTerminateAsked = 0;
+    gDelegateTerminateWaiting = nil;
+    CallOriginalReplyToTerminate(app, cmd, quit);
+    return;
+  }
+  if (HasLiveExpiredAsyncDelegate()) {
+    [ExpiredAsyncDelegates() removeObjectAtIndex:0];
+    NSLog(@"[ardia-engine] a late delegate reply for an ended system quit was ignored");
+    return;
+  }
+  if (gTerminateAsked != 0) {
+    NSLog(@"[ardia-engine] a late delegate reply for an ended system quit was ignored");
+    return;
+  }
+  CallOriginalReplyToTerminate(app, cmd, quit);
+}
+
+void InstallReplyToTerminateHook() {
+  if (!NSApp) return;
+  Class app = [NSApp class];
+  const SEL cmd = @selector(replyToApplicationShouldTerminate:);
+  Method method = class_getInstanceMethod(app, cmd);
+  if (!method) return;
+  const IMP current = method_getImplementation(method);
+  const IMP guarded = reinterpret_cast<IMP>(ReplyToTerminateGuarded);
+  if (current == guarded) return;
+  gReplyToTerminate = current;
+  class_replaceMethod(app, cmd, guarded, method_getTypeEncoding(method));
+}
+
+void CheckDelegateTerminate(uint64_t asked) {
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(gTerminateCheckSeconds * NSEC_PER_SEC)),
+                 dispatch_get_main_queue(), ^{
+                   if (gDelegateTerminateAsked != asked) return;
+                   NSLog(@"[ardia-engine] the app delegate didn't finish answering the system quit in time, so it is cancelled");
+                   id expired = gDelegateTerminateWaiting;
+                   gDelegateTerminateAsked = 0;
+                   gDelegateTerminateWaiting = nil;
+                   if (expired) {
+                     ABExpiredDelegateAttempt *entry = [ABExpiredDelegateAttempt new];
+                     entry.attempt = asked;
+                     entry.delegate = expired;
+                     [ExpiredAsyncDelegates() addObject:entry];
+                   }
+                   ReplyToTerminate(false);
+                 });
+}
+
+NSApplicationTerminateReply DelegateAnswer(IMP own, id delegate, uint64_t answering) {
+  ABTerminateAppProxy *proxy = [ABTerminateAppProxy alloc];
+  proxy.attempt = answering;
+  proxy.target = NSApp;
+  gAnsweringTerminate = true;
+  @try {
+    const NSApplicationTerminateReply reply = reinterpret_cast<TerminateReply>(own)(
+        delegate, @selector(applicationShouldTerminate:), reinterpret_cast<NSApplication *>(proxy));
+    gAnsweringTerminate = false;
+    return reply;
+  } @catch (NSException *exception) {
+    gAnsweringTerminate = false;
+    gDelegateTerminateAsked = 0;
+    gDelegateTerminateWaiting = nil;
+    NSLog(@"[ardia-engine] the app delegate failed answering the system quit, so it is cancelled: %@",
+          exception.reason);
+    ReplyToTerminate(false);
+    @throw;
+  }
+}
+
+bool AnswerTerminate(bool quit, uint64_t asked) {
+  if (gTerminateAsked == 0 || (asked != 0 && asked != gTerminateAsked)) {
+    NSLog(@"[ardia-engine] an answer for a system quit that already ended was ignored");
+    return false;
+  }
+  const uint64_t answering = gTerminateAsked;
   gTerminateAsked = 0;
-  [NSApp replyToApplicationShouldTerminate:quit];
+  id delegate = gTerminateDelegate;
+  IMP own = gTerminateDelegateAnswer;
+  gTerminateDelegate = nil;
+  gTerminateDelegateAnswer = nullptr;
+  if (quit && delegate && own) {
+    InstallReplyToTerminateHook();
+    gDelegateTerminateAsked = answering;
+    gDelegateTerminateWaiting = delegate;
+    const NSApplicationTerminateReply reply = DelegateAnswer(own, delegate, answering);
+    if (reply == NSTerminateLater) {
+      if (gDelegateTerminateAsked == answering) CheckDelegateTerminate(answering);
+      return true;
+    }
+    gDelegateTerminateAsked = 0;
+    gDelegateTerminateWaiting = nil;
+    ReplyToTerminate(reply == NSTerminateNow);
+    return true;
+  }
+  ReplyToTerminate(quit);
+  return true;
 }
 
 void CheckTerminateHeld(uint64_t asked) {
@@ -390,18 +633,37 @@ void CheckTerminateHeld(uint64_t asked) {
                    if (gTerminateAsked != asked) return;
                    if (Decide(@{@"question" : @"holdsTerminate"}, false)) return CheckTerminateHeld(asked);
                    NSLog(@"[ardia-engine] nothing is answering the system quit, so it is cancelled");
-                   AnswerTerminate(false);
-                   Emit(@{@"event" : @"menuCommand", @"command" : @"terminateUnanswered"});
+                   if (AnswerTerminate(false, asked))
+                     Emit(@{@"event" : @"menuCommand", @"command" : @"terminateUnanswered", @"arg" : NativeQuit(asked)});
                  });
 }
 
-NSApplicationTerminateReply AskHostBeforeTerminating(id, SEL, NSApplication *) {
-  if (!Hosted() || !gHost.event) return NSTerminateNow;
+NSApplicationTerminateReply BeginTerminateAsk(id delegate, IMP own) {
+  gDelegateTerminateAsked = 0;
+  gDelegateTerminateWaiting = nil;
+  gTerminateDelegate = delegate;
+  gTerminateDelegateAnswer = own;
   const uint64_t asked = ++gTerminateAsks;
   gTerminateAsked = asked;
-  Emit(@{@"event" : @"menuCommand", @"command" : @"terminateRequested"});
+  Emit(@{@"event" : @"menuCommand", @"command" : @"terminateRequested", @"arg" : NativeQuit(asked)});
   CheckTerminateHeld(asked);
   return NSTerminateLater;
+}
+
+NSApplicationTerminateReply AskHostBeforeTerminating(id, SEL, NSApplication *) {
+  if (gAnsweringTerminate || !Hosted() || !gHost.event) return NSTerminateNow;
+  return BeginTerminateAsk(nil, nullptr);
+}
+
+IMP AskHostBefore(IMP own) {
+  const IMP wrapper = imp_implementationWithBlock(^NSApplicationTerminateReply(id delegate, NSApplication *app) {
+    const SEL cmd = @selector(applicationShouldTerminate:);
+    if (gAnsweringTerminate || !Hosted() || !gHost.event)
+      return reinterpret_cast<TerminateReply>(own)(delegate, cmd, app);
+    return BeginTerminateAsk(delegate, own);
+  });
+  TerminateWrappers().insert(wrapper);
+  return wrapper;
 }
 
 IMP gSetAppDelegate = nullptr;
@@ -410,10 +672,16 @@ bool gAskHostBeforeTerminating = false;
 bool AsksHostBeforeTerminating(id delegate) {
   if (!delegate) return false;
   const IMP asks = reinterpret_cast<IMP>(AskHostBeforeTerminating);
+  const SEL cmd = @selector(applicationShouldTerminate:);
   Class cls = object_getClass(delegate);
-  Method method = class_getInstanceMethod(cls, @selector(applicationShouldTerminate:));
-  if (!method) return class_addMethod(cls, @selector(applicationShouldTerminate:), asks, "Q@:@");
-  return method_getImplementation(method) == asks;
+  Method method = class_getInstanceMethod(cls, cmd);
+  if (!method) return class_addMethod(cls, cmd, asks, "Q@:@");
+  const IMP current = method_getImplementation(method);
+  if (current == asks || TerminateWrappers().count(current)) return true;
+  const IMP wrapper = AskHostBefore(current);
+  if (!class_addMethod(cls, cmd, wrapper, method_getTypeEncoding(method)))
+    method_setImplementation(class_getInstanceMethod(cls, cmd), wrapper);
+  return true;
 }
 
 id HostAppDelegate() {
@@ -426,10 +694,11 @@ void SetAppDelegateAskingHost(id app, SEL cmd, id delegate) {
   const bool asks = AsksHostBeforeTerminating(delegate);
   reinterpret_cast<void (*)(id, SEL, id)>(gSetAppDelegate)(app, cmd, delegate);
   if (gAskHostBeforeTerminating && !asks)
-    NSLog(@"[ardia-engine] the new app delegate answers quits itself, so a system quit won't ask Ardia first");
+    NSLog(@"[ardia-engine] the new app delegate couldn't be made to ask Ardia before a system quit");
 }
 
 bool AskBeforeTerminating() {
+  InstallReplyToTerminateHook();
   if (!gSetAppDelegate) {
     Class app = [NSApp class];
     gSetAppDelegate = class_getMethodImplementation(app, @selector(setDelegate:));
@@ -980,8 +1249,14 @@ ArdiaCoreTab *NeedTab(NSDictionary *args, NSString *key) {
 }
 
 ArdiaCoreProfile *NeedProfile(NSDictionary *args, NSString *key) {
-  ArdiaCoreProfile *profile = ProfileFor(Ident(args, key));
-  if (!profile) Bad([NSString stringWithFormat:@"%@ is not a loaded profile", key]);
+  const uint64_t ident = Ident(args, key);
+  if (!ident) Bad([NSString stringWithFormat:@"%@ must be a profile id", key]);
+  ArdiaCoreProfile *profile = ProfileFor(ident);
+  if (!profile) {
+    @throw [NSException exceptionWithName:kUnknownProfile
+                                   reason:[NSString stringWithFormat:@"%@ is not a loaded profile", key]
+                                 userInfo:nil];
+  }
   return profile;
 }
 
@@ -1147,6 +1422,10 @@ bool Listening() {
 
 - (void)engine:(ArdiaCoreEngine *)engine extensionInstallFailed:(NSString *)message tab:(ArdiaCoreTab *)tab {
   Emit(@{@"event" : @"extensionInstallFailed", @"tab" : @(TabIdent(tab)), @"message" : message ?: @""});
+}
+
+- (void)engine:(ArdiaCoreEngine *)engine extensionFilesDropped:(NSArray<NSString *> *)paths tab:(ArdiaCoreTab *)tab {
+  Emit(@{@"event" : @"extensionFilesDropped", @"tab" : @(TabIdent(tab)), @"paths" : paths ?: @[]});
 }
 
 - (void)engine:(ArdiaCoreEngine *)engine deviceChooser:(NSDictionary<NSString *, id> *)chooser tab:(ArdiaCoreTab *)tab {
@@ -1410,6 +1689,31 @@ static void EmitTitle(ArdiaCoreTab *tab, NSString *event) {
 - (NSDictionary<NSString *, id> *)tab:(ArdiaCoreTab *)tab runContextMenu:(NSDictionary<NSString *, id> *)menu {
   id answer = Answer(@{@"question" : @"runContextMenu", @"tab" : @(TabIdent(tab)), @"menu" : menu ?: @{}});
   return [answer isKindOfClass:NSDictionary.class] ? answer : nil;
+}
+
+static uint64_t OwnerWindowIdent(ArdiaCoreTab *tab) {
+  ArdiaCoreProfile *profile = tab.profile;
+  if (!profile) return 0;
+  for (ArdiaCoreWindow *core in [Windows() liveObjects])
+    if ([[core tabsForProfile:profile] containsObject:tab]) return WindowIdent(core);
+  return 0;
+}
+
+- (NSArray<NSString *> *)tab:(ArdiaCoreTab *)tab answerFileChooser:(NSDictionary<NSString *, id> *)chooser {
+  if (![chooser isKindOfClass:NSDictionary.class]) return nil;
+  NSMutableDictionary *question = [chooser mutableCopy];
+  question[@"question"] = @"armedFileChooser";
+  question[@"tab"] = @(TabIdent(tab));
+  const uint64_t window = OwnerWindowIdent(tab);
+  if (window) question[@"window"] = @(window);
+  id answer = Answer(question);
+  if (![answer isKindOfClass:NSDictionary.class] || ![answer[@"handled"] isEqual:@YES]) return nil;
+  NSMutableArray<NSString *> *picks = [NSMutableArray array];
+  for (id path in [answer[@"paths"] isKindOfClass:NSArray.class] ? answer[@"paths"] : @[])
+    if ([path isKindOfClass:NSString.class] && [path length]) [picks addObject:path];
+  NSLog(@"[ardia-engine] file chooser answered for the ardia command: %@",
+        picks.count ? [NSString stringWithFormat:@"chose %lu", (unsigned long)picks.count] : @"cancelled");
+  return picks;
 }
 
 - (void)tab:(ArdiaCoreTab *)tab navigationBecameDownload:(NSString *)url {
@@ -1759,6 +2063,10 @@ ArdiaBridgeStatus Guarded(Body body) {
     @try {
       return body();
     } @catch (NSException *exception) {
+      if ([exception.name isEqualToString:kUnknownProfile]) {
+        NSLog(@"[ardia-engine] unknown profile: %@", exception.reason);
+        return ARDIA_BRIDGE_UNKNOWN_PROFILE;
+      }
       if ([exception.name isEqualToString:kBadArgument]) {
         NSLog(@"[ardia-engine] bad argument: %@", exception.reason);
         return ARDIA_BRIDGE_BAD_ARGUMENT;
@@ -1921,8 +2229,13 @@ NSDictionary<NSString *, EngineOp> *EngineOps() {
         return nil;
       },
       @"answerTerminate" : ^id(ArdiaCoreEngine *, NSDictionary *a) {
-        AnswerTerminate(Flag(a, @"quit"));
-        return nil;
+        id quitVal = a[@"quit"];
+        if (![quitVal isKindOfClass:NSNumber.class] ||
+            CFGetTypeID((__bridge CFTypeRef)quitVal) != CFBooleanGetTypeID())
+          Bad(@"quit must be a boolean");
+        uint64_t asked = 0;
+        if (!ParseTerminateAttempt(a, &asked)) return @NO;
+        return @(AnswerTerminate([quitVal boolValue], asked));
       },
       @"resolveCloseWithDownloads" : ^id(ArdiaCoreEngine *, NSDictionary *a) {
         NSNumber *request = @(Ident(a, @"request"));
@@ -2131,6 +2444,7 @@ NSDictionary *TabInfo(ArdiaCoreTab *tab) {
     @"faviconUrl" : tab.faviconURL ?: NSNull.null,
     @"themeColor" : tab.themeColor ?: NSNull.null,
     @"committedOrigin" : tab.committedOrigin ?: NSNull.null,
+    @"documentOrigin" : tab.documentOrigin ?: NSNull.null,
     @"committedHttpStatus" : @(tab.committedHTTPStatus),
     @"committedDocumentCount" : @(tab.committedDocumentCount),
     @"initialDocumentAccessed" : @(tab.initialDocumentAccessed),
@@ -2150,6 +2464,10 @@ NSDictionary<NSString *, TabOp> *TabOps() {
   dispatch_once(&once, ^{
     ops = @{
       @"info" : ^id(ArdiaCoreTab *tab, NSDictionary *) { return TabInfo(tab); },
+      @"pageWindowDragDocumentCurrent" : ^id(ArdiaCoreTab *tab, NSDictionary *a) {
+        return @([tab respondsToSelector:@selector(pageWindowDragDocumentCurrentAt:)] &&
+                 [tab pageWindowDragDocumentCurrentAt:Num(a, @"press")]);
+      },
       @"navigationEntries" : ^id(ArdiaCoreTab *tab, NSDictionary *) { return tab.navigationEntries ?: @[]; },
       @"securityInfo" : ^id(ArdiaCoreTab *tab, NSDictionary *) { return tab.securityInfo ?: @{}; },
       @"passwordPrompt" : ^id(ArdiaCoreTab *tab, NSDictionary *) { return tab.passwordPrompt; },
@@ -2667,6 +2985,14 @@ extern "C" ArdiaBridgeStatus ardia_bridge_tab_async(uint64_t tabId, const char *
     ABCompletion *done = [[ABCompletion alloc] initWithRequest:request];
     if ([op isEqualToString:@"evaluate"]) {
       [tab evaluate:Str(args, @"code") completion:^(NSString *result) { [done finish:@{@"json" : result ?: NSNull.null}]; }];
+    } else if ([op isEqualToString:@"pageWindowDragHit"]) {
+      if (![tab respondsToSelector:@selector(pageWindowDragHit:pressAt:completion:)]) {
+        [done finish:@{@"eligible" : @NO}];
+      } else {
+        [tab pageWindowDragHit:Str(args, @"code")
+                      pressAt:Num(args, @"press")
+                   completion:^(BOOL eligible) { [done finish:@{@"eligible" : @(eligible)}]; }];
+      }
     } else if ([op isEqualToString:@"coverPage"]) {
       [ACPageCover coverTab:tab
                keepingShape:Flag(args, @"keepShape")
@@ -2763,6 +3089,31 @@ extern "C" ArdiaBridgeStatus ardia_bridge_page_view(void *view, uint32_t query, 
   });
 }
 
+extern "C" ArdiaBridgeStatus ardia_bridge_page_frame(void *view, uint64_t *out_mark, bool *out_widget_hidden) {
+  return Guarded([&]() -> ArdiaBridgeStatus {
+    if (!out_mark || !out_widget_hidden) return ARDIA_BRIDGE_BAD_ARGUMENT;
+    *out_mark = 0;
+    *out_widget_hidden = false;
+    Class pageView = PageViewClass();
+    if (!pageView) return ARDIA_BRIDGE_NOT_LOADED;
+    if (!view) return ARDIA_BRIDGE_OK;
+    NSView *target = (__bridge NSView *)view;
+    if (![target isKindOfClass:NSView.class]) return ARDIA_BRIDGE_BAD_ARGUMENT;
+    NSView *widget = RenderViewIn(pageView, target);
+    if (!widget) return ARDIA_BRIDGE_OK;
+    *out_widget_hidden = widget.hidden;
+    uint64_t mark = 1469598103934665603ULL;
+    auto mix = [&mark](const void *pointer) { mark = (mark ^ static_cast<uint64_t>(reinterpret_cast<uintptr_t>(pointer))) * 1099511628211ULL; };
+    for (CALayer *tree in widget.layer.sublayers)
+      for (CALayer *content in tree.sublayers) {
+        mix((__bridge const void *)content);
+        mix((__bridge const void *)content.contents);
+      }
+    *out_mark = mark;
+    return ARDIA_BRIDGE_OK;
+  });
+}
+
 extern "C" ArdiaBridgeStatus ardia_bridge_set_scroll_observer(bool enabled) {
   return Guarded([&]() -> ArdiaBridgeStatus {
     gScrollObserverWanted = enabled;
@@ -2833,14 +3184,13 @@ bool Answered(NSSavePanel *panel, NSWindow *parent, NSModalResponse *response) {
   if (gOwnPanels > 0 || !parent || !Hosted()) return false;
   const uint64_t window = ParentIdent(parent);
   if (!window || !FromChromium()) return false;
-  const bool open = [panel isKindOfClass:NSOpenPanel.class];
-  NSOpenPanel *openPanel = open ? (NSOpenPanel *)panel : nil;
+  if ([panel isKindOfClass:NSOpenPanel.class]) return false;
   id answer = Answer(@{
     @"question" : @"armedFilePanel",
     @"window" : @(window),
-    @"save" : @(!open),
-    @"multiple" : @(openPanel.allowsMultipleSelection),
-    @"files" : @(!open || openPanel.canChooseFiles),
+    @"save" : @YES,
+    @"multiple" : @NO,
+    @"files" : @YES,
     @"message" : @(panel.message.length > 0),
     @"accessory" : @(panel.accessoryView != nil),
     @"name" : panel.nameFieldStringValue ?: @"",
@@ -2849,7 +3199,7 @@ bool Answered(NSSavePanel *panel, NSWindow *parent, NSModalResponse *response) {
   NSMutableArray<NSURL *> *picks = [NSMutableArray array];
   for (id path in [answer[@"paths"] isKindOfClass:NSArray.class] ? answer[@"paths"] : @[])
     if ([path isKindOfClass:NSString.class] && [path length]) [picks addObject:[NSURL fileURLWithPath:path isDirectory:NO]];
-  NSLog(@"[ardia-engine] %@ panel answered for the ardia command: %@", open ? @"open" : @"save",
+  NSLog(@"[ardia-engine] save panel answered for the ardia command: %@",
         picks.count ? [NSString stringWithFormat:@"chose %lu", (unsigned long)picks.count] : @"cancelled");
   if (picks.count) ReturnPicks(panel, picks);
   *response = picks.count ? NSModalResponseOK : NSModalResponseCancel;
@@ -2873,7 +3223,6 @@ void Install() {
   static bool installed = false;
   if (installed) return;
   installed = true;
-  Hook(NSOpenPanel.class);
   Hook(NSSavePanel.class);
 }
 
@@ -3096,6 +3445,7 @@ namespace {
 
 bool CloseForeignWindow(NSWindow *window) {
   if (!window || window.sheetParent || !(window.styleMask & NSWindowStyleMaskClosable)) return false;
+  if ([NSStringFromClass(window.class) containsString:@"FullScreenWindow"]) return false;
   for (id live in [Windows() liveObjects])
     if ([live isKindOfClass:WindowClass()] && ((ArdiaCoreWindow *)live).window == window) return false;
   [window performClose:nil];
@@ -3217,6 +3567,7 @@ NSMenu *BuildMenuBar(NSDictionary *spec, MenuRoles &roles) {
     if (![menuSpec isKindOfClass:NSDictionary.class]) continue;
     NSMenuItem *root = [[NSMenuItem alloc] initWithTitle:OptStr(menuSpec, @"title") ?: @"" action:nil keyEquivalent:@""];
     root.submenu = BuildMenu(menuSpec, roles);
+    root.hidden = Flag(menuSpec, @"hidden");
     [bar addItem:root];
   }
   return bar;
@@ -3333,6 +3684,14 @@ extern "C" ArdiaBridgeStatus ardia_bridge_ask_before_terminating(void) {
   return Guarded([&]() -> ArdiaBridgeStatus {
     if (!NSApp) return ARDIA_BRIDGE_NOT_STARTED;
     return AskBeforeTerminating() ? ARDIA_BRIDGE_OK : ARDIA_BRIDGE_FAILED;
+  });
+}
+
+extern "C" ArdiaBridgeStatus ardia_bridge_answer_terminate(bool quit, uint64_t asked) {
+  if (!NSThread.isMainThread) return ARDIA_BRIDGE_WRONG_THREAD;
+  return Guarded([&]() -> ArdiaBridgeStatus {
+    if (!NSApp) return ARDIA_BRIDGE_NOT_STARTED;
+    return AnswerTerminate(quit, asked) ? ARDIA_BRIDGE_OK : ARDIA_BRIDGE_FAILED;
   });
 }
 

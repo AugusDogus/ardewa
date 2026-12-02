@@ -355,7 +355,8 @@ impl Element for IconElement {
                     placed,
                     glyph.image,
                     0,
-                    TimedTransformation::rotation(turn, Transformation::default()),
+                    TimedTransformation::rotation(turn, Transformation::default())
+                        .with_max_fps(30.0),
                     self.color,
                     cx,
                 ),

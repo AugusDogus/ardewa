@@ -90,6 +90,8 @@ class DevelopmentWebViewEngine(
 
     var onNightShadeVerdict: ((NightShadeVerdictUse) -> Unit)? = null
 
+    var onScriptletPage: ((Boolean) -> Unit)? = null
+
     override var isInspectable: Boolean = false
         set(value) {
             if (field == value) return
@@ -228,6 +230,10 @@ class DevelopmentWebViewEngine(
 
     override fun discardBackgroundPages() {
         roster.discardAll(except = roster.mostRecent)
+    }
+
+    fun refreshScriptlets() {
+        for (page in roster.allPages) page.refreshScriptlets()
     }
 
     override fun refreshSitePreferences() {

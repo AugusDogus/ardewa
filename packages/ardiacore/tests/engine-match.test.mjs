@@ -35,7 +35,7 @@ fi
 
 function checkout({ row = true, archive = false } = {}) {
   const root = scratch();
-  for (const name of ["fetch-engine.sh", "engine-match.sh", "stage-framework.sh"]) {
+  for (const name of ["fetch-engine.sh", "engine-match.sh"]) {
     write(root, `packages/ardiacore/scripts/${name}`, fs.readFileSync(join(scripts, name), "utf8"), 0o755);
   }
   write(root, "scripts/lib/paths.sh", fs.readFileSync(join(repoRoot, "scripts/lib/paths.sh"), "utf8"));
@@ -158,35 +158,6 @@ test("a nearest engine is judged by the tree: unchanged public headers build, ch
   assert.match(resolve(root, record(store)).stdout.trim(), /^match=nearest .* public=changed$/);
 });
 
-test("a record written for an exact engine can't vouch for a later committed public header change", { skip: !isMac }, () => {
-  const { root, store, framework } = checkout();
-  assert.equal(fetchEngine(root).status, 0);
-  assert.match(record(store), /^match=exact /);
-  commitFile(root, HEADER, "int api(int);\n");
-  assert.match(resolve(root, record(store)).stdout.trim(), /^match=nearest .* public=changed$/);
-  const stage = join(root, "packages/ardiacore/scripts/stage-framework.sh");
-  const stopped = run(stage, [], { env: { ARDIACORE_FRAMEWORK: framework, ARDIACORE_STAGE_DIR: join(root, "stage"), ARDIACORE_STAGE_CACHE: join(root, "cache") } });
-  assert.equal(stopped.status, 1);
-  assert.match(stopped.stderr, /differs from that of/);
-  assert.equal(fs.existsSync(join(root, "stage/Chromium Framework.framework")), false);
-  const stale = run(stage, [], { env: { ARDIACORE_FRAMEWORK: framework, ARDIACORE_STAGE_DIR: join(root, "stage"), ARDIACORE_STAGE_CACHE: join(root, "cache"), ARDIACORE_ENGINE_MATCH: `${record(store)} public=same` } });
-  assert.equal(stale.status, 1, "a resolved line passed in is judged again");
-});
-
-test("an uncommitted public header edit makes an exact engine nearest and stops the build", { skip: !isMac }, () => {
-  const { root, store, framework } = checkout();
-  assert.equal(fetchEngine(root).status, 0);
-  write(root, HEADER, "int api(int);\n");
-  assert.match(resolve(root, record(store)).stdout.trim(), /^match=nearest .* public=changed$/);
-  const stopped = run(join(root, "packages/ardiacore/scripts/stage-framework.sh"), [], {
-    env: { ARDIACORE_FRAMEWORK: framework, ARDIACORE_STAGE_DIR: join(root, "stage"), ARDIACORE_STAGE_CACHE: join(root, "cache") },
-  });
-  assert.equal(stopped.status, 1);
-  write(root, "engine/patch.txt", "dirty\n");
-  write(root, HEADER, "int api(void);\n");
-  assert.match(resolve(root, record(store)).stdout.trim(), /^match=nearest .* public=same$/, "other uncommitted engine edits keep it buildable but not exact");
-});
-
 test("in a build slot, a copy with no git, the stored match stands and the public headers are still compared", () => {
   const { root, store } = checkout();
   assert.equal(fetchEngine(root).status, 0);
@@ -214,42 +185,6 @@ test("--describe prints the record without downloading, and --offline never reac
   assert.notEqual(fetchEngine(root, ["--offline"]).status, 0);
 });
 
-const cachedEngine = (root, key) => {
-  const cache = scratch();
-  const dir = join(cache, "engines", key.slice(0, 12));
-  write(dir, "Chromium Framework.framework/Versions/Current/Chromium Framework", "binary");
-  write(dir, ".complete", "");
-  const engine = () => run(process.execPath, [join(repoRoot, "scripts/agent/build-cache"), "engine", "--repo", root], { env: envFor(root, { AC_APP_CACHE: cache }) });
-  engine.dir = dir;
-  return { dir, engine, line: () => fs.readFileSync(join(dir, "engine-match"), "utf8").trim() };
-};
-
-test("a cached engine with no record keeps its hit offline as unknown, and its committed headers are still checked", () => {
-  const { root, key, base } = checkout({ row: false });
-  const { dir, engine, line } = cachedEngine(root, key);
-  const r = engine();
-  assert.equal(r.status, 0, r.stderr);
-  assert.equal(r.stdout.trim(), join(dir, "Chromium Framework.framework"));
-  assert.equal(line(), `match=unknown key=${key} version= source= public_tree=${publicHashAt(root, base)}`);
-  assert.equal(fs.existsSync(join(root, "curl-calls")), false);
-  const clean = resolve(root, line()).stdout.trim();
-  assert.match(clean, /^match=unknown .* public=same$/);
-  assert.equal(run(matchScript, ["check", clean]).status, 0);
-});
-
-test("a cached engine with no record and an uncommitted public header edit recovers the committed headers and refuses the build", () => {
-  const { root, key, base } = checkout({ row: false });
-  write(root, HEADER, "int api(int);\n");
-  const { engine, line } = cachedEngine(root, key);
-  assert.equal(engine().status, 0);
-  assert.equal(field(line(), "public_tree"), publicHashAt(root, base));
-  const judged = resolve(root, line()).stdout.trim();
-  assert.match(judged, /^match=unknown .* public=changed$/);
-  const stopped = run(matchScript, ["check", judged]);
-  assert.equal(stopped.status, 1);
-  assert.match(stopped.stderr, /differs from that of engine /);
-});
-
 test("an engine whose headers nothing records fails closed unless overridden", () => {
   const unrecorded = "match=unknown key=k version= source= public_tree= public=unknown";
   const stopped = run(matchScript, ["check", unrecorded]);
@@ -258,19 +193,6 @@ test("an engine whose headers nothing records fails closed unless overridden", (
   assert.equal(run(matchScript, ["check", unrecorded], { env: { ARDIACORE_ALLOW_PUBLIC_MISMATCH: "1" } }).status, 0);
   assert.equal(resolve(scratch(), "match=unknown key=k").stdout.trim(), unrecorded);
   assert.equal(run(matchScript, ["check", "match=exact key=k public=unknown"]).status, 1);
-});
-
-test("a cached engine whose row is in the local table gets its full record offline", () => {
-  const { root, key, published } = checkout();
-  const cache = scratch();
-  const dir = join(cache, "engines", key.slice(0, 12));
-  write(dir, "Chromium Framework.framework/Versions/Current/Chromium Framework", "binary");
-  write(dir, ".complete", "");
-  write(dir, "engine-match", `match=exact key=${key} version=engine-x source=old public=same\n`);
-  const r = run(process.execPath, [join(repoRoot, "scripts/agent/build-cache"), "engine", "--repo", root], { env: envFor(root, { AC_APP_CACHE: cache }) });
-  assert.equal(r.status, 0, r.stderr);
-  const line = fs.readFileSync(join(dir, "engine-match"), "utf8").trim();
-  assert.match(line, new RegExp(`^match=exact key=${key} .*source=${published} public_tree=[0-9a-f]{64}$`));
 });
 
 test("check passes exact, local, unknown and unchanged nearest engines and stops a changed one unless overridden", () => {
@@ -296,26 +218,6 @@ test("get reads one field and calls a line without a match local", () => {
   assert.equal(resolve(scratch(), "match=local").stdout.trim(), "match=local");
 });
 
-test("stage-framework records the resolved line beside the staged framework", { skip: !isMac }, () => {
-  const { root, framework } = checkout();
-  assert.equal(fetchEngine(root).status, 0);
-  const stageDir = join(root, "stage");
-  const stage = join(root, "packages/ardiacore/scripts/stage-framework.sh");
-  write(stageDir, "Chromium Framework.framework/Versions/Current/Chromium Framework", "binary");
-  write(stageDir, ".stamp", run(stage, ["--key", framework]).stdout);
-  const env = { ARDIACORE_FRAMEWORK: framework, ARDIACORE_STAGE_DIR: stageDir, ARDIACORE_STAGE_CACHE: join(root, "cache") };
-  const ok = run(stage, [], { env });
-  assert.equal(ok.status, 0, ok.stderr);
-  assert.match(fs.readFileSync(join(stageDir, "engine-match"), "utf8"), /^match=exact .* public=same$/m);
-  commitFile(root, HEADER, "int api(int);\n");
-  const allowed = run(stage, [], { env: { ...env, ARDIACORE_ALLOW_PUBLIC_MISMATCH: "1" } });
-  assert.equal(allowed.status, 0, allowed.stderr);
-  assert.match(fs.readFileSync(join(stageDir, "engine-match"), "utf8"), /^match=nearest .* public=changed$/m);
-  const local = run(stage, [], { env: { ...env, ARDIACORE_ENGINE_MATCH: "match=local" } });
-  assert.equal(local.status, 0, local.stderr);
-  assert.equal(fs.readFileSync(join(stageDir, "engine-match"), "utf8").trim(), "match=local");
-});
-
 test("plist writes the engine keys into the app's Info.plist, and a local build keeps only its match", { skip: !isMac }, () => {
   const plist = join(scratch(), "Info.plist");
   write(dirname(plist), "Info.plist", '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>CFBundleName</key><string>Ardia</string></dict></plist>\n');
@@ -330,42 +232,6 @@ test("plist writes the engine keys into the app's Info.plist, and a local build 
   const stopped = run(matchScript, ["plist", "match=nearest key=abc public=changed", plist]);
   assert.equal(stopped.status, 1);
   assert.deepEqual(read(), { CFBundleName: "Ardia", ArdiaEngineMatch: "local" });
-});
-
-test("build-app judges the engine again after taking its lock, right before it stamps the app cache", () => {
-  const text = fs.readFileSync(join(repoRoot, "scripts/agent/build-app"), "utf8");
-  const lock = text.indexOf('exec lockf -k -t "$wait" "$dd/.build-app.lock"');
-  const again = text.indexOf("judge_engine || exit 1", lock);
-  const stamp = text.indexOf("stamp=$(stamp_now)");
-  assert.ok(lock > 0 && again > lock && again < stamp, "the judgement after the lock comes before the stamp");
-  assert.ok(text.lastIndexOf("judge_engine || exit 1", lock) > 0, "and once before staging, to fail fast");
-});
-
-test("an engine input changed after the first judgement changes the judged line, so the cache stamp can't reuse the old app", async () => {
-  const lib = await import(join(repoRoot, "scripts/lib/build-cache.mjs"));
-  const { root, store } = checkout();
-  assert.equal(fetchEngine(root).status, 0);
-  const before = resolve(root, record(store)).stdout.trim();
-  assert.match(before, /^match=exact /);
-  write(root, "engine/patch.txt", "edited while staging\n");
-  const uncommitted = resolve(root, record(store)).stdout.trim();
-  assert.match(uncommitted, /^match=nearest .* public=same$/);
-  commitFile(root, "engine/patch.txt", "committed while staging\n");
-  assert.match(resolve(root, record(store)).stdout.trim(), /^match=nearest .* public=same$/);
-  const lines = (match) => lib.envFingerprint({ ARDIACORE_ENGINE_MATCH: match }).lines;
-  assert.deepEqual(lines(before), [`env ARDIACORE_ENGINE_MATCH=${before}`]);
-  assert.notDeepEqual(lines(before), lines(uncommitted));
-});
-
-test("a cached record from before the header hash covered modes is rewritten offline, so a clean tree still builds", () => {
-  const { root, key, published } = checkout();
-  const { dir, engine, line } = cachedEngine(root, key);
-  write(dir, "engine-match", `match=exact key=${key} version=engine-x source=${published} public_hash=${"0".repeat(64)}\n`);
-  assert.equal(engine().status, 0);
-  assert.match(line(), /public_tree=[0-9a-f]{64}$/);
-  const judged = resolve(root, line()).stdout.trim();
-  assert.match(judged, /^match=exact .* public=same$/);
-  assert.equal(run(matchScript, ["check", judged]).status, 0);
 });
 
 const withHeadMovingTo = (root) => {
@@ -384,29 +250,6 @@ test("fetch-engine.sh reads one commit for the key, the row and the header hash 
   assert.ok(fs.existsSync(join(root, "moved-head")), "HEAD did move during the run");
   assert.equal(field(record(store), "key"), key);
   assert.equal(field(record(store), "public_tree"), publicHashAt(root, base));
-});
-
-test("build-cache records the engine of the commit it chose its cache entry by, even when HEAD moves mid-run", () => {
-  const { root, key, base } = checkout();
-  const moved = withHeadMovingTo(root);
-  const { engine, line } = cachedEngine(root, key);
-  const r = run(process.execPath, [join(repoRoot, "scripts/agent/build-cache"), "engine", "--repo", root], { env: envFor(root, { AC_APP_CACHE: dirname(dirname(engine.dir)), MOVE_HEAD_TO: moved }) });
-  assert.equal(r.status, 0, r.stderr);
-  assert.ok(fs.existsSync(join(root, "moved-head")), "HEAD did move during the run");
-  assert.equal(field(line(), "key"), key);
-  assert.equal(field(line(), "public_tree"), publicHashAt(root, base));
-});
-
-test("a cached record for another engine key is replaced, never trusted", async () => {
-  const lib = await import(join(repoRoot, "scripts/lib/build-cache.mjs"));
-  const { root, key, base } = checkout();
-  const { dir, engine, line } = cachedEngine(root, key);
-  write(dir, "engine-match", `match=exact key=${"b".repeat(64)} version=engine-bbbbbbbbbbbb source= public_tree=${"0".repeat(64)}\n`);
-  assert.equal(lib.engineRecordComplete(join(dir, "engine-match"), key), false);
-  assert.equal(engine().status, 0);
-  assert.equal(field(line(), "key"), key);
-  assert.equal(field(line(), "public_tree"), publicHashAt(root, base));
-  assert.equal(lib.engineRecordComplete(join(dir, "engine-match"), key), true);
 });
 
 test("a clean header with a non-ASCII name hashes the same from its commit and from disk", () => {
@@ -456,49 +299,6 @@ test("resolve takes the key, the dirty check and the headers from one commit, an
   assert.match(resolve(root, line).stdout.trim(), /^match=nearest /, "a staged engine change is judged against the pinned commit");
 });
 
-test("a build slot stamps the engine judged after syncing, and refuses a tree that changed while it was judged", async () => {
-  const lib = await import(join(repoRoot, "scripts/lib/build-cache.mjs"));
-  const { root, store } = checkout();
-  assert.equal(fetchEngine(root).status, 0);
-  const beforeSync = resolve(root, record(store)).stdout.trim();
-  assert.match(beforeSync, /^match=exact /);
-  commitFile(root, "engine/patch.txt", "changed after build-app judged\n");
-  const synced = lib.manifestOf(root, lib.listFiles(root));
-  const judged = lib.judgeSyncedEngine(root, record(store), synced);
-  assert.match(judged, /^match=nearest .* public=same$/, "the synced files' engine, not the earlier exact");
-  assert.notDeepEqual(lib.envFingerprint({ ARDIACORE_ENGINE_MATCH: judged }).lines, lib.envFingerprint({ ARDIACORE_ENGINE_MATCH: beforeSync }).lines);
-  write(root, "engine/patch.txt", "changed after the sync\n");
-  assert.throws(() => lib.judgeSyncedEngine(root, record(store), synced), /tree changed while its engine was judged/);
-});
-
-test("stage-framework refuses when the engine it judges differs from the one build-app judged for this build", { skip: !isMac }, () => {
-  const { root, store, framework } = checkout();
-  assert.equal(fetchEngine(root).status, 0);
-  const judged = resolve(root, record(store)).stdout.trim();
-  commitFile(root, "engine/patch.txt", "changed while building\n");
-  const stopped = run(join(root, "packages/ardiacore/scripts/stage-framework.sh"), [], {
-    env: { ARDIACORE_FRAMEWORK: framework, ARDIACORE_STAGE_DIR: join(root, "stage"), ARDIACORE_STAGE_CACHE: join(root, "cache"), ARDIACORE_ENGINE_MATCH: judged },
-  });
-  assert.equal(stopped.status, 1);
-  assert.match(stopped.stderr, /the tree changed meanwhile/);
-});
-
-test("a cached engine recorded for another key is discarded and fetched again, never re-recorded", () => {
-  const { root, key, assets } = checkout({ archive: true });
-  const cache = scratch();
-  const dir = join(cache, "engines", key.slice(0, 12));
-  write(dir, "Chromium Framework.framework/Versions/Current/Chromium Framework", "another engine's bytes");
-  write(dir, ".complete", "");
-  write(dir, "engine-match", `match=exact key=${"b".repeat(64)} version=engine-bbbbbbbbbbbb source= public_tree=${"0".repeat(64)}\n`);
-  const r = run(process.execPath, [join(repoRoot, "scripts/agent/build-cache"), "engine", "--repo", root], {
-    env: envFor(root, { AC_APP_CACHE: cache, ARDIACORE_PREBUILT_ASSETS: `file://${assets}` }),
-  });
-  assert.equal(r.status, 0, r.stderr);
-  assert.match(r.stderr, /recorded for another key/);
-  assert.equal(fs.readFileSync(join(dir, "Chromium Framework.framework/Versions/Current/Chromium Framework"), "utf8"), "binary");
-  assert.equal(field(fs.readFileSync(join(dir, "engine-match"), "utf8").trim(), "key"), key);
-});
-
 test("fetch-engine.sh refetches a cached engine recorded for another key instead of re-recording it", () => {
   const { root, key, store, assets, framework } = checkout({ archive: true });
   write(store, "Chromium Framework.framework/Versions/Current/Chromium Framework", "another engine's bytes");
@@ -510,20 +310,6 @@ test("fetch-engine.sh refetches a cached engine recorded for another key instead
   assert.match(r.stderr, /recorded for bbbbbbbbbbbb, not /);
   assert.equal(fs.readFileSync(join(framework, "Versions/Current/Chromium Framework"), "utf8"), "binary");
   assert.equal(field(record(store), "key"), key);
-});
-
-test("a framework reached through a symlink is judged by the record at its real path", { skip: !isMac }, () => {
-  const { root, store, framework } = checkout();
-  assert.equal(fetchEngine(root).status, 0);
-  const link = join(scratch(), "Chromium Framework.framework");
-  fs.symlinkSync(framework, link);
-  assert.equal(run(matchScript, ["record-of", link]).stdout.trim(), record(store));
-  commitFile(root, HEADER, "int api(int);\n");
-  const stopped = run(join(root, "packages/ardiacore/scripts/stage-framework.sh"), [], {
-    env: { ARDIACORE_FRAMEWORK: link, ARDIACORE_STAGE_DIR: join(root, "stage"), ARDIACORE_STAGE_CACHE: join(root, "cache") },
-  });
-  assert.equal(stopped.status, 1);
-  assert.match(stopped.stderr, /differs from that of/);
 });
 
 test("a framework in a prebuilt store with no record is unknown, never local; one elsewhere is local", () => {

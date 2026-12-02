@@ -1332,6 +1332,7 @@ pub fn pinned_list(
     profile: &ardia_state::ProfileId,
     pinned: &[crate::sidebar::model::Entry],
     (key, handle): (&str, &gpui::ScrollHandle),
+    viewport_hint: f32,
 ) -> Option<AnyElement> {
     let feed = FEED.with(|cell| cell.borrow().clone());
     let entries: Vec<(String, usize)> = pinned
@@ -1396,6 +1397,7 @@ pub fn pinned_list(
         .gap(ardia_theme::layout::sidebar::row_gap())
         .keep(crate::sidebar::active_entry_key(c))
         .keep(moving.keys)
+        .viewport_hint(viewport_hint)
         .render_all(everything)
         .scope(SharedString::from(window.to_owned()))
         .render(|ix, _| {
@@ -1407,7 +1409,7 @@ pub fn pinned_list(
                 let folder = folder.clone();
                 let data = data.clone();
                 let sink = Rc::clone(&sink);
-                crate::window::parts::part(
+                crate::window::parts::sidebar_part(
                     c,
                     SharedString::from(format!("live-folder:{}", folder.id)),
                     feed_generation().wrapping_mul(1 << 40) ^ (now_millis() / 1000) as u64,

@@ -61,11 +61,12 @@ pub fn saved_state(bytes: &[u8], url: &str, generation: &str) -> Option<String> 
 }
 
 fn read_capped(file: &Path) -> Option<Vec<u8>> {
-    let size = std::fs::metadata(file).ok()?.len();
-    if size == 0 || size > MAX_SAVED_HISTORY_BYTES {
-        return None;
-    }
-    std::fs::read(file).ok()
+    crate::opened_file::read_regular(
+        file,
+        MAX_SAVED_HISTORY_BYTES,
+        crate::opened_file::Links::Refuse,
+    )
+    .filter(|bytes| !bytes.is_empty())
 }
 
 impl AppCoordinator {
@@ -92,7 +93,7 @@ impl AppCoordinator {
         if !file.is_file() {
             return false;
         }
-        self.bridge.lock().pending_tabs.insert(tab.clone());
+        let restore = self.begin_restore(&tab);
         let generation = engine.call_service("ac_tab_history_generation", &folder, "{}");
         let url = listed.url.clone();
         let me = self.weak();
@@ -119,7 +120,7 @@ impl AppCoordinator {
                 if state.is_none() && me.plugin_page_title(&url).is_none() {
                     ardia_telemetry::counts::count(LAUNCH_HISTORY_MISSING);
                 }
-                me.finish_restore(&tab, state.map(|state| json!({ "state": state })));
+                me.finish_restore(&tab, restore, state.map(|state| json!({ "state": state })));
             }
         });
         true
@@ -129,6 +130,26 @@ impl AppCoordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_history_is_read_from_its_own_file_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::write(&elsewhere, b"saved history").unwrap();
+        let file = dir.path().join("7461622D6178");
+        std::os::unix::fs::symlink(&elsewhere, &file).unwrap();
+        assert_eq!(read_capped(&file), None, "a link isn't followed");
+        std::fs::remove_file(&file).unwrap();
+        std::fs::write(&file, b"saved history").unwrap();
+        assert_eq!(read_capped(&file).as_deref(), Some(&b"saved history"[..]));
+        std::fs::write(&file, b"").unwrap();
+        assert_eq!(
+            read_capped(&file),
+            None,
+            "an empty file has nothing to restore"
+        );
+    }
 
     #[test]
     fn history_files_are_named_by_the_tab_id_in_hex() {

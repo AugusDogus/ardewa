@@ -988,6 +988,9 @@ fragment float4 surface_fragment(SurfaceFragmentInput input [[stage_in]],
 struct NativeViewVertexOutput {
   float4 position [[position]];
   float opacity [[flat]];
+  uint rounded [[flat]];
+  float4 hole_bounds [[flat]];
+  float4 hole_radii [[flat]];
 };
 
 vertex NativeViewVertexOutput native_view_vertex(
@@ -999,13 +1002,37 @@ vertex NativeViewVertexOutput native_view_vertex(
   NativeViewBounds native_view = native_views[native_view_id];
   ClippedVertex clipped = clip_to_mask(unit_vertex, native_view.bounds,
                                        native_view.content_mask.bounds);
+  Corners_ScaledPixels radii = native_view.hole_corner_radii;
+  uint rounded = (radii.top_left > 0. || radii.top_right > 0. ||
+                  radii.bottom_right > 0. || radii.bottom_left > 0.)
+                     ? 1u
+                     : 0u;
   return NativeViewVertexOutput{
       to_device_position_impl(clipped.position, viewport_size),
-      native_view.opacity};
+      native_view.opacity, rounded,
+      float4(native_view.bounds.origin.x, native_view.bounds.origin.y,
+             native_view.bounds.size.width, native_view.bounds.size.height),
+      float4(radii.top_left, radii.top_right, radii.bottom_right, radii.bottom_left)};
 }
 
-fragment float4 native_view_fragment(NativeViewVertexOutput input [[stage_in]]) {
-  return float4(0., 0., 0., input.opacity);
+fragment float4 native_view_fragment(
+    NativeViewVertexOutput input [[stage_in]],
+    constant float2 *pass_origin [[buffer(GlobalInputIndex_PassOrigin)]]) {
+  if (input.rounded == 0u) {
+    return float4(0., 0., 0., input.opacity);
+  }
+  Bounds_ScaledPixels bounds;
+  bounds.origin.x = input.hole_bounds.x;
+  bounds.origin.y = input.hole_bounds.y;
+  bounds.size.width = input.hole_bounds.z;
+  bounds.size.height = input.hole_bounds.w;
+  Corners_ScaledPixels radii;
+  radii.top_left = input.hole_radii.x;
+  radii.top_right = input.hole_radii.y;
+  radii.bottom_right = input.hole_radii.z;
+  radii.bottom_left = input.hole_radii.w;
+  float distance = quad_sdf(pass_position(input.position, pass_origin), bounds, radii);
+  return float4(0., 0., 0., input.opacity * saturate(0.5 - distance));
 }
 
 struct GroupVertexOutput {

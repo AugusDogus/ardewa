@@ -1067,18 +1067,14 @@ class PagerEngineTests(unittest.TestCase):
             self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
             self.assertIn('0 failure(s)', ran.stdout)
 
-    def test_the_pager_constants_match_the_mac_pager(self):
-        swift = (REPO / 'packages/ardiacore/ios/Pager.swift').read_text()
+    def test_the_pager_constants_are_the_old_mac_pagers(self):
         spring = (DESKTOP / 'ac_desktop_pager_spring.h').read_text()
-        pairs = {'trackingScale': 'kTrackingScale', 'rubberDimension': 'kRubberDimension',
-                 'rubberCoefficient': 'kRubberCoefficient', 'flickVelocity': 'kFlickVelocity',
-                 'restDisplacement': 'kRestDisplacement', 'restSpeed': 'kRestSpeed', 'historyWindow': 'kHistoryWindow'}
-        for mac, desktop in pairs.items():
-            with self.subTest(constant=mac):
-                mac_value = float(re.search(rf'private let {mac} = ([0-9.]+)', swift).group(1))
+        expected = {'kTrackingScale': 0.5, 'kRubberDimension': 255.0, 'kRubberCoefficient': 0.15, 'kFlickVelocity': 5.0,
+                    'kRestDisplacement': 0.003, 'kRestSpeed': 0.1, 'kHistoryWindow': 0.1}
+        for desktop, value in expected.items():
+            with self.subTest(constant=desktop):
                 desktop_value = float(re.search(rf'inline constexpr double {desktop} = ([0-9.]+);', spring).group(1))
-                self.assertEqual(mac_value, desktop_value)
-        self.assertIn('private let omega = 2 * Double.pi / 0.25', swift)
+                self.assertEqual(desktop_value, value)
         self.assertIn('inline constexpr double kOmega = 2 * std::numbers::pi / 0.25;', spring)
 
 

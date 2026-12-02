@@ -22,7 +22,7 @@ check() {
 plist() { /usr/libexec/PlistBuddy "$@"; }
 info() { plist -c "Print :$2" "$1/Contents/Info.plist" 2>/dev/null || true; }
 
-pods="$harness_root/apps/browser/macos/Pods/Sparkle"
+sparkle_home="$("$harness_root/scripts/release/sparkle.sh")" || { echo "error: couldn't get Sparkle's tools (above)" >&2; exit 1; }
 public_key="$(test_signing_key "$work")"
 identity="$(signing_identity)"
 build_sparkle_tool "$work" "$old" sparkle-host "$identity"
@@ -75,7 +75,7 @@ publish() {
     channel_args=()
     case "$short" in *-nightly.*) channel_args=(--channel nightly) ;; esac
     cp -c "$work/candidates/Ardia-$short.zip" "$feed/archives/"
-    "$pods/bin/generate_appcast" --ed-key-file "$work/key" ${channel_args[@]+"${channel_args[@]}"} \
+    "$sparkle_home/bin/generate_appcast" --ed-key-file "$work/key" ${channel_args[@]+"${channel_args[@]}"} \
       --download-url-prefix "http://127.0.0.1:$port/$(basename "$feed")/" "$feed/archives" > "$feed/generate.log" 2>&1 \
       || { cat "$feed/generate.log" >&2; exit 1; }
     mv "$feed/archives/Ardia-$short.zip" "$feed/"
@@ -87,7 +87,7 @@ publish() {
 publish nightly-only "$nightly1"
 publish nightly-then-stable "$nightly1" "$stable"
 publish all "$nightly1" "$stable" "$nightly2"
-grep -c '<sparkle:channel>nightly</sparkle:channel>' "$work/feeds/all/appcast.xml" | grep -qx 2 && ok=1 || ok=0
+grep -c '<sparkle:channel>nightly</sparkle:channel>' "$work/feeds/all/appcast.xml" | grep -x 2 >/dev/null && ok=1 || ok=0
 check "generate_appcast --channel nightly tags the nightly items and leaves the stable one untagged" $ok
 
 scenario() {

@@ -34,6 +34,8 @@ const TOKEN_COMMANDS: Fields = &[
     ("storage", "cli_cdp_commands_storage"),
     ("target", "cli_cdp_commands_target"),
     ("other", "cli_cdp_commands_other"),
+    ("refused", "cli_cdp_commands_refused"),
+    ("closed", "cli_cdp_sessions_closed"),
 ];
 
 const PAGE_SIGNALS: Fields = &[

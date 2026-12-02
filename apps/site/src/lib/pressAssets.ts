@@ -28,7 +28,7 @@ const svgToPng = (svg: string) => sharp(Buffer.from(svg), { density: 144 }).resi
 
 const builders: Record<string, () => Promise<Buffer> | Buffer> = {
   "ardia-app-icon.png": () =>
-    readFileSync(`${repoRoot}/apps/browser/macos/Ardia-macOS/Assets.xcassets/AppIcon.appiconset/icon_512x512_2x.png`),
+    readFileSync(`${repoRoot}/crates/ardia-app/resources/AppIcon.appiconset/icon_512x512_2x.png`),
   "ardia-mark-painted.png": () =>
     sharp(`${siteRoot}/src/assets/ardia-mark.png`).trim({ threshold: 16 }).png({ compressionLevel: 9 }).toBuffer(),
   ...Object.fromEntries(

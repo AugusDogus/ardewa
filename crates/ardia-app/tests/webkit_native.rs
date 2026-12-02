@@ -17,11 +17,23 @@ mod macos {
 
     use ardia_app::webkit::page::{self, PageSpec};
     use ardia_app::webkit::page_events::PageEvent;
-    use ardia_app::webkit::{WebKitEvent, content_rules, downloads, services, site_settings};
+    use ardia_app::webkit::{
+        WebKitEvent, content_rules, downloads, file_panel, services, site_settings,
+    };
+    use ardia_engine::ArmedPanel;
     use ardia_state::TabId;
-    use objc2::runtime::AnyObject;
-    use objc2::{class, msg_send};
+    use objc2::runtime::{AnyClass, AnyObject, ClassBuilder, NSObjectProtocol};
+    use objc2::{ClassType, MainThreadOnly, class, define_class, msg_send};
+    use objc2_app_kit::NSView;
     use serde_json::Value;
+
+    fn fake_native_view_container_class() -> &'static AnyClass {
+        AnyClass::get(c"GPUINativeViewContainer").unwrap_or_else(|| {
+            ClassBuilder::new(c"GPUINativeViewContainer", class!(NSView))
+                .expect("register GPUINativeViewContainer")
+                .register()
+        })
+    }
 
     type Seen = Arc<Mutex<Vec<(TabId, WebKitEvent)>>>;
 
@@ -33,6 +45,23 @@ mod macos {
 <img src="/blocked-by-rules.png"><img src="/allowed.png">
 <script>setTimeout(() => window.open("/popup"), 50);</script>
 </body></html>"#;
+
+    const UPLOAD: &str = r#"<!doctype html><title>upload</title><input id="one" type="file" accept="image/*,.txt"><input id="many" type="file" multiple>
+<script>for (const field of document.querySelectorAll("input")) field.addEventListener("change", () => { document.body.dataset[field.id] = [...field.files].map((f) => f.name).join(","); });</script>"#;
+    const PICKER: &str = include_str!("../assets/content_blocker/element_picker.js");
+
+    fn picker_page() -> String {
+        let nested = |depth: usize, inner: &str| {
+            format!("{}{inner}{}", "<div>".repeat(depth), "</div>".repeat(depth))
+        };
+        format!(
+            "<!doctype html><title>picker</title><body style=\"margin:0\"><main><div id=\"plain\">plain id</div><div class=\"card\">first card</div>{}{}{}{}<p>tail</p></main></body>",
+            nested(14, "<span class=\"leaf-x\">deep leaf</span>"),
+            nested(14, "<span>deep anonymous</span>"),
+            nested(40, "<span>too deep</span>"),
+            nested(40, "<span>too deep</span>"),
+        )
+    }
 
     struct Server {
         port: u16,
@@ -104,6 +133,8 @@ mod macos {
                 "",
                 b"<title>popper</title><script>window.open(\"/popup\");</script>".to_vec(),
             ),
+            "/upload" | "/upload?again" => ("200 OK", "text/html", "", UPLOAD.as_bytes().to_vec()),
+            "/picker" => ("200 OK", "text/html", "", picker_page().into_bytes()),
             "/popup" | "/allowed-popup" => ("200 OK", "text/html", "", b"<title>popup</title>".to_vec()),
             "/cookie-popper" => (
                 "200 OK",
@@ -248,6 +279,249 @@ mod macos {
                 _ => None,
             })
         })
+    }
+
+    fn pick_rule(tab: &TabId, text: &str) -> Option<Value> {
+        let script = format!(
+            r#"const el = [...document.querySelectorAll("main *")].find((n) => n.childElementCount === 0 && n.textContent === {text});
+const box = el.getBoundingClientRect();
+const x = box.left + 4;
+const y = box.top + box.height / 2;
+const picker = window[Symbol.for("ardia.elementPicker")];
+picker.start([x, y]).then((r) => {{
+  const found = r && r.selector ? [...document.querySelectorAll(r.selector)] : [];
+  const allShown = [...document.querySelectorAll("main *")].every((node) => getComputedStyle(node).display !== "none");
+  if (r && r.selector) picker.unhide([r.selector]);
+  post("result", JSON.stringify({{ selector: (r && r.selector) || null, refused: !!(r && r.refused), notUnique: !!(r && r.notUnique), matches: found.length, own: found.includes(el), allShown }}));
+}});
+document.dispatchEvent(new MouseEvent("click", {{ bubbles: true, cancelable: true, button: 0, clientX: x, clientY: y }}));"#,
+            text = serde_json::to_string(text).ok()?,
+        );
+        evaluated_on(tab, &script).and_then(|json| serde_json::from_str(&json).ok())
+    }
+
+    fn picked_rules_find_only_the_picked_element(run: &mut Run, tab: &TabId) {
+        let installed = evaluated_on(tab, &format!("{PICKER}\npost(\"result\", \"1\")"));
+        if installed.as_deref() != Some("1") {
+            run.check("the element picker installs in the page", false);
+            return;
+        }
+        for text in ["plain id", "first card", "deep leaf", "deep anonymous"] {
+            let picked = pick_rule(tab, text);
+            let only = picked.as_ref().is_some_and(|p| {
+                p["matches"] == 1 && p["own"] == true && p["selector"].is_string()
+            });
+            if !only {
+                eprintln!("picked {text}: {picked:?}");
+            }
+            run.check(
+                &format!("Hide Element's rule for \"{text}\" finds only the picked element"),
+                only,
+            );
+        }
+        let refused = pick_rule(tab, "too deep");
+        let turned_down = refused.as_ref().is_some_and(|p| {
+            p["refused"] == true
+                && p["notUnique"] == true
+                && p["selector"].is_null()
+                && p["allShown"] == true
+        });
+        if !turned_down {
+            eprintln!("picked too deep: {refused:?}");
+        }
+        run.check(
+            "Hide Element turns down a pick no rule can single out, and hides nothing",
+            turned_down,
+        );
+    }
+
+    fn evaluated_on(tab: &TabId, script: &str) -> Option<String> {
+        let answer: Arc<Mutex<Option<Option<String>>>> = Arc::new(Mutex::new(None));
+        let slot = answer.clone();
+        page::evaluate(
+            tab,
+            script,
+            Box::new(move |value| {
+                if let Ok(mut slot) = slot.lock() {
+                    *slot = Some(value);
+                }
+            }),
+        );
+        wait(5, || answer.lock().is_ok_and(|a| a.is_some()));
+        answer.lock().ok().and_then(|a| a.clone()).flatten()
+    }
+
+    type Asks = Arc<Mutex<Vec<file_panel::UploadAsk>>>;
+    type Answers = Arc<Mutex<std::collections::VecDeque<ArmedPanel>>>;
+
+    fn picked_names(tab: &TabId, field: &str) -> Option<String> {
+        evaluated_on(
+            tab,
+            &format!("post(\"result\", JSON.stringify(document.body.dataset.{field} || \"\"))"),
+        )
+        .and_then(|json| serde_json::from_str::<String>(&json).ok())
+    }
+
+    fn click_field(tab: &TabId, field: &str) {
+        let _ = evaluated_on(
+            tab,
+            &format!(
+                "document.body.dataset.{field} = \"\"; document.getElementById(\"{field}\").click(); post(\"result\", \"1\")"
+            ),
+        );
+    }
+
+    fn host_in_window(tab: &TabId) -> Option<objc2::rc::Retained<AnyObject>> {
+        let view = page::view(tab)?;
+        unsafe {
+            let view: *mut AnyObject = view.0.cast();
+            let frame = objc2_foundation::NSRect::new(
+                objc2_foundation::NSPoint::new(-20000.0, -20000.0),
+                objc2_foundation::NSSize::new(800.0, 600.0),
+            );
+            let window: *mut AnyObject = msg_send![class!(NSWindow), alloc];
+            let window: *mut AnyObject = msg_send![
+                window,
+                initWithContentRect: frame,
+                styleMask: 0usize,
+                backing: 2usize,
+                defer: objc2::runtime::Bool::YES
+            ];
+            let window = objc2::rc::Retained::from_raw(window)?;
+            let _: () = msg_send![&*window, setReleasedWhenClosed: objc2::runtime::Bool::NO];
+            let content: *mut AnyObject = msg_send![&*window, contentView];
+            let _: () = msg_send![content, addSubview: view];
+            let _: () = msg_send![view, setFrame: frame];
+            let _: () = msg_send![&*window, orderBack: std::ptr::null::<AnyObject>()];
+            Some(window)
+        }
+    }
+
+    fn uploads_reach_the_page(run: &mut Run, tab: &TabId, dir: &Path, base: &str, seen: &Seen) {
+        let asks: Asks = Arc::new(Mutex::new(Vec::new()));
+        let answers: Answers = Arc::new(Mutex::new(std::collections::VecDeque::new()));
+        let (seen_asks, queued) = (asks.clone(), answers.clone());
+        file_panel::install(Arc::new(move |_tab, ask| {
+            if let Ok(mut seen) = seen_asks.lock() {
+                seen.push(ask.clone());
+            }
+            queued
+                .lock()
+                .ok()
+                .and_then(|mut q| q.pop_front())
+                .unwrap_or(ArmedPanel::Cancel)
+        }));
+        let files: Vec<String> = ["a.txt", "b.txt"]
+            .iter()
+            .map(|name| {
+                let path = dir.join(name);
+                let _ = std::fs::write(&path, name.as_bytes());
+                path.to_string_lossy().into_owned()
+            })
+            .collect();
+        let answer = |panel: ArmedPanel| {
+            if let Ok(mut q) = answers.lock() {
+                q.push_back(panel);
+            }
+        };
+        let asked = || asks.lock().map(|a| a.clone()).unwrap_or_default();
+
+        click_field(tab, "many");
+        pump(Duration::from_millis(500));
+        run.check(
+            "a file field on a page outside any window is never offered a panel",
+            asked().is_empty() && picked_names(tab, "many").as_deref() == Some(""),
+        );
+
+        let Some(window) = host_in_window(tab) else {
+            run.check("the page hosts in a window for the upload checks", false);
+            return;
+        };
+        answer(ArmedPanel::Chose(files.clone()));
+        click_field(tab, "many");
+        run.check(
+            "a multiple file field receives every chosen file through the WebKit panel",
+            wait(5, || {
+                picked_names(tab, "many").as_deref() == Some("a.txt,b.txt")
+            }) && asked().last().is_some_and(|a| a.multiple && !a.directories),
+        );
+        answer(ArmedPanel::Chose(files.clone()));
+        click_field(tab, "one");
+        run.check(
+            "a single file field receives only the first chosen file",
+            wait(5, || picked_names(tab, "one").as_deref() == Some("a.txt"))
+                && asked().last().is_some_and(|a| !a.multiple),
+        );
+        answer(ArmedPanel::Cancel);
+        click_field(tab, "one");
+        pump(Duration::from_millis(500));
+        let cancelled_quietly = picked_names(tab, "one").as_deref() == Some("");
+        answer(ArmedPanel::Chose(vec![files[1].clone()]));
+        click_field(tab, "one");
+        run.check(
+            "a cancelled panel leaves the field empty and the next pick still lands",
+            cancelled_quietly
+                && wait(5, || picked_names(tab, "one").as_deref() == Some("b.txt"))
+                && asked().len() == 4,
+        );
+        answer(ArmedPanel::NotArmed);
+        click_field(tab, "one");
+        let sheet_up = wait(5, || {
+            let sheet: Option<objc2::rc::Retained<AnyObject>> =
+                unsafe { msg_send![&*window, attachedSheet] };
+            sheet.is_some_and(|sheet| unsafe {
+                let open: objc2::runtime::Bool =
+                    msg_send![&*sheet, isKindOfClass: class!(NSOpenPanel)];
+                open.as_bool()
+            })
+        });
+        let before = seen.lock().map(|events| events.len()).unwrap_or(0);
+        page::load(tab, &format!("{base}/upload?again"));
+        let sheet_gone = wait(5, || {
+            let sheet: Option<objc2::rc::Retained<AnyObject>> =
+                unsafe { msg_send![&*window, attachedSheet] };
+            sheet.is_none()
+        });
+        run.check(
+            "an unarmed chooser shows the open panel as a sheet, and leaving the page takes it away",
+            sheet_up
+                && sheet_gone
+                && wait(10, || {
+                    seen.lock().is_ok_and(|events| {
+                        events.iter().skip(before).any(|(_, e)| {
+                            matches!(e, WebKitEvent::Navigation(n) if n.url.ends_with("/upload?again") && !n.loading)
+                        })
+                    })
+                }),
+        );
+        let committed = page::committed_document(tab);
+        let expected_origin = site_settings::origin_of(base);
+        let stalled = TcpListener::bind("127.0.0.1:0").ok();
+        let pending_kept_committed = if let Some(listener) = stalled.as_ref() {
+            let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
+            page::load(tab, &format!("http://127.0.0.1:{port}/pending"));
+            pump(Duration::from_millis(250));
+            let during_pending = page::committed_document(tab);
+            page::stop(tab);
+            pump(Duration::from_millis(100));
+            during_pending == committed
+        } else {
+            false
+        };
+        drop(stalled);
+        run.check(
+            "a pending navigation keeps the committed document count and origin paired",
+            committed.as_ref().is_some_and(|(count, origin)| {
+                *count > 0 && Some(origin.as_str()) == expected_origin.as_deref()
+            }) && pending_kept_committed,
+        );
+        unsafe {
+            let view: *mut AnyObject = page::view(tab).map_or(std::ptr::null_mut(), |v| v.0.cast());
+            if !view.is_null() {
+                let _: () = msg_send![view, removeFromSuperview];
+            }
+            let _: () = msg_send![&*window, close];
+        }
     }
 
     fn titled<'a>(seen: &'a Seen, title: &'static str) -> impl FnMut() -> bool + 'a {
@@ -675,6 +949,106 @@ mod macos {
             lost_answer == Some(None) && main_answer == Some(Value::String("undefined".into())),
         );
 
+        let run_js = |code: &str| -> Option<Value> {
+            let slot: Arc<Mutex<Option<Option<Value>>>> = Arc::new(Mutex::new(None));
+            let answer = slot.clone();
+            services::run(
+                &tab,
+                None,
+                code,
+                Some(Box::new(move |value| {
+                    if let Ok(mut guard) = answer.lock() {
+                        *guard = Some(value);
+                    }
+                })),
+            );
+            let _ = wait(3, || slot.lock().is_ok_and(|a| a.is_some()));
+            slot.lock().ok().and_then(|a| a.clone()).flatten()
+        };
+        let bool_true = run_js("true");
+        let bool_false = run_js("false");
+        let num_42 = run_js("42");
+        run.check(
+            "services::run preserves JS booleans as JSON booleans and numbers as numbers",
+            bool_true == Some(Value::Bool(true))
+                && bool_false == Some(Value::Bool(false))
+                && num_42.as_ref().and_then(Value::as_f64) == Some(42.0),
+        );
+
+        {
+            use objc2::MainThreadMarker;
+            use objc2::rc::{Allocated, Retained};
+            use objc2_foundation::{NSPoint, NSRect, NSSize};
+
+            let pip_seen: Seen = Arc::new(Mutex::new(Vec::new()));
+            let pip_tab = TabId::new("native-pip-return");
+            let opened = page::open(spec(&pip_tab, "about:blank".into(), &pip_seen));
+            let passed = MainThreadMarker::new()
+                .zip(opened)
+                .is_some_and(|_pair| unsafe {
+                    let handle = opened.expect("opened");
+                    let web = handle.0.cast::<AnyObject>();
+                    let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(400.0, 300.0));
+                    let win_alloc: *mut AnyObject = msg_send![class!(NSWindow), alloc];
+                    let win: *mut AnyObject = msg_send![
+                        win_alloc,
+                        initWithContentRect: frame,
+                        styleMask: 1usize | 2 | 4 | 8,
+                        backing: 2usize,
+                        defer: false
+                    ];
+                    let _: () = msg_send![win, setReleasedWhenClosed: false];
+                    let _: () = msg_send![win, setAlphaValue: 0.0f64];
+                    let container_class = fake_native_view_container_class();
+                    let container_alloc: Allocated<AnyObject> = msg_send![container_class, alloc];
+                    let container: Retained<AnyObject> =
+                        msg_send![container_alloc, initWithFrame: frame];
+                    let _: () = msg_send![&*container, setHidden: true];
+                    let _: () = msg_send![&*container, addSubview: web];
+                    let content: *mut AnyObject = msg_send![win, contentView];
+                    let _: () = msg_send![content, addSubview: &*container];
+                    let hidden_before: bool = msg_send![web, isHiddenOrHasHiddenAncestor];
+                    let delegate: *mut AnyObject = msg_send![web, UIDelegate];
+                    let _: () = msg_send![delegate, _webViewFullscreenMayReturnToInline: web];
+                    let hidden_after: bool = msg_send![web, isHiddenOrHasHiddenAncestor];
+                    let container_hidden_after: bool = msg_send![&*container, isHidden];
+                    let _: () = msg_send![&*container, setHidden: true];
+                    let _: () = msg_send![web, setHidden: true];
+                    let held_retiring = page::hold_retiring(&pip_tab).is_some();
+                    let _: () = msg_send![delegate, _webViewFullscreenMayReturnToInline: web];
+                    let held_container_stays_hidden: bool = msg_send![&*container, isHidden];
+                    let held_web_stays_hidden: bool = msg_send![web, isHidden];
+                    let _: () = msg_send![web, removeFromSuperview];
+                    let _: () = msg_send![win, close];
+                    let _: () = msg_send![win, release];
+                    hidden_before
+                        && !hidden_after
+                        && !container_hidden_after
+                        && held_retiring
+                        && held_container_stays_hidden
+                        && held_web_stays_hidden
+                });
+            let activate_count = if wait(3, || {
+                any(&pip_seen, |e| {
+                    matches!(e, WebKitEvent::ActivateForPictureInPicture { .. })
+                })
+            }) {
+                pip_seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(_, e)| matches!(e, WebKitEvent::ActivateForPictureInPicture { .. }))
+                    .count()
+            } else {
+                0
+            };
+            page::release_retiring(&pip_tab);
+            run.check(
+                "Picture in Picture return-to-inline unhides active tabs synchronously and ignores held retiring tabs",
+                passed && activate_count == 1,
+            );
+        }
+
         page::find(&tab, "needle", true);
         run.check(
             "find counts matches",
@@ -703,6 +1077,13 @@ mod macos {
         page::set_visible(&tab, true);
         page::focus(&tab);
 
+        page::load(&tab, &format!("{base}/picker"));
+        if wait(10, titled(&seen, "picker")) {
+            picked_rules_find_only_the_picked_element(&mut run, &tab);
+        } else {
+            run.check("the picker page loads", false);
+        }
+
         page::load(&tab, &format!("{base}/hsts"));
         run.check(
             "a page with an HSTS header loads",
@@ -714,6 +1095,13 @@ mod macos {
             "dialogs from a page outside any window are answered at once",
             wait(10, titled(&seen, "dialogs")),
         );
+
+        page::load(&tab, &format!("{base}/upload"));
+        if wait(10, titled(&seen, "upload")) {
+            uploads_reach_the_page(&mut run, &tab, &scratch, &base, &seen);
+        } else {
+            run.check("the upload page loads", false);
+        }
 
         page::load(&tab, &format!("{base}/download"));
         run.check(
@@ -737,6 +1125,32 @@ mod macos {
                     matches!(e, WebKitEvent::Navigation(n) if n.url.starts_with("http://127.0.0.1:1") && !n.loading && !n.title.is_empty())
                 })
             }),
+        );
+
+        page::load(&tab, &format!("{base}/media"));
+        let media_ready = wait(10, titled(&seen, "media"));
+        let call_actions = serde_json::json!(["togglemicrophone", "togglecamera", "hangup"]);
+        services::run(
+            &tab,
+            None,
+            r#"navigator.mediaSession.playbackState = "playing";
+const audio = document.querySelector("audio");
+audio.dispatchEvent(new Event("play", { bubbles: true }));
+document.dispatchEvent(new CustomEvent("ardia:media-session", {
+  detail: JSON.stringify({ actions: ["togglemicrophone", "togglecamera", "hangup", "unsupported"] }),
+}));
+true"#,
+            None,
+        );
+        run.check(
+            "the WebKit media reporter forwards only known call actions",
+            media_ready
+                && wait(5, || {
+                    any(&seen, |e| {
+                        matches!(e, WebKitEvent::Message(m)
+                        if m.kind == "nowPlaying" && m.data.get("actions") == Some(&call_actions))
+                    })
+                }),
         );
 
         for _ in 0..3 {
@@ -775,8 +1189,23 @@ mod macos {
         page::stop(&tab);
 
         page::flush_history();
+        let retired_generation = page::generation(&tab);
         page::close(&tab);
-        run.check("close releases the page", !page::has(&tab));
+        let command_rejected = std::rc::Rc::new(std::cell::Cell::new(false));
+        let reply = command_rejected.clone();
+        services::run(
+            &tab,
+            None,
+            "document.querySelector('audio')?.pause(); true",
+            Some(Box::new(move |value| reply.set(value.is_none()))),
+        );
+        run.check(
+            "close retires the native media page and its command target",
+            retired_generation.is_some()
+                && !page::has(&tab)
+                && page::generation(&tab).is_none()
+                && command_rejected.get(),
+        );
         let history = scratch.join("Chromium").join("WebKit Tab History");
         run.check(
             "history is saved on close",
@@ -800,6 +1229,12 @@ mod macos {
                         |e| matches!(e, WebKitEvent::Navigation(n) if n.can_go_back),
                     )
                 }),
+        );
+        run.check(
+            "reopening a retired WebKit page uses a fresh generation",
+            page::generation(&tab)
+                .zip(retired_generation)
+                .is_some_and(|(current, retired)| current != retired),
         );
         page::close(&tab);
 
@@ -988,6 +1423,258 @@ mod macos {
             "site answers are kept under the profile and origin that were asked, not the page's live ones",
             answers_stay_with_the_asked_origin(&base, &origin),
         );
+
+        {
+            use objc2::MainThreadMarker;
+            use objc2::rc::{Allocated, Retained};
+            use objc2_foundation::{NSPoint, NSRect, NSSize};
+
+            define_class!(
+                #[unsafe(super(NSView))]
+                #[thread_kind = MainThreadOnly]
+                #[name = "VKCImageSubjectHighlightView"]
+                struct FakeSubjectHighlightView;
+
+                unsafe impl NSObjectProtocol for FakeSubjectHighlightView {}
+            );
+
+            let hit_seen: Seen = Arc::new(Mutex::new(Vec::new()));
+            let hit_tab = TabId::new("native-hit-overlay");
+            let opened = page::open(spec(&hit_tab, "about:blank".into(), &hit_seen));
+            let passed = MainThreadMarker::new()
+                .zip(opened)
+                .is_some_and(|(mtm, handle)| unsafe {
+                    let web = handle.0.cast::<AnyObject>();
+                    let class_name = (*web).class().name().to_string_lossy().into_owned();
+                    let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(800.0, 600.0));
+                    let overlay_class = AnyClass::get(c"VKCImageSubjectHighlightView")
+                        .unwrap_or_else(FakeSubjectHighlightView::class);
+                    let overlay_alloc: Allocated<AnyObject> = msg_send![overlay_class, alloc];
+                    let overlay: Retained<AnyObject> =
+                        msg_send![overlay_alloc, initWithFrame: frame];
+                    let _: () = msg_send![web, addSubview: &*overlay];
+                    let hit_overlay: *mut AnyObject =
+                        msg_send![web, hitTest: NSPoint::new(400.0, 300.0)];
+                    let button = NSView::initWithFrame(NSView::alloc(mtm), frame);
+                    let _: () = msg_send![web, addSubview: &*button];
+                    let hit_button: *mut AnyObject =
+                        msg_send![web, hitTest: NSPoint::new(400.0, 300.0)];
+                    class_name.contains("WKWebView")
+                        && hit_overlay == web
+                        && hit_button == Retained::as_ptr(&button).cast::<AnyObject>().cast_mut()
+                });
+            let app_windows = || -> usize {
+                unsafe {
+                    let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+                    if app.is_null() {
+                        return 0;
+                    }
+                    let list: *mut AnyObject = msg_send![app, windows];
+                    if list.is_null() {
+                        return 0;
+                    }
+                    msg_send![list, count]
+                }
+            };
+            let windows_before = app_windows();
+            let held = page::is_held_in_fullscreen(&hit_tab);
+            let exited = page::exit_fullscreen(&hit_tab);
+            let focused = page::focus_fullscreen_window(&hit_tab, None, None);
+            let waited = page::when_fullscreen_exits(&hit_tab, || {});
+            let windows_after = app_windows();
+            page::close(&hit_tab);
+            run.check(
+                "paused video subject overlay passes clicks through to WKWebView while other subviews keep hit testing",
+                passed,
+            );
+            run.check(
+                "fullscreen queries on a non-fullscreen WKWebView return false without allocating a window",
+                !held && !exited && !focused && !waited && windows_before == windows_after,
+            );
+
+            use ardia_engine::NativeViewHandle;
+            use objc2_app_kit::NSWindow;
+            use objc2_web_kit::{WKWebView, WKWebViewConfiguration};
+            use std::sync::atomic::{AtomicIsize, Ordering};
+
+            static FAKE_FS_STATE: AtomicIsize = AtomicIsize::new(1);
+
+            define_class!(
+                #[unsafe(super(WKWebView, NSView))]
+                #[thread_kind = MainThreadOnly]
+                #[name = "FakeFullscreenStateWebView"]
+                struct FakeFullscreenStateWebView;
+
+                unsafe impl NSObjectProtocol for FakeFullscreenStateWebView {}
+
+                impl FakeFullscreenStateWebView {
+                    #[unsafe(method(fullscreenState))]
+                    fn fullscreen_state(&self) -> isize {
+                        FAKE_FS_STATE.load(Ordering::Relaxed)
+                    }
+                }
+            );
+
+            define_class!(
+                #[unsafe(super(NSWindow))]
+                #[thread_kind = MainThreadOnly]
+                #[name = "FakeWebCoreFullScreenWindow"]
+                struct FakeWebCoreFullScreenWindow;
+
+                unsafe impl NSObjectProtocol for FakeWebCoreFullScreenWindow {}
+            );
+
+            let active_fs_checked = MainThreadMarker::new().is_some_and(|mtm| unsafe {
+                let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(400.0, 300.0));
+                let config = WKWebViewConfiguration::new(mtm);
+                let web_alloc: Allocated<AnyObject> =
+                    msg_send![FakeFullscreenStateWebView::class(), alloc];
+                let web: Retained<AnyObject> = msg_send![
+                    web_alloc,
+                    initWithFrame: frame,
+                    configuration: &*config
+                ];
+                let web_handle =
+                    NativeViewHandle(Retained::as_ptr(&web).cast::<std::ffi::c_void>().cast_mut());
+
+                FAKE_FS_STATE.store(1, Ordering::Relaxed);
+                let before_detached = app_windows();
+                let detached_held = page::view_has_fullscreen_window(web_handle);
+                let after_detached = app_windows();
+
+                let normal_alloc: *mut AnyObject = msg_send![class!(NSWindow), alloc];
+                let normal_win: *mut AnyObject = msg_send![
+                    normal_alloc,
+                    initWithContentRect: frame,
+                    styleMask: 1usize | 2 | 4 | 8,
+                    backing: 2usize,
+                    defer: false
+                ];
+                let _: () = msg_send![normal_win, setReleasedWhenClosed: false];
+                let _: () = msg_send![normal_win, setAlphaValue: 0.0f64];
+                let container_class = fake_native_view_container_class();
+                let container_alloc: Allocated<AnyObject> = msg_send![container_class, alloc];
+                let container: Retained<AnyObject> =
+                    msg_send![container_alloc, initWithFrame: frame];
+                let _: () = msg_send![&*container, addSubview: &*web];
+                let normal_content: *mut AnyObject = msg_send![normal_win, contentView];
+                let _: () = msg_send![normal_content, addSubview: &*container];
+                let before_inline = app_windows();
+                let inline_held = page::view_has_fullscreen_window(web_handle);
+                let after_inline = app_windows();
+                let _: () = msg_send![&*web, removeFromSuperview];
+                let _: () = msg_send![normal_win, close];
+                let _: () = msg_send![normal_win, release];
+
+                FAKE_FS_STATE.store(2, Ordering::Relaxed);
+                let fs_alloc: *mut AnyObject =
+                    msg_send![FakeWebCoreFullScreenWindow::class(), alloc];
+                let fs_win: *mut AnyObject = msg_send![
+                    fs_alloc,
+                    initWithContentRect: frame,
+                    styleMask: 1usize | 2 | 4 | 8,
+                    backing: 2usize,
+                    defer: false
+                ];
+                let _: () = msg_send![fs_win, setReleasedWhenClosed: false];
+                let _: () = msg_send![fs_win, setAlphaValue: 0.0f64];
+                let fs_content: *mut AnyObject = msg_send![fs_win, contentView];
+                let _: () = msg_send![fs_content, addSubview: &*web];
+                let before_fs = app_windows();
+                let fs_held = page::view_has_fullscreen_window(web_handle);
+                let after_fs = app_windows();
+                let _: () = msg_send![&*web, removeFromSuperview];
+                let _: () = msg_send![fs_win, close];
+                let _: () = msg_send![fs_win, release];
+
+                !detached_held
+                    && before_detached == after_detached
+                    && !inline_held
+                    && before_inline == after_inline
+                    && fs_held
+                    && before_fs == after_fs
+            });
+            run.check(
+                "fullscreen_window_of with non-zero fullscreenState never allocates a window and only matches a fullscreen window",
+                active_fs_checked,
+            );
+
+            let esc_seen: Seen = Arc::new(Mutex::new(Vec::new()));
+            let esc_tab = TabId::new("esc-native");
+            let esc_handle = page::open(spec(&esc_tab, format!("{base}/"), &esc_seen));
+            let esc_loaded = wait(5, || {
+                any(
+                    &esc_seen,
+                    |e| matches!(e, WebKitEvent::Navigation(n) if !n.loading && n.title == "Native test"),
+                )
+            });
+            let (plain_emitted, shift_ignored, cmd_dot_ignored) = if let Some(handle) = esc_handle {
+                let web = handle.0.cast::<AnyObject>();
+                unsafe {
+                    let esc_chars = objc2_foundation::NSString::from_str("\u{1b}");
+                    let shift_ev: Retained<AnyObject> = msg_send![
+                        class!(NSEvent),
+                        keyEventWithType: objc2_app_kit::NSEventType::KeyDown,
+                        location: NSPoint::new(0.0, 0.0),
+                        modifierFlags: objc2_app_kit::NSEventModifierFlags::Shift,
+                        timestamp: 0.0f64,
+                        windowNumber: 0isize,
+                        context: std::ptr::null::<AnyObject>(),
+                        characters: &*esc_chars,
+                        charactersIgnoringModifiers: &*esc_chars,
+                        isARepeat: false,
+                        keyCode: 53u16
+                    ];
+                    let _: () = msg_send![web, keyDown: &*shift_ev];
+                    let _: () = msg_send![web, cancelOperation: std::ptr::null::<AnyObject>()];
+                    let after_shift = any(&esc_seen, |e| matches!(e, WebKitEvent::UnclaimedEscape));
+
+                    let dot = objc2_foundation::NSString::from_str(".");
+                    let cmd_dot: Retained<AnyObject> = msg_send![
+                        class!(NSEvent),
+                        keyEventWithType: objc2_app_kit::NSEventType::KeyDown,
+                        location: NSPoint::new(0.0, 0.0),
+                        modifierFlags: objc2_app_kit::NSEventModifierFlags::Command,
+                        timestamp: 0.0f64,
+                        windowNumber: 0isize,
+                        context: std::ptr::null::<AnyObject>(),
+                        characters: &*dot,
+                        charactersIgnoringModifiers: &*dot,
+                        isARepeat: false,
+                        keyCode: 47u16
+                    ];
+                    let _: objc2::runtime::Bool = msg_send![web, performKeyEquivalent: &*cmd_dot];
+                    let _: () = msg_send![web, cancelOperation: std::ptr::null::<AnyObject>()];
+                    let after_cmd_dot =
+                        any(&esc_seen, |e| matches!(e, WebKitEvent::UnclaimedEscape));
+
+                    let plain_ev: Retained<AnyObject> = msg_send![
+                        class!(NSEvent),
+                        keyEventWithType: objc2_app_kit::NSEventType::KeyDown,
+                        location: NSPoint::new(0.0, 0.0),
+                        modifierFlags: objc2_app_kit::NSEventModifierFlags::empty(),
+                        timestamp: 0.0f64,
+                        windowNumber: 0isize,
+                        context: std::ptr::null::<AnyObject>(),
+                        characters: &*esc_chars,
+                        charactersIgnoringModifiers: &*esc_chars,
+                        isARepeat: false,
+                        keyCode: 53u16
+                    ];
+                    let _: () = msg_send![web, keyDown: &*plain_ev];
+                    let _: () = msg_send![web, cancelOperation: std::ptr::null::<AnyObject>()];
+                    let after_plain = any(&esc_seen, |e| matches!(e, WebKitEvent::UnclaimedEscape));
+                    (after_plain, !after_shift, !after_cmd_dot)
+                }
+            } else {
+                (false, false, false)
+            };
+            page::close(&esc_tab);
+            run.check(
+                "ArdiaWKWebView emits UnclaimedEscape only for unmodified Escape, not Shift+Escape or Cmd+.",
+                esc_loaded && plain_emitted && shift_ignored && cmd_dot_ignored,
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&scratch);
         eprintln!("{} passed, {} failed", run.passed, run.failures.len());

@@ -15,31 +15,24 @@ codesign --verify --deep --strict "$app"
 [ -d "$archive/dSYMs/Ardia.app.dSYM" ] || die "the archive has no Ardia.app.dSYM"
 entitlements() { codesign -d --entitlements - --xml "$1" 2>/dev/null; }
 info() { plutil -extract "$1" raw "$app/Contents/Info.plist" 2>/dev/null; }
-mac_app="$(info ArdiaMacApp || echo react-native)"
+[ "$(info ArdiaMacApp)" = gpui ] || die "ArdiaMacApp is '$(info ArdiaMacApp)', not gpui"
 [ "$(info CFBundleIdentifier)" = com.ardia.browser ] || die "bundle id is $(info CFBundleIdentifier)"
 [ "$(info CFBundleExecutable)" = Ardia ] || die "executable is $(info CFBundleExecutable)"
 [ "$(info CFBundleShortVersionString)" = "$version" ] || die "CFBundleShortVersionString is $(info CFBundleShortVersionString)"
 [ "$(info CFBundleVersion)" = "$release_build" ] || die "CFBundleVersion is $(info CFBundleVersion), not $release_build"
 [ "$(info ACUpdateChannel)" = "$channel" ] || die "ACUpdateChannel is '$(info ACUpdateChannel)', not $channel"
 required_keys=(SUFeedURL SUPublicEDKey NSCameraUsageDescription NSMicrophoneUsageDescription
-  NSBluetoothAlwaysUsageDescription NSLocationUsageDescription NSLocalNetworkUsageDescription)
-case "$mac_app" in
-  react-native) required_keys+=(NSDockTilePlugIn) ;;
-  gpui) required_keys+=(ArdiaGpuiCommit NSCalendarsFullAccessUsageDescription ACReleaseNotesURL) ;;
-  *) die "ArdiaMacApp is '$mac_app', neither react-native nor gpui" ;;
-esac
+  NSBluetoothAlwaysUsageDescription NSLocationUsageDescription NSLocalNetworkUsageDescription
+  ArdiaGpuiCommit NSCalendarsFullAccessUsageDescription ACReleaseNotesURL)
 for key in "${required_keys[@]}"; do
   [ -n "$(info "$key")" ] || die "Info.plist has no $key"
 done
 [ -d "$app/Contents/Frameworks/Sparkle.framework" ] || die "no Sparkle.framework"
-if [ "$mac_app" = react-native ]; then
-  [ -d "$app/Contents/PlugIns/ArdiaDockTile.plugin" ] || die "no dock tile plug-in"
-else
-  [ "$(info SUFeedURL)" = "$(plutil -extract SUFeedURL raw "$macos/Ardia-macOS/Info.plist")" ] || die "the GPUI app's feed isn't the React Native app's"
-  [ "$(info SUPublicEDKey)" = "$(plutil -extract SUPublicEDKey raw "$macos/Ardia-macOS/Info.plist")" ] || die "the GPUI app's update key isn't the React Native app's"
-  [ -x "$app/Contents/Helpers/ArdiaPluginHost" ] || die "the GPUI app has no plugin host"
-  [ -f "$app/Contents/Resources/HSTS/subdomains.hosts" ] || [ -n "$(ls "$app/Contents/Resources/HSTS" 2>/dev/null)" ] || die "the GPUI app has no HSTS preload list"
-fi
+release_plist="$root/crates/ardia-app/resources/release/Info.plist"
+[ "$(info SUFeedURL)" = "$(plutil -extract SUFeedURL raw "$release_plist")" ] || die "the GPUI app's feed isn't the release's ($release_plist)"
+[ "$(info SUPublicEDKey)" = "$(plutil -extract SUPublicEDKey raw "$release_plist")" ] || die "the GPUI app's update key isn't the release's ($release_plist)"
+[ -x "$app/Contents/Helpers/ArdiaPluginHost" ] || die "the GPUI app has no plugin host"
+[ -f "$app/Contents/Resources/HSTS/subdomains.hosts" ] || [ -n "$(ls "$app/Contents/Resources/HSTS" 2>/dev/null)" ] || die "the GPUI app has no HSTS preload list"
 [ ! -e "$app/Contents/Helpers/ArdiaFairPlay.app" ] || die "the removed FairPlay helper is still in the app"
 [ -f "$app/Contents/embedded.provisionprofile" ] || die "no Developer ID provisioning profile (keychain groups need it)"
 [ ! -e "$app/Contents/Resources/Plugins" ] || die "the app bundles plugins; official plugins are fetched on Install"

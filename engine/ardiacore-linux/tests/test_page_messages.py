@@ -112,9 +112,6 @@ class PageMessageTests(unittest.TestCase):
         self.assertIn('if (owner_ && owner_->ReportsCommits()) commits_.Report(state);', host)
         forget = host[host.index('  void ForgetRendererPageOptions() {'):]
         self.assertIn('reports_commits_ = false;', forget[:forget.index('\n  }\n')])
-        mac = (ROOT.parents[1] / 'packages/ardiacore/ios/ArdiaWebView+Navigation.mm').read_text()
-        self.assertIn('withInitial[@"committedAt"] = @(_commits.at);', mac)
-        self.assertIn('if (_commits.httpStatus > 0) withInitial[@"httpStatus"] = @(_commits.httpStatus);', mac)
 
     def test_the_host_routes_and_advertises_the_link_tab_calls(self):
         linux = SOURCE / 'ardia/linux'

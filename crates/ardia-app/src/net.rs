@@ -93,12 +93,7 @@ pub fn shared() -> Option<Arc<dyn Transport>> {
 }
 
 fn timer(after: Duration) -> futures::channel::oneshot::Receiver<()> {
-    let (done, wait) = futures::channel::oneshot::channel();
-    std::thread::spawn(move || {
-        std::thread::sleep(after);
-        let _ = done.send(());
-    });
-    wait
+    crate::counted::sleep_under("net-timeout", after)
 }
 
 impl Transport for HttpTransport {

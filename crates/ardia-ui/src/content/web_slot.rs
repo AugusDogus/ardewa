@@ -81,11 +81,40 @@ pub fn placeholder(c: &Chrome, tab: &Tab, corners: SlotCorners) -> AnyElement {
         .into_any_element()
 }
 
+pub fn docked_corners(
+    shape: gpui::Corners<gpui::Pixels>,
+    rect: ardia_engine::Rect,
+    container: [f32; 2],
+) -> gpui::Corners<gpui::Pixels> {
+    let zero = gpui::px(0.0);
+    let width = f64::from(container[0].max(0.0).trunc());
+    let height = f64::from(container[1].max(0.0).trunc());
+    let left = rect.x <= 0.5;
+    let top = rect.y <= 0.5;
+    let right = rect.x + rect.width >= width - 0.5;
+    let bottom = rect.y + rect.height >= height - 0.5;
+    gpui::Corners {
+        top_left: if left && top { shape.top_left } else { zero },
+        top_right: if right && top { shape.top_right } else { zero },
+        bottom_right: if right && bottom {
+            shape.bottom_right
+        } else {
+            zero
+        },
+        bottom_left: if left && bottom {
+            shape.bottom_left
+        } else {
+            zero
+        },
+    }
+}
+
 pub fn web_slot(
     c: &Chrome,
     tab: &Tab,
     page: Option<NativeView>,
     devtools: Option<NativeView>,
+    devtools_layout: Option<ardia_engine::DevToolsLayout>,
     corners: SlotCorners,
 ) -> AnyElement {
     if let Some(internal) = crate::pages::InternalPage::of(&tab.url)
@@ -102,6 +131,42 @@ pub fn web_slot(
     let Some(page) = page else {
         return placeholder(c, tab, corners);
     };
+    if let (Some(devtools), Some(layout)) = (&devtools, devtools_layout)
+        && layout.devtools.width > 0.0
+        && layout.devtools.height > 0.0
+    {
+        let dt = layout.devtools;
+        let pg = layout.page;
+        return div()
+            .size_full()
+            .relative()
+            .rounded_t(px(corners.top))
+            .rounded_b(px(corners.bottom))
+            .overflow_hidden()
+            .child(
+                div()
+                    .id(SharedString::from(format!("devtools-pane:{}", tab.id)))
+                    .debug_selector(|| "devtools-pane".into())
+                    .absolute()
+                    .left(gpui::px(dt.x as f32))
+                    .top(gpui::px(dt.y as f32))
+                    .w(gpui::px(dt.width as f32))
+                    .h(gpui::px(dt.height as f32))
+                    .child(devtools.clone()),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("page-pane:{}", tab.id)))
+                    .debug_selector(|| "page-pane".into())
+                    .absolute()
+                    .left(gpui::px(pg.x as f32))
+                    .top(gpui::px(pg.y as f32))
+                    .w(gpui::px(pg.width as f32))
+                    .h(gpui::px(pg.height as f32))
+                    .child(page),
+            )
+            .into_any_element();
+    }
     div()
         .size_full()
         .flex()
@@ -121,4 +186,79 @@ pub fn web_slot(
             )
         })
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn docked_corners_round_only_outer_edges() {
+        let shape = gpui::Corners {
+            top_left: gpui::px(10.0),
+            top_right: gpui::px(10.0),
+            bottom_right: gpui::px(12.0),
+            bottom_left: gpui::px(12.0),
+        };
+        let z = gpui::px(0.0);
+        let bottom_page = docked_corners(
+            shape,
+            ardia_engine::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 1000.0,
+                height: 400.0,
+            },
+            [1000.0, 700.0],
+        );
+        assert_eq!(bottom_page.top_left, gpui::px(10.0));
+        assert_eq!(bottom_page.top_right, gpui::px(10.0));
+        assert_eq!(bottom_page.bottom_left, z);
+        assert_eq!(bottom_page.bottom_right, z);
+
+        let left_page = docked_corners(
+            shape,
+            ardia_engine::Rect {
+                x: 320.0,
+                y: 0.0,
+                width: 680.0,
+                height: 700.0,
+            },
+            [1000.0, 700.0],
+        );
+        assert_eq!(left_page.top_left, z);
+        assert_eq!(left_page.bottom_left, z);
+        assert_eq!(left_page.top_right, gpui::px(10.0));
+        assert_eq!(left_page.bottom_right, gpui::px(12.0));
+
+        let right_page = docked_corners(
+            shape,
+            ardia_engine::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 680.0,
+                height: 700.0,
+            },
+            [1000.0, 700.0],
+        );
+        assert_eq!(right_page.top_left, gpui::px(10.0));
+        assert_eq!(right_page.bottom_left, gpui::px(12.0));
+        assert_eq!(right_page.top_right, z);
+        assert_eq!(right_page.bottom_right, z);
+
+        let scaled_bottom_devtools = docked_corners(
+            shape,
+            ardia_engine::Rect {
+                x: 0.0,
+                y: 400.0,
+                width: 1000.0,
+                height: 300.0,
+            },
+            [1000.9, 700.9],
+        );
+        assert_eq!(scaled_bottom_devtools.top_left, z);
+        assert_eq!(scaled_bottom_devtools.top_right, z);
+        assert_eq!(scaled_bottom_devtools.bottom_left, gpui::px(12.0));
+        assert_eq!(scaled_bottom_devtools.bottom_right, gpui::px(12.0));
+    }
 }

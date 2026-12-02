@@ -38,7 +38,9 @@ pub use events::{
 };
 pub use launch::{LaunchOptions, is_background, merge_feature_lists};
 pub use mock::MockBrowserEngine;
-pub use policy::{ArmedPanel, DefaultPolicy, FilePanelAsk, HostPolicy, NewBrowserWindow};
+pub use policy::{
+    ArmedPanel, DefaultPolicy, FileChooserAsk, FilePanelAsk, HostPolicy, NewBrowserWindow,
+};
 pub use reply::{Reply, Responder};
 pub use services::{DownloadCommand, SecretValue, ServiceName, Services};
 pub use types::*;
@@ -124,6 +126,22 @@ pub trait BrowserEngine {
     ) -> Reply<()>;
 
     fn create_window(&self, frame: Rect) -> EngineResult<EngineWindowId>;
+    fn app_owns_windows(&self) -> bool {
+        false
+    }
+    fn attach_app_window(
+        &self,
+        native: NativeWindowHandle,
+        content: Option<Rect>,
+    ) -> EngineResult<EngineWindowId> {
+        let _ = (native, content);
+        Err(EngineError::Unsupported(
+            "attach app windows: this engine makes its own",
+        ))
+    }
+    fn detach_app_window(&self, window: EngineWindowId) {
+        let _ = window;
+    }
     fn window_info(&self, window: EngineWindowId) -> EngineResult<WindowInfo>;
     fn native_window_handle(&self, window: EngineWindowId) -> EngineResult<NativeWindow>;
     fn window_host_view(&self, window: EngineWindowId) -> EngineResult<NativeView>;
@@ -196,6 +214,14 @@ pub trait BrowserEngine {
         extension_ids: &[String],
     ) -> EngineResult<ExtensionActionStates>;
     fn side_panel_url(&self, tab: EngineTabId, extension_id: &str) -> EngineResult<Option<String>>;
+    fn page_window_drag_document_current(&self, _tab: EngineTabId, _press: f64) -> bool {
+        false
+    }
+
+    fn page_window_drag_hit(&self, _tab: EngineTabId, _press: f64, _code: &str) -> Reply<bool> {
+        Reply::ok(false)
+    }
+
     fn evaluate_js(&self, tab: EngineTabId, code: &str) -> Reply<Option<Value>>;
     fn ask_before_leaving(&self, tab: EngineTabId) -> Reply<bool>;
     fn choose_files_to_open(&self, window: Option<EngineWindowId>) -> Reply<Vec<PathBuf>> {
@@ -234,6 +260,10 @@ pub trait BrowserEngine {
     ) -> Reply<SecretValue>;
 
     fn page_view(&self, view: &NativeView, query: PageViewQuery) -> EngineResult<bool>;
+    fn page_frame(&self, view: &NativeView) -> EngineResult<PageFrame> {
+        let _ = view;
+        Ok(PageFrame::default())
+    }
     fn set_scroll_observer(&self, enabled: bool) -> EngineResult<()>;
 
     fn services<'a>(&'a self, profile_dir: &'a str) -> Services<'a, Self>
@@ -340,7 +370,14 @@ pub trait BrowserEngine {
     }
 
     fn answer_terminate(&self, quit: bool) -> EngineResult<()> {
-        self.global(GlobalCommand::AnswerTerminate { quit })
+        self.answer_terminate_attempt(quit, None)
+    }
+
+    fn answer_terminate_attempt(&self, quit: bool, attempt: Option<&str>) -> EngineResult<()> {
+        self.global(GlobalCommand::AnswerTerminate {
+            quit,
+            attempt: attempt.map(str::to_owned),
+        })
     }
 
     fn resolve_close_with_downloads(&self, request: u64, close_anyway: bool) -> EngineResult<()> {
@@ -577,6 +614,17 @@ pub trait BrowserEngine {
         )
     }
 
+    fn resolve_shown_password_prompt(
+        &self,
+        tab: EngineTabId,
+        _shown: &PasswordPrompt,
+        action: PasswordPromptAction,
+        username: Option<&str>,
+        password: Option<&str>,
+    ) -> EngineResult<()> {
+        self.resolve_password_prompt(tab, action, username, password)
+    }
+
     fn resolve_autofill_prompt(
         &self,
         tab: EngineTabId,
@@ -630,6 +678,77 @@ mod tests {
                 .any(|line| line.trim_start().starts_with("//"))
         );
         assert!(!PAGE_SCRIPT.contains("/*"));
+    }
+
+    #[test]
+    fn command_wheel_passes_through_zero_delta_y_without_cancelling_or_disarming() {
+        let script_path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/page_script.js");
+        let harness = r#"
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { runInNewContext } from "node:vm";
+const script = readFileSync(process.argv[1], "utf8");
+const start = script.indexOf("    const getterOf = (proto, name) =>");
+const end = script.indexOf("  handlers.config = (config) =>");
+assert.ok(start > 0 && end > start);
+const block = script.slice(script.lastIndexOf("  try {", start), end);
+const sent = [];
+const listeners = new Set();
+class Event {
+  constructor({ cancelable = true } = {}) {
+    this._cancelable = cancelable;
+    this._prevented = false;
+  }
+  get cancelable() { return this._cancelable; }
+  get defaultPrevented() { return this._prevented; }
+  preventDefault() { if (this._cancelable) this._prevented = true; }
+}
+class MouseEvent extends Event {
+  constructor(init = {}) { super(init); this._meta = !!init.metaKey; }
+  get metaKey() { return this._meta; }
+}
+class WheelEvent extends MouseEvent {
+  constructor(init = {}) { super(init); this._deltaY = init.deltaY ?? 0; }
+  get deltaY() { return this._deltaY; }
+}
+class EventTarget {
+  addEventListener(type, fn) { if (type === "wheel") listeners.add(fn); }
+  removeEventListener(type, fn) { if (type === "wheel") listeners.delete(fn); }
+}
+const window = new EventTarget();
+const handlers = Object.create(null);
+const apply = Reflect.apply;
+const guard = (fn) => function () { try { return apply(fn, this, arguments); } catch (e) {} };
+const send = (kind, data) => sent.push({ kind, data });
+runInNewContext(block, { window, handlers, apply, guard, send, Event, MouseEvent, WheelEvent, EventTarget, Object, Reflect });
+const wheel = ({ deltaY, cancelable = true, metaKey = true }) => {
+  const e = new WheelEvent({ deltaY, cancelable, metaKey });
+  for (const fn of [...listeners]) fn.call(window, e);
+  return e;
+};
+handlers.commandWheel({ armed: true });
+const horizontal = wheel({ deltaY: 0 });
+assert.equal(horizontal.defaultPrevented, false);
+assert.equal(listeners.size, 1);
+assert.deepEqual(sent, []);
+const vertical = wheel({ deltaY: -24 });
+assert.equal(vertical.defaultPrevented, true);
+assert.deepEqual(JSON.parse(JSON.stringify(sent)), [{ kind: "commandWheel", data: { handled: false, dy: -24 } }]);
+const plain = wheel({ deltaY: 12, metaKey: false });
+assert.equal(plain.defaultPrevented, false);
+assert.equal(listeners.size, 0);
+"#;
+        let output = std::process::Command::new("node")
+            .args(["--input-type=module", "-e", harness])
+            .arg(&script_path)
+            .output()
+            .expect("node runs page_script commandWheel check");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]

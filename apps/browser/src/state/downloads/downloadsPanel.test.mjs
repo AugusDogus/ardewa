@@ -109,3 +109,33 @@ test("an outside press without a timestamp never swallows a later press", () => 
   toggleDownloadsOpen(w, undefined);
   assert.equal(isOpen(w), true);
 });
+
+test("downloads carrying a raw profile folder path show in shared-data windows and deduplicate", async () => {
+  const { downloadEngineProfile, downloadsIn, withoutRepeats } = await import("./downloadsSlice.ts");
+  assert.equal(downloadEngineProfile("/Users/me/Library/Application Support/com.ardia.browser/Chromium/Default"), "");
+  assert.equal(downloadEngineProfile("/Users/me/Library/Application Support/com.ardia.browser/Chromium/Profile work"), "work");
+  assert.equal(downloadEngineProfile("C:\\Users\\me\\AppData\\Local\\Ardia\\Chromium\\Default"), "");
+  assert.equal(downloadEngineProfile("C:\\Users\\me\\AppData\\Local\\Ardia\\Chromium\\Profile p-7\\"), "p-7");
+  assert.equal(downloadEngineProfile("Default"), "");
+  assert.equal(downloadEngineProfile("Profile work"), "work");
+
+  const shared = { id: "work", name: "Work", color: "sky", icon: null, dataId: "default", createdAt: 1 };
+  S().hydrate({ profiles: { default: PERSONAL, work: shared }, profileOrder: ["default", "work"] });
+  const w = S().createWindow({ profileId: "work", url: "https://a.example/" });
+  S().setFocusedWindow(w);
+  setDownloadsOpen(w, false);
+
+  const rawDefault = "/Users/me/Library/Application Support/com.ardia.browser/Chromium/Default";
+  S().upsertDownload(download("raw-mac", { profile: rawDefault, startTime: 100 }));
+  assert.equal(isOpen(w), true, "a raw-path download for Default opens the Downloads panel in a shared-data window");
+  assert.deepEqual(downloadsIn(S(), w).map((d) => d.id), ["raw-mac"]);
+
+  const deduped = withoutRepeats([
+    download("a", { url: "https://dl.example/file.zip", profile: rawDefault, path: "/tmp/file.zip", startTime: 100 }),
+    download("b", { url: "https://dl.example/file.zip", profile: "", path: "/tmp/file.zip", startTime: 100 }),
+  ]);
+  assert.equal(deduped.length, 1);
+
+  S().forgetDownloads("");
+  assert.deepEqual(downloadsIn(S(), w), []);
+});

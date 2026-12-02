@@ -367,7 +367,7 @@ class ListSafetyTest {
             val cache = File(File(fixture.directory.file, "Compiled"), "easylist.bin")
             val good = cache.readBytes()
             val source = File(File(fixture.directory.file, "Lists"), "easylist.txt")
-            fun readCache() = CompiledListFile.read(cache, source.length(), source.lastModified())
+            fun readCache() = CompiledListFile.read(cache, "easylist", source.length(), source.lastModified())
             assertNotNull(readCache())
 
             cache.writeBytes(good.copyOf(good.size / 2))

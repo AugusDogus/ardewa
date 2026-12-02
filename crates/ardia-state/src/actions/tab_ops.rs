@@ -208,6 +208,21 @@ impl Tx<'_> {
         if leaving {
             self.leave_profile_chrome(&tab.window_id, &tab.profile_id);
         }
+        if kind == Some(WindowKind::Main)
+            && self.s.persisted.parked_pins.contains_key(&tab.profile_id)
+        {
+            self.adopt_parked_pins(&tab.window_id, &tab.profile_id);
+        }
+        if leaving
+            && kind == Some(WindowKind::Main)
+            && self.s.focus_order.first() == Some(&tab.window_id)
+        {
+            self.s.last_profile_id = Some(tab.profile_id.clone());
+            self.out.changes.note(Topics::FOCUS, false);
+            self.out
+                .counts
+                .push(("focused_tab_activation_profile_updates", 1));
+        }
         if let Some(w) = self.window_mut(&tab.window_id) {
             if kind != Some(WindowKind::Incognito) {
                 w.profile_id = tab.profile_id.clone();
@@ -270,6 +285,9 @@ impl Tx<'_> {
             ));
         }
         let from = tab.window_id.clone();
+        if from == *window {
+            self.sidebar_moves.insert(id.clone());
+        }
         if from != *window {
             self.settle_peeks(&HashSet::from([id.clone()]));
             let gone = HashSet::from([id.clone()]);
@@ -351,6 +369,7 @@ impl Tx<'_> {
                 .unwrap_or(w.tab_ids.len());
             w.tab_ids.splice(at..at, ids.iter().cloned());
         }
+        self.sidebar_moves.extend(ids);
         self.reorder_window(window);
         Ok(())
     }
@@ -384,6 +403,39 @@ impl Tx<'_> {
         }
         self.reorder_window(&tab.window_id);
         Ok(())
+    }
+
+    pub(super) fn drop_pinned_rows(
+        &mut self,
+        ids: &[TabId],
+        before: Option<&TabId>,
+    ) -> Result<(), ActionError> {
+        let Some(first) = ids.first() else {
+            return Ok(());
+        };
+        let lead = self.require_listed_tab(first)?;
+        let window = self.require_window(&lead.window_id)?;
+        let wanted: HashSet<_> = crate::tidy::with_split_rows(self.s, ids)
+            .into_iter()
+            .collect();
+        let moving: Vec<_> = window
+            .tab_ids
+            .iter()
+            .filter(|id| {
+                wanted.contains(*id)
+                    && self
+                        .s
+                        .tabs
+                        .get(*id)
+                        .is_some_and(|t| t.profile_id == lead.profile_id)
+            })
+            .cloned()
+            .collect();
+        if before.is_some_and(|id| moving.contains(id)) {
+            return Ok(());
+        }
+        self.pin_tabs(&moving, Some(TabPin::Row))?;
+        self.move_tabs(&moving, &window.id, before)
     }
 
     pub(super) fn pin_tabs(
@@ -491,6 +543,7 @@ impl Tx<'_> {
         if let Some(w) = self.window_mut(&window) {
             w.tab_ids = rest;
         }
+        self.sidebar_moves.extend(moving);
         self.reorder_window(&window);
         Ok(())
     }
@@ -614,6 +667,14 @@ impl Tx<'_> {
         update: PageUpdate,
     ) -> Result<(), ActionError> {
         let tab = self.require_tab(id)?;
+        let filled_blank_little = tab.url.is_empty()
+            && update.url.as_deref().is_some_and(|u| !u.is_empty())
+            && self.s.windows.get(&tab.window_id).is_some_and(|w| {
+                w.kind == WindowKind::LittleArdia
+                    && w.chrome.command_bar.open
+                    && w.chrome.command_bar.initial_text.is_empty()
+            });
+        let window_id = tab.window_id.clone();
         if !tab.live.peek && update.url.as_ref().is_some_and(|u| !same_page(u, &tab.url)) {
             self.settle_peeks(&HashSet::from([id.clone()]));
         }
@@ -667,6 +728,9 @@ impl Tx<'_> {
             if let Some(v) = update.audible {
                 live.audible = v;
             }
+            if let Some(v) = update.discarded {
+                live.discarded = v;
+            }
             if let Some(v) = update.theme_color {
                 live.theme_color = v;
             }
@@ -689,6 +753,11 @@ impl Tx<'_> {
                 live.fullscreen = v;
             }
         })?;
+        if filled_blank_little {
+            self.edit_window(&window_id, Topics::CHROME, |w| {
+                w.chrome.command_bar.open = false;
+            })?;
+        }
         if self.out.changes.tabs.len() <= 1 && self.out.changes.windows.is_empty() {
             let after = self.require_tab(id)?;
             self.out.changes.page_details_only = only_page_details_changed(&tab, &after);

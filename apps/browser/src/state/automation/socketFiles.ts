@@ -30,7 +30,7 @@ export const FILE_METHODS: MethodSpec[] = [
   {
     name: "files.armUpload",
     mutates: true,
-    description: "Answer the next file chooser opened in this tab's window with these files, without showing a panel or taking focus; one waiting upload arm per window",
+    description: "Answer the next file chooser opened by this tab's current document (or a same-origin frame in it) with these files, without showing a panel or taking focus; one waiting upload arm per tab",
     params: obj(
       {
         tab: TAB,

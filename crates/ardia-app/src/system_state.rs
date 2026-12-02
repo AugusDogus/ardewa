@@ -44,9 +44,7 @@ pub fn read() -> SystemState {
             memory_pressure: MemoryPressure::from_level(
                 mac::sysctl_number(c"kern.memorystatus_vm_pressure_level").unwrap_or(1),
             ),
-            physical_memory: mac::sysctl_number(c"hw.memsize")
-                .and_then(|bytes| u64::try_from(bytes).ok())
-                .unwrap_or(0),
+            physical_memory: mac::physical_memory(),
         }
     }
     #[cfg(not(target_os = "macos"))]
@@ -170,6 +168,15 @@ mod mac {
             msg_send![&*info, isLowPowerModeEnabled]
         };
         enabled.as_bool()
+    }
+
+    pub fn physical_memory() -> u64 {
+        static MEMORY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        *MEMORY.get_or_init(|| {
+            sysctl_number(c"hw.memsize")
+                .and_then(|bytes| u64::try_from(bytes).ok())
+                .unwrap_or(0)
+        })
     }
 
     pub fn sysctl_number(name: &CStr) -> Option<i64> {

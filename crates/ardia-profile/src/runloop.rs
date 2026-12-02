@@ -3,7 +3,7 @@ mod mac {
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use crate::record::{main_busy_began, main_busy_ended, now_ns};
+    use crate::record::{main_busy_began_now, main_busy_ended, now_ns};
 
     type Observer = *mut c_void;
     type Callout = extern "C" fn(Observer, usize, *mut c_void);
@@ -27,7 +27,7 @@ mod mac {
     }
 
     extern "C" fn woke(_: Observer, _: usize, _: *mut c_void) {
-        main_busy_began(now_ns());
+        main_busy_began_now();
     }
 
     extern "C" fn waiting(_: Observer, _: usize, _: *mut c_void) {

@@ -53,6 +53,7 @@ pub const OWNED_KINDS: &[&str] = &[
     "notification",
     "field",
     "submit",
+    "mediaFault",
 ];
 
 #[derive(Clone, Debug, PartialEq)]
@@ -63,6 +64,7 @@ pub struct PageMessage {
     pub main_frame: bool,
     pub origin: Option<String>,
     pub autofill: bool,
+    pub page_url: Option<String>,
 }
 
 pub fn parse_body(body: &Value) -> Option<(String, Value, String)> {
@@ -303,6 +305,7 @@ mod mac {
                 main_frame,
                 origin: frame_origin(&info),
                 autofill,
+                page_url: Some(crate::webkit::page::current_url(&web)).filter(|u| !u.is_empty()),
             }),
         );
         true
@@ -370,10 +373,20 @@ mod mac {
                 if let Some(text) = v.downcast_ref::<NSString>() {
                     return Some(Value::String(text.to_string()));
                 }
-                let number: Option<f64> = v
-                    .downcast_ref::<objc2_foundation::NSNumber>()
-                    .map(|n| n.as_f64());
-                number.map(Value::from)
+                if let Some(number) = v.downcast_ref::<objc2_foundation::NSNumber>() {
+                    unsafe extern "C" {
+                        fn CFGetTypeID(cf: *const std::ffi::c_void) -> usize;
+                        fn CFBooleanGetTypeID() -> usize;
+                    }
+                    let is_bool = unsafe {
+                        CFGetTypeID((v as *const AnyObject).cast()) == CFBooleanGetTypeID()
+                    };
+                    if is_bool {
+                        return Some(Value::Bool(number.as_bool()));
+                    }
+                    return Some(Value::from(number.as_f64()));
+                }
+                None
             });
             done(value);
         });
@@ -441,13 +454,30 @@ mod mac {
                 })
         })
     }
+
+    pub fn is_main_frame(tab: &TabId, key: &str) -> bool {
+        if key.is_empty() {
+            return true;
+        }
+        FRAMES.with(|frames| {
+            frames
+                .borrow()
+                .get(&(tab.clone(), key.to_owned()))
+                .is_some_and(|info| unsafe { info.isMainFrame() })
+        })
+    }
 }
 
 #[cfg(target_os = "macos")]
 pub use mac::{
-    forget_frames, frame_count, frame_is_secure, install, page_loading, page_secure, page_url,
-    route, run, web_rect,
+    forget_frames, frame_count, frame_is_secure, install, is_main_frame, page_loading, page_secure,
+    page_url, route, run, web_rect,
 };
+
+#[cfg(not(target_os = "macos"))]
+pub fn is_main_frame(_: &TabId, key: &str) -> bool {
+    key.is_empty()
+}
 
 #[cfg(not(target_os = "macos"))]
 pub fn forget_frames(_: &TabId) {}
@@ -480,7 +510,50 @@ impl AppCoordinator {
             "loginField" if message.main_frame => self.webkit_login_field(tab, &message),
             "loginSubmit" if message.main_frame => self.webkit_login_submitted(tab, &message),
             "notification" if message.main_frame => self.webkit_notification(tab, &message),
+            "mediaFault" => self.webkit_media_fault(tab, &message),
             _ => {}
+        }
+    }
+
+    pub(crate) fn webkit_media_fault(&self, tab: &TabId, message: &PageMessage) {
+        use crate::webkit::telemetry::{
+            known_media_fault, media_fault_site, note_webkit_media_fault,
+        };
+        let Some(origin) = message.origin.as_deref() else {
+            return;
+        };
+        let Some(site) = media_fault_site(origin) else {
+            return;
+        };
+        let Some(reason) = message
+            .data
+            .get("reason")
+            .and_then(serde_json::Value::as_str)
+            .filter(|reason| known_media_fault(reason))
+        else {
+            return;
+        };
+        let state = self.store().snapshot();
+        let Some(page) = state.tab(tab.as_str()) else {
+            return;
+        };
+        let muted = page.muted;
+        let private = page.profile_id.is_incognito();
+        let top_host = url::Url::parse(message.page_url.as_deref().unwrap_or(&page.url))
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_owned))
+            .unwrap_or_default();
+        let blocker_active = self
+            .content_blocker_view()
+            .is_some_and(|view| view.enabled && !view.allows(&top_host))
+            && crate::webkit::content_rules::is_filtering();
+        note_webkit_media_fault(reason, muted, blocker_active);
+        if !private {
+            self.bridge
+                .lock()
+                .media
+                .webkit_faults
+                .note(reason, site, muted, blocker_active);
         }
     }
 
@@ -499,6 +572,98 @@ impl AppCoordinator {
 
 #[cfg(test)]
 mod tests {
+    fn fault(origin: &str, reason: &str) -> super::PageMessage {
+        super::PageMessage {
+            kind: "mediaFault".into(),
+            data: serde_json::json!({ "reason": reason }),
+            frame: "f1".into(),
+            main_frame: false,
+            origin: Some(origin.into()),
+            autofill: false,
+            page_url: None,
+        }
+    }
+
+    #[test]
+    fn a_streaming_sites_media_fault_shows_in_copy_diagnostics_with_its_site() {
+        use std::sync::Arc;
+        let store = Arc::new(ardia_state::BrowserStore::in_memory(
+            ardia_state::BrowserState::from_session(
+                ardia_state::persistence::session::SessionData::fresh(
+                    ardia_state::persistence::session::LoadOptions::default(),
+                ),
+                1_795_000_000_000,
+            ),
+            ardia_state::ids::IdGen::with_launch("unit"),
+        ));
+        let engine: Arc<dyn ardia_engine::BrowserEngine> =
+            Arc::new(ardia_engine::MockBrowserEngine::started());
+        let app = crate::coordinator::AppCoordinator::new(
+            store,
+            engine,
+            crate::coordinator::CoordinatorConfig::default(),
+        );
+        app.start();
+        app.pump();
+        app.dispatch_action(ardia_state::Action::OpenWindow {
+            kind: ardia_state::windows::WindowKind::Main,
+            profile: None,
+            url: Some("https://www.canalplus.com/live".into()),
+            frame: None,
+        })
+        .expect("a window");
+        app.pump();
+        let state = app.store().snapshot();
+        let tab = state
+            .tabs
+            .values()
+            .next()
+            .expect("the window's tab")
+            .id
+            .clone();
+        assert!(super::OWNED_KINDS.contains(&"mediaFault"));
+        assert!(
+            app.diagnostics()
+                .contains("WebKit media faults this session: none")
+        );
+        app.on_webkit_message(
+            &tab,
+            fault(
+                "https://www.canalplus.com",
+                "eme_widevine_refused_not_supported",
+            ),
+        );
+        app.on_webkit_message(&tab, fault("https://mycanal.fr:443", "media_error_decode"));
+        for ignored in [
+            fault("http://www.canalplus.com", "media_error_decode"),
+            fault("https://canalplus.com.example", "media_error_decode"),
+            fault("https://www.canalplus.com", "made_up"),
+        ] {
+            app.on_webkit_message(&tab, ignored);
+        }
+        let line = app.diagnostics();
+        assert!(
+            line.contains(
+                "WebKit media faults this session: eme_widevine_refused_not_supported 1, media_error_decode 1; sites: canalplus.com 1, mycanal.fr 1"
+            ),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn the_page_scripts_streaming_list_matches_the_apps() {
+        let start = super::WORLD_SCRIPT
+            .find("const mediaFaultSites = [")
+            .expect("the page script lists streaming sites");
+        let listed = &super::WORLD_SCRIPT[start..];
+        let listed = &listed[listed.find('[').unwrap() + 1..listed.find(']').unwrap()];
+        let sites: Vec<&str> = listed
+            .split(',')
+            .map(|site| site.trim().trim_matches('"'))
+            .collect();
+        assert_eq!(sites, ardia_state::engines::PROTECTED_VIDEO_SITES);
+    }
+
     #[test]
     fn a_long_lived_page_keeps_only_its_latest_frames() {
         use super::{FRAMES_PER_TAB, FrameOrder, TabId};

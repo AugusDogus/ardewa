@@ -8,6 +8,7 @@ use ardia_state::{BrowserState, WindowId};
 use serde_json::Value;
 
 use crate::coordinator::AppCoordinator;
+use crate::counted::Counted;
 use crate::events_pump::state_download;
 
 pub const SCRATCH_DOWNLOADS: &str = "Downloads";
@@ -178,36 +179,78 @@ impl AppCoordinator {
             else {
                 continue;
             };
-            if !self.bridge.lock().downloads_watched.insert(dir.clone()) {
-                continue;
+            let retry = self.bridge.lock().downloads_relist_pending.remove(&dir);
+            if let Some(retry) = retry {
+                retry.run(|()| self.list_engine_downloads(engine, dir, false));
+            } else if self.bridge.lock().downloads_watched.insert(dir.clone()) {
+                self.list_engine_downloads(engine, dir, true);
             }
-            let scratch = self.config().scratch;
-            let data_dir = self.config().data_dir.clone();
-            let me = self.weak();
-            self.spawn(async move {
-                if scratch {
-                    keep_downloads_in(engine.as_ref(), &dir, data_dir.as_deref()).await;
-                }
-                let answer = Services::new(engine.as_ref(), &dir)
-                    .downloads()
-                    .list()
-                    .await;
-                let Some(me) = me.upgrade() else {
-                    return;
-                };
-                match answer {
-                    Ok(answer) => {
-                        for item in listed_items(&answer) {
+        }
+    }
+
+    pub(crate) fn relist_engine_downloads(&self) {
+        let mut bridge = self.bridge.lock();
+        let watched = bridge.downloads_watched.clone();
+        bridge
+            .downloads_relist_pending
+            .extend(watched.into_iter().map(|dir| (dir, Counted::new(()))));
+    }
+
+    fn list_engine_downloads(
+        &self,
+        engine: std::sync::Arc<dyn ardia_engine::BrowserEngine>,
+        dir: String,
+        first: bool,
+    ) {
+        let scratch = first && self.config().scratch;
+        let data_dir = self.config().data_dir.clone();
+        let me = self.weak();
+        self.spawn(async move {
+            if scratch {
+                keep_downloads_in(engine.as_ref(), &dir, data_dir.as_deref()).await;
+            }
+            let answer = Services::new(engine.as_ref(), &dir)
+                .downloads()
+                .list()
+                .await;
+            let Some(me) = me.upgrade() else {
+                return;
+            };
+            match answer {
+                Ok(answer) => {
+                    for item in listed_items(&answer).into_iter().rev() {
+                        if first || relisted_still_applies(&me.store().snapshot().downloads, &item)
+                        {
                             me.engine_download_listed(Some(dir.clone()), item);
                         }
                     }
-                    Err(problem) => {
-                        log::warn!("the engine's downloads weren't listed: {problem}");
-                        me.bridge.lock().downloads_watched.remove(&dir);
+                }
+                Err(problem) => {
+                    log::warn!("the engine's downloads weren't listed: {problem}");
+                    let mut bridge = me.bridge.lock();
+                    if first {
+                        bridge.downloads_watched.remove(&dir);
+                    } else {
+                        bridge
+                            .downloads_relist_pending
+                            .entry(dir)
+                            .or_insert_with(|| Counted::new(()));
                     }
                 }
-            });
-        }
+            }
+        });
+    }
+}
+
+fn relisted_still_applies(
+    downloads: &ardia_state::downloads::DownloadList,
+    item: &DownloadItem,
+) -> bool {
+    let listed_active = ardia_state::downloads::DownloadState::from_key(&item.state)
+        == Some(ardia_state::downloads::DownloadState::Downloading);
+    match downloads.get(&item.id) {
+        Some(row) => row.is_active() || !listed_active,
+        None => !downloads.was_removed(&item.id) && !downloads.has_ended(&item.id),
     }
 }
 

@@ -144,6 +144,11 @@ pub fn adopt_parked(
         let mut tab = Tab::new(id.clone(), window.clone(), profile.clone(), "", now);
         tab.apply_snapshot(p.snapshot.clone(), now);
         tab.profile_id = profile.clone();
+        if p.group_id.is_some() {
+            tab.pin = None;
+        } else if tab.pin.is_none() {
+            tab.pin = Some(TabPin::TILE);
+        }
         tab.page = TabPage::ASLEEP;
         tab.pin_key = Some(p.id.clone());
         Arc::make_mut(&mut s.tabs).insert(id.clone(), Arc::new(tab));
@@ -252,10 +257,12 @@ pub fn park_back(
     if tabs.is_empty() {
         persisted.parked_pins.shift_remove(profile);
     } else {
-        let splits = persisted
-            .parked_pins
-            .get(profile)
-            .and_then(|p| p.splits.clone());
+        let splits = before.and_then(|p| p.splits.clone()).or_else(|| {
+            persisted
+                .parked_pins
+                .get(profile)
+                .and_then(|p| p.splits.clone())
+        });
         persisted.parked_pins.insert(
             profile.clone(),
             ParkedPins {
@@ -346,9 +353,11 @@ pub fn pinned_state(
     let marked = |key: &str| base(&format!("{PIN_ROW}{key}")).and_then(|v| v.as_i64()) == Some(ROW);
     let park = park_window_id(profile);
     let shown = s.windows.get(&home).is_some_and(|w| {
-        w.tab_ids
-            .iter()
-            .any(|id| s.tabs.get(id).is_some_and(|t| t.profile_id == *profile))
+        w.profile_id == *profile
+            || w.tab_ids.iter().any(|id| {
+                s.tabs.get(id).is_some_and(|t| t.profile_id == *profile)
+                    && s.in_pinned_container(id.as_str())
+            })
     });
     let parked_before = s.persisted.parked_pins.get(profile).cloned();
     if parked_before.is_some() || !shown {
@@ -680,21 +689,36 @@ pub fn pinned_state(
         })
         .collect();
 
-    let gone_keys: Vec<String> = changed
+    let gone_keys: IndexSet<_> = changed
         .iter()
         .filter(|k| k.starts_with(PIN_TAB) && !visible.contains_key(*k))
-        .map(|k| k[PIN_TAB.len()..].to_owned())
+        .map(|k| &k[PIN_TAB.len()..])
         .collect();
-    let mut gone_tabs: Vec<String> = Vec::new();
-    for key in gone_keys {
-        let id = tid(&mut ids, &s, profile, &key);
+    let mut gone_tabs = IndexSet::new();
+    for &key in &gone_keys {
+        let id = tid(&mut ids, &s, profile, key);
         if contained(&s, &id)
             && s.tabs
                 .get(id.as_str())
                 .is_some_and(|t| scope.contains(&t.window_id))
         {
-            gone_tabs.push(id);
+            gone_tabs.insert(id);
         }
+    }
+    if !gone_keys.is_empty() {
+        gone_tabs.extend(
+            s.windows
+                .values()
+                .filter(|w| w.kind == WindowKind::Main)
+                .flat_map(|w| w.tab_ids.iter())
+                .filter_map(|id| s.tabs.get(id))
+                .filter(|t| {
+                    &t.profile_id == profile
+                        && t.pin.as_ref().is_some_and(TabPin::is_tile)
+                        && gone_keys.contains(t.pin_key())
+                })
+                .map(|t| t.id.to_string()),
+        );
     }
     let removable: Vec<TabId> = gone_tabs
         .iter()
@@ -709,7 +733,7 @@ pub fn pinned_state(
                 t.page.has_page() || w.active_tab_ids.values().any(|a| a.as_str() == id.as_str());
             !kept
                 && w.tab_ids.iter().any(|other| {
-                    other.as_str() != id.as_str() && !gone_tabs.iter().any(|g| g == other.as_str())
+                    other.as_str() != id.as_str() && !gone_tabs.contains(other.as_str())
                 })
         })
         .map(|id| TabId::new(id.as_str()))

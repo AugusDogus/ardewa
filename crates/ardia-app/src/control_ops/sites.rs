@@ -178,11 +178,13 @@ fn clear_data(c: &AppCoordinator, _: u64, p: Value, done: Done) {
     let Some((t, done)) = with_target(c, &p, done) else {
         return;
     };
-    let reply = Services::new(t.engine.as_ref(), &t.dir)
-        .sites()
-        .clear_data(&format!("https://{site}"));
+    let carry_profile = c.store().snapshot().engine_profile(&t.profile);
+    let reply = c.clear_one_site(t.engine, t.dir, carry_profile, format!("https://{site}"));
     later(c, done, async move {
-        let cleared = reply.await.map_err(engine_failed)?;
+        let cleared = reply
+            .await
+            .map_err(|_| failed("clear did not finish"))?
+            .map_err(engine_failed)?;
         Ok(json!({
             "site": site,
             "cookies": cleared.get("cookies").cloned().unwrap_or(json!(false)),
@@ -268,6 +270,7 @@ fn allow_ads(c: &AppCoordinator, _: u64, p: Value, done: Done) {
             .upgrade()
             .ok_or_else(|| failed(crate::ipc::LEFT_BEFORE_ANSWER))?;
         let (enabled, mut allowed) = ad_blocker_now(&c)?;
+        let _write = crate::request_ticket::admit_write()?;
         let written = c.content_blocker_command(ContentBlockerCommand::SetAllowed {
             host: site.clone(),
             allowed: true,

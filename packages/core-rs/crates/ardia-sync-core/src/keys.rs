@@ -124,15 +124,21 @@ impl<C: Crypto> SyncKeysWith<C> {
         let mut nonce = [0u8; NONCE_BYTES];
         C::fill_random(&mut nonce).map_err(|_| Error::Random)?;
         let header = length_prefix(payload.len())?;
-        let length = LENGTH_BYTES + payload.len();
-        let padded = length + (PADDING - length % PADDING) % PADDING;
+        let length = LENGTH_BYTES.checked_add(payload.len()).ok_or(Error::Format)?;
+        let padded = length
+            .checked_add((PADDING - length % PADDING) % PADDING)
+            .ok_or(Error::Format)?;
         let start = MAGIC.len() + NONCE_BYTES;
-        let mut file = Zeroizing::new(Vec::with_capacity(start + padded + TAG_BYTES));
+        let body_end = start.checked_add(padded).ok_or(Error::Format)?;
+        let total = body_end.checked_add(TAG_BYTES).ok_or(Error::Format)?;
+        let mut raw = Vec::new();
+        raw.try_reserve_exact(total).map_err(|_| Error::Format)?;
+        let mut file = Zeroizing::new(raw);
         file.extend_from_slice(MAGIC);
         file.extend_from_slice(&nonce);
         file.extend_from_slice(&header);
         file.extend_from_slice(payload);
-        file.resize(start + padded, 0);
+        file.resize(body_end, 0);
         C::aes256gcm_seal_in_place(
             &self.file_key,
             &nonce,

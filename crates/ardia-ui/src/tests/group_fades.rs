@@ -245,9 +245,7 @@ impl Render for Badge {
         div()
             .relative()
             .size(px(120.))
-            .child(crate::live::views::next_meeting_badge(
-                &p, false, "5m", "fade",
-            ))
+            .child(crate::live::views::next_meeting_badge(&p, "5m", "fade"))
     }
 }
 

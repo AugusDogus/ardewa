@@ -9,12 +9,13 @@
   };
   let muted = false;
   const mutedByUs = new WeakSet();
-  const mediaEvents = ["play", "playing", "pause", "ended", "volumechange", "emptied", "loadedmetadata", "seeked", "ratechange"];
+  const mediaEvents = ["play", "playing", "pause", "ended", "volumechange", "emptied", "loadedmetadata", "loadeddata", "seeked", "ratechange"];
   const detached = new Set();
   const listened = new WeakSet();
   const heard = new WeakSet();
   let lastMedia = null;
   let lastHeard = null;
+  let lastPipVideo = null;
   let pageActions = [];
   let pagePosition = null;
   const handlers = Object.create(null);
@@ -25,6 +26,17 @@
   };
   const playing = (m) => !m.paused && !m.ended;
   const audible = (m) => playing(m) && !m.muted && m.volume > 0;
+  const hasAudibleAudio = (list) => list.some((el) => el.tagName === "AUDIO" && audible(el));
+  const autoPipVideo = (videos, list) => {
+    const known = lastPipVideo && videos.includes(lastPipVideo) ? lastPipVideo : null;
+    if (known && audible(known)) return known;
+    const direct = videos.find(audible);
+    if (direct) return direct;
+    if (!hasAudibleAudio(list)) return null;
+    if (known && !known.ended) return playing(known) ? known : null;
+    const activeVideos = videos.filter(playing);
+    return activeVideos.length === 1 ? activeVideos[0] : null;
+  };
   const applyMute = (m) => {
     if (muted && !m.muted) {
       m.muted = true;
@@ -61,29 +73,37 @@
   const report = () => {
     queued = false;
     const list = allMedia();
-    post("media", { playing: list.some(audible), muted });
     const m = active(list);
     const session = navigator.mediaSession;
     const fromSession = sessionState();
-    if (!m || (m.paused && !m.currentTime && fromSession === "none")) return post("nowPlaying", null);
-    const meta = session && session.metadata;
-    const art = meta && meta.artwork && meta.artwork.length ? meta.artwork[meta.artwork.length - 1].src : null;
-    const state = fromSession !== "none" ? fromSession : playing(m) ? "playing" : "paused";
-    const duration = pagePosition && pagePosition.duration > 0 ? pagePosition.duration : m.duration;
-    post("nowPlaying", {
-      title: (meta && meta.title) || document.title || "",
-      artist: (meta && meta.artist) || "",
-      album: (meta && meta.album) || "",
-      artwork: art,
-      playbackState: state,
-      position: positionOf(m, state),
-      duration: isFinite(duration) ? duration : null,
-      playbackRate: pagePosition ? pagePosition.playbackRate : m.playbackRate || 1,
-      timestamp: Date.now(),
-      hasVideo: m.tagName === "VIDEO" && m.videoWidth > 0,
-      actions: pageActions,
-      controllable: fromSession !== "none" || !(m.duration > 0 && m.duration <= 5),
-      loop: !pagePosition && m.loop,
+    if (!m || (m.paused && !m.currentTime && fromSession === "none")) {
+      post("nowPlaying", null);
+    } else {
+      const meta = session && session.metadata;
+      const art = meta && meta.artwork && meta.artwork.length ? meta.artwork[meta.artwork.length - 1].src : null;
+      const state = fromSession !== "none" ? fromSession : playing(m) ? "playing" : "paused";
+      const duration = pagePosition && pagePosition.duration > 0 ? pagePosition.duration : m.duration;
+      post("nowPlaying", {
+        title: (meta && meta.title) || document.title || "",
+        artist: (meta && meta.artist) || "",
+        album: (meta && meta.album) || "",
+        artwork: art,
+        playbackState: state,
+        position: positionOf(m, state),
+        duration: isFinite(duration) ? duration : null,
+        playbackRate: pagePosition ? pagePosition.playbackRate : m.playbackRate || 1,
+        timestamp: Date.now(),
+        hasVideo: m.tagName === "VIDEO" && m.videoWidth > 0,
+        actions: pageActions,
+        controllable: fromSession !== "none" || !(m.duration > 0 && m.duration <= 5),
+        loop: !pagePosition && m.loop,
+      });
+    }
+    const videos = list.filter((el) => el.tagName === "VIDEO");
+    post("media", {
+      playing: list.some(audible),
+      hasVideo: Boolean(autoPipVideo(videos, list)),
+      muted,
     });
   };
   const schedule = () => {
@@ -144,7 +164,7 @@
       true,
     );
   }
-  const knownActions = ["play", "pause", "stop", "seekbackward", "seekforward", "seekto", "previoustrack", "nexttrack", "skipad", "enterpictureinpicture"];
+  const knownActions = ["play", "pause", "stop", "seekbackward", "seekforward", "seekto", "previoustrack", "nexttrack", "skipad", "enterpictureinpicture", "togglemicrophone", "togglecamera", "hangup"];
   document.addEventListener(
     "ardia:media-session",
     (e) => {
@@ -186,28 +206,68 @@
       true,
     );
   let pipVideo = null;
+  let pipEnded = false;
+  let pipEndedPending = false;
+  let pipSrc = "";
+  const srcOf = (v) => (v && (v.currentSrc || v.src)) || "";
+  const inPip = (v) =>
+    !!v &&
+    (document.pictureInPictureElement === v ||
+      (typeof v.webkitPresentationMode === "string" && v.webkitPresentationMode === "picture-in-picture"));
   const pip = (video, on) => {
     if (on ? pipVideo === video : pipVideo !== video) return;
     pipVideo = on ? video : null;
-    post("pip", { active: on });
+    if (on) {
+      lastPipVideo = video;
+      pipEnded = false;
+      pipEndedPending = false;
+      pipSrc = srcOf(video);
+      post("pip", { active: true });
+      return;
+    }
+    const nextSrc = srcOf(video);
+    const srcChanged = !!(pipSrc && nextSrc && nextSrc !== pipSrc);
+    const ended = pipEnded || srcChanged || !!(video && (video.ended || !video.isConnected || video.readyState === 0));
+    pipEnded = false;
+    pipEndedPending = ended;
+    pipSrc = "";
+    post("pip", { active: false, ended });
+    if (ended) schedule();
   };
-  document.addEventListener("enterpictureinpicture", (e) => pip(e.target, true), true);
-  document.addEventListener("leavepictureinpicture", (e) => pip(e.target, false), true);
+  document.addEventListener("enterpictureinpicture", (e) => e.isTrusted && pip(e.target, true), true);
+  document.addEventListener("leavepictureinpicture", (e) => e.isTrusted && pip(e.target, false), true);
+  document.addEventListener("ended", (e) => e.isTrusted && e.target === pipVideo && (pipEnded = true), true);
+  document.addEventListener("emptied", (e) => e.isTrusted && e.target === pipVideo && (pipEnded = true), true);
   document.addEventListener(
-    "webkitpresentationmodechanged",
-    (e) => e.target instanceof HTMLVideoElement && pip(e.target, e.target.webkitPresentationMode === "picture-in-picture"),
+    "playing",
+    (e) => {
+      if (!e.isTrusted || e.target !== pipVideo) return;
+      if (!inPip(e.target)) return;
+      pipEnded = false;
+      pipSrc = srcOf(e.target);
+    },
     true,
   );
-  addEventListener("pagehide", () => {
-    if (pipVideo) {
+  document.addEventListener(
+    "webkitpresentationmodechanged",
+    (e) => e.isTrusted && e.target instanceof HTMLVideoElement && pip(e.target, e.target.webkitPresentationMode === "picture-in-picture"),
+    true,
+  );
+  addEventListener("pagehide", (e) => {
+    if (!e.isTrusted) return;
+    lastPipVideo = null;
+    if (pipVideo || pipEndedPending) {
       pipVideo = null;
+      pipEnded = false;
+      pipEndedPending = false;
+      pipSrc = "";
       post("pip", { active: false, unloaded: true });
     }
     if (isTop) return;
     post("media", { playing: false, muted });
     post("nowPlaying", null);
   });
-  addEventListener("pageshow", (e) => e.persisted && schedule());
+  addEventListener("pageshow", (e) => e.isTrusted && e.persisted && schedule());
 
   let hovered = "";
   document.addEventListener(
@@ -1397,17 +1457,32 @@
         }
       };
       if (!on) {
-        if (document.pictureInPictureElement) document.exitPictureInPicture();
-        for (const v of document.querySelectorAll("video")) if (v.webkitPresentationMode === "picture-in-picture") v.webkitSetPresentationMode("inline");
-        return true;
+        let exited = false;
+        for (const v of document.querySelectorAll("video")) {
+          if (v.webkitPresentationMode === "picture-in-picture") {
+            v.webkitSetPresentationMode("inline");
+            exited = true;
+          }
+        }
+        if (!exited && document.pictureInPictureElement) {
+          document.exitPictureInPicture();
+          exited = true;
+        }
+        return exited;
       }
       const videos = Array.from(document.querySelectorAll("video"));
       const largest = () => videos.sort((a, b) => b.clientWidth * b.clientHeight - a.clientWidth * a.clientHeight)[0];
-      const v = videos.find(playing) || (automatic ? null : largest());
+      const v = automatic ? autoPipVideo(videos, allMedia()) : videos.find(playing) || largest();
       if (!v) return automatic ? "nothingPlaying" : false;
       if (automatic && !overFullScreen && shownFullScreen()) return false;
-      if (v.webkitSupportsPresentationMode && v.webkitSupportsPresentationMode("picture-in-picture")) v.webkitSetPresentationMode("picture-in-picture");
-      else if (v.requestPictureInPicture) v.requestPictureInPicture();
+      if (v.webkitSupportsPresentationMode) {
+        if (v.webkitSupportsPresentationMode("picture-in-picture")) {
+          v.webkitSetPresentationMode("picture-in-picture");
+          return true;
+        }
+        return automatic && v.readyState < 2 ? "notReady" : false;
+      }
+      if (v.requestPictureInPicture) v.requestPictureInPicture();
       else return false;
       return true;
     },

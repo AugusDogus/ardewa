@@ -127,6 +127,19 @@ pub const CONTROL_GLASS_ID: &str = "control-glass";
 pub const PANEL_GLASS_ID: &str = "panel-glass";
 pub const PINNED_GRID_GLASS_GROUP: u64 = 0x7069_6e6e_6564_6772;
 
+pub fn pinned_grid_glass_group(profile: &str) -> u64 {
+    let mut hash = PINNED_GRID_GLASS_GROUP;
+    for byte in profile.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    if hash == 0 {
+        PINNED_GRID_GLASS_GROUP
+    } else {
+        hash
+    }
+}
+
 pub fn control_glass(look: &Look, radius: f32, state: GlassState) -> Div {
     control_glass_in(look, radius, state, None)
 }
@@ -475,8 +488,7 @@ mod tests {
     }
 
     const OLD_GLASS: &str = include_str!("../../../../apps/browser/src/components/ui/Glass.tsx");
-    const OLD_TREATMENT: &str =
-        include_str!("../../../../packages/shaders/ios/WindowTreatmentView.swift");
+    const OLD_TREATMENT: &str = include_str!("../../tests/fixtures/WindowTreatmentView.swift");
 
     fn old_constant(name: &str) -> f32 {
         let line = OLD_GLASS

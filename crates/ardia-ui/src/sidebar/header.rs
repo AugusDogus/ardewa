@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use crate::scale::px;
 use ardia_state::windows::{Popover, WindowKind};
 use ardia_theme::layout::{lights, sidebar};
@@ -8,11 +10,13 @@ use gpui::{
 };
 
 use crate::content::find_bar::with_shortcut;
+use crate::content::nav_buttons::{HistoryButton, NavPlace, ReloadButton, back_msgs, history_of};
 use crate::keybindings::hint;
 use crate::msg::{MenuTarget, Msg};
 use crate::primitives::controls::{IconButton, progress_ring, tooltip};
 use crate::primitives::icons::{Icon, icon};
 use crate::window::chrome::Chrome;
+use crate::window::page_overlays::HistoryDirection;
 
 pub const INDICATOR_X: f32 = 84.0;
 pub const INDICATOR_HEIGHT: f32 = 34.0;
@@ -224,6 +228,11 @@ fn indicator_plate(c: &Chrome, id: &'static str, incognito: bool) -> gpui::State
         .flex()
         .items_center()
         .justify_center()
+        .when(incognito, |this| {
+            this.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+        })
         .when(!incognito, |this| {
             this.hover(move |style| style.bg(p.tab_hover))
                 .active(move |style| style.bg(p.tab_pressed))
@@ -288,6 +297,7 @@ pub fn profile_indicator(c: &Chrome, room: f32) -> AnyElement {
         )
         .into_any_element();
     let glyph = indicator_plate(c, "profile-indicator-icon", incognito)
+        .debug_selector(|| "profile-indicator-icon".into())
         .w(px(INDICATOR_ICON_WIDTH))
         .child(icon(Icon::Person, 14., color))
         .into_any_element();
@@ -320,10 +330,23 @@ pub fn downloads_button(c: &Chrome) -> AnyElement {
         .when(open, |this| this.bg(p.toolbar_pressed))
         .hover(move |style| style.bg(p.toolbar_hover))
         .active(move |style| style.bg(p.toolbar_pressed))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Left, {
+            let window_id = c.window.id.clone();
+            move |event, _, cx| {
+                crate::popovers::downloads::note_button_press(&window_id, event);
+                cx.stop_propagation();
+            }
+        })
         .on_click({
             let emit = c.emit.clone();
-            move |_, window, cx| {
+            let window_id = c.window.id.clone();
+            move |event, window, cx| {
+                if matches!(event, gpui::ClickEvent::Mouse(_))
+                    && crate::popovers::downloads::click_closed_panel(&window_id)
+                {
+                    ardia_telemetry::counts::count("downloads_panel_closes_button");
+                    return;
+                }
                 ardia_telemetry::counts::count(if open {
                     "downloads_panel_closes_button"
                 } else {
@@ -378,19 +401,6 @@ pub enum HeaderButton {
     Reload,
 }
 
-pub fn header_nav_glyph(
-    button: HeaderButton,
-    loading: bool,
-) -> (Icon, crate::icon_picker::symbols::SymbolWeight) {
-    let glyph = match button {
-        HeaderButton::Back => Icon::ChevronLeft,
-        HeaderButton::Forward => Icon::ChevronRight,
-        HeaderButton::Reload if loading => Icon::XMark,
-        HeaderButton::Reload => Icon::Reload,
-    };
-    (glyph, crate::content::nav_buttons::navigation_weight(glyph))
-}
-
 pub fn nav_buttons_fitting(width: f32, toggle: bool, toggle_x: f32) -> (Vec<HeaderButton>, f32) {
     let span = width
         - TOOLS_EDGE
@@ -422,73 +432,98 @@ fn header_tools(c: &Chrome) -> Vec<AnyElement> {
         && !minimal
         && !ardia_theme::theme_look::hides("sidebarButton");
     let right = c.layout.trailing;
-    let tab = c.active.map(|t| t.id.clone());
     let at = toggle_x(c.window.is_full_screen());
     let (buttons, step) = nav_buttons_fitting(width, toggle, at);
-    let nav = tab.is_some() && !minimal && !ardia_theme::theme_look::hides("navButtons");
-    let shown: Vec<HeaderButton> = if nav { buttons } else { Vec::new() };
     let last = width - TOOLS_EDGE - TOOLS_BUTTON / 2.0;
-    let count = shown.len();
     let plate = TOOLS_PLATE.min(step);
     let y = lights::ARC_CENTER[1];
-    let place = move |center: f32, element: IconButton| {
-        div()
-            .absolute()
-            .left(px(center - plate / 2.0 - sidebar::INSET))
-            .top(px(y - plate / 2.0))
-            .child(element.square(plate, TOOLS_RADIUS).glyph(TOOLS_GLYPH))
-            .into_any_element()
+    let place = |center| NavPlace {
+        left: center - plate / 2.0 - sidebar::INSET,
+        top: y - plate / 2.0,
+        button: plate,
+        radius: TOOLS_RADIUS,
+        glyph: TOOLS_GLYPH,
     };
     let mut out = Vec::new();
     if toggle {
-        out.push(place(
-            at,
-            IconButton::new(
-                "arc-sidebar-toggle",
-                if right {
-                    Icon::SidebarRight
-                } else {
-                    Icon::SidebarLeft
-                },
-                p,
-            )
-            .tooltip(
-                with_shortcut("Hide Tabs", hint(c.state, "toggleSidebar")),
-                p,
-            )
-            .on_click(c.emit.click(Msg::command("toggleSidebar"))),
-        ));
+        let toggle_place = place(at);
+        out.push(
+            div()
+                .debug_selector(|| "arc-sidebar-toggle".into())
+                .absolute()
+                .left(px(toggle_place.left))
+                .top(px(toggle_place.top))
+                .child(
+                    IconButton::new(
+                        "arc-sidebar-toggle",
+                        if right {
+                            Icon::SidebarRight
+                        } else {
+                            Icon::SidebarLeft
+                        },
+                        p,
+                    )
+                    .square(plate, TOOLS_RADIUS)
+                    .glyph(TOOLS_GLYPH)
+                    .tooltip(
+                        with_shortcut("Hide Tabs", hint(c.state, "toggleSidebar")),
+                        p,
+                    )
+                    .on_click(c.emit.click(Msg::command("toggleSidebar"))),
+                )
+                .into_any_element(),
+        );
     }
-    let loading = c.active.is_some_and(|t| t.live.loading);
-    let back = c.active.is_some_and(|t| t.live.can_go_back);
-    let forward = c.active.is_some_and(|t| t.live.can_go_forward);
-    for (index, button) in shown.into_iter().enumerate() {
-        let center = last - (count - 1 - index) as f32 * step;
-        let Some(tab) = tab.clone() else {
-            continue;
-        };
-        let (glyph, weight) = header_nav_glyph(button, loading);
+    let Some(tab) = c
+        .active
+        .filter(|_| !minimal && !ardia_theme::theme_look::hides("navButtons"))
+    else {
+        return out;
+    };
+    let history = history_of(c.state, tab, c.host.as_ref());
+    let back = back_msgs(c.state, tab, c.host.back_to_new_tab(&tab.id));
+    let ink = crate::content::toolbar::ink_for(c, None);
+    let count = buttons.len();
+    for (index, button) in buttons.into_iter().enumerate() {
+        let place = place(last - (count - 1 - index) as f32 * step);
         let element = match button {
-            HeaderButton::Back => IconButton::new("arc-back", glyph, p)
-                .weight(weight)
-                .disabled(!back)
-                .tooltip(with_shortcut("Back", hint(c.state, "back")), p)
-                .on_click(c.emit.click(Msg::Back(tab))),
-            HeaderButton::Forward => IconButton::new("arc-forward", glyph, p)
-                .weight(weight)
-                .disabled(!forward)
-                .tooltip(with_shortcut("Forward", hint(c.state, "forward")), p)
-                .on_click(c.emit.click(Msg::Forward(tab))),
-            HeaderButton::Reload if loading => IconButton::new("arc-stop", glyph, p)
-                .weight(weight)
-                .tooltip(with_shortcut("Stop", hint(c.state, "stop")), p)
-                .on_click(c.emit.click(Msg::Stop(tab))),
-            HeaderButton::Reload => IconButton::new("arc-reload", glyph, p)
-                .weight(weight)
-                .tooltip(with_shortcut("Reload", hint(c.state, "reload")), p)
-                .on_click(c.emit.click(Msg::Reload { tab, hard: false })),
+            HeaderButton::Back | HeaderButton::Forward => {
+                let (id, direction, command) = if button == HeaderButton::Back {
+                    ("arc-back", HistoryDirection::Back, "back")
+                } else {
+                    ("arc-forward", HistoryDirection::Forward, "forward")
+                };
+                HistoryButton {
+                    id,
+                    direction,
+                    tab: Arc::clone(tab),
+                    history,
+                    place,
+                    ink,
+                    hint: hint(c.state, command),
+                    p: *p,
+                    emit: c.emit.clone(),
+                    host: Arc::clone(c.host),
+                    back: back.clone(),
+                    focus: None,
+                }
+                .into_any_element()
+            }
+            HeaderButton::Reload => ReloadButton {
+                id: "arc-reload",
+                tab: Some(Arc::clone(tab)),
+                loading: tab.live.loading,
+                place,
+                ink,
+                hint: hint(c.state, "reload"),
+                p: *p,
+                emit: c.emit.clone(),
+                window: c.window.id.clone(),
+                focus: None,
+            }
+            .into_any_element(),
         };
-        out.push(place(center, element));
+        out.push(element);
     }
     out
 }
@@ -554,25 +589,6 @@ pub fn header(c: &Chrome) -> AnyElement {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn arc_navigation_is_semibold_and_its_stop_stays_medium() {
-        use crate::icon_picker::symbols::SymbolWeight;
-        for (button, glyph) in [
-            (HeaderButton::Back, Icon::ChevronLeft),
-            (HeaderButton::Forward, Icon::ChevronRight),
-            (HeaderButton::Reload, Icon::Reload),
-        ] {
-            assert_eq!(
-                header_nav_glyph(button, false),
-                (glyph, SymbolWeight::Semibold)
-            );
-        }
-        assert_eq!(
-            header_nav_glyph(HeaderButton::Reload, true),
-            (Icon::XMark, SymbolWeight::Medium)
-        );
-    }
 
     #[test]
     fn the_indicator_shows_the_whole_name_when_it_fits() {

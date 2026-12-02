@@ -212,8 +212,9 @@ impl ConsentView {
     }
 }
 
-fn ring(on: bool, color: Hsla, child: AnyElement) -> AnyElement {
+fn ring(id: &'static str, on: bool, color: Hsla, child: AnyElement) -> AnyElement {
     div()
+        .debug_selector(move || id.to_owned())
         .rounded(px(radius::control() + dialog::RING * 2.))
         .border(px(dialog::RING))
         .p(px(dialog::RING))
@@ -320,16 +321,20 @@ impl Render for ConsentView {
             )
             .child(dialog_actions(vec![
                 ring(
+                    "plugin-consent-cancel",
                     selected == Some(ConsentButton::Cancel),
                     p.form_accent,
                     PushButton::new("plugin-consent-cancel", "Cancel", &p)
+                        .keyboard_managed_by_parent()
                         .on_click(cx.listener(|view, _, _, cx| view.answer(false, cx)))
                         .into_any_element(),
                 ),
                 ring(
+                    "plugin-consent-confirm",
                     selected == Some(ConsentButton::Install),
                     p.form_accent,
                     PushButton::new("plugin-consent-confirm", button, &p)
+                        .keyboard_managed_by_parent()
                         .kind(ButtonKind::Primary)
                         .disabled(request.changed)
                         .on_click(cx.listener(|view, _, _, cx| view.answer(true, cx)))
@@ -343,6 +348,7 @@ impl Render for ConsentView {
             Some(gpui::relative(dialog::SHEET_MAX_HEIGHT).into()),
             &p,
             content.into_any_element(),
+            None,
             |_, _, _| {},
         )
     }

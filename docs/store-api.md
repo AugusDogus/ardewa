@@ -149,7 +149,7 @@ Subscribe rows by id with narrow selectors so progress events don't re-render ev
   a domain's reader, never `getState()` in a component.
 - Profile colours that state needs (menu swatches, the launch backdrop) come from a resolver App.tsx provides
   (state/profiles/looks.ts), so state never imports components/ui.
-- Menu commands: state/commands/commands.ts (JS) + packages/shell/ios/MainMenu.swift (native menu bar).
+- Menu commands: state/commands/commands.ts (the shared UI; the Mac's menu bar is `crates/ardia-app/src/app_commands.rs`).
 - Tests: `pnpm --filter @ardia/browser test` (`docs/testing.md`).
 
 ## Native events (platform/nativeEvents.ts)
@@ -177,7 +177,7 @@ the active one, pins (and groups, once the engine reports them). JS never writes
 caused a report: it sends commands with ids, the engine commits them in Chrome, and every change comes back as one
 ordered transaction that names its cause. There are no echo windows, timers or "was that us" flags.
 
-**The engine contract** (`@ardia/ardiacore`; ArdiaCore implements it in `packages/ardiacore/ios/ArdiaTabStrip.mm`):
+**The engine contract** (`@ardia/ardiacore`; the desktop hosts implement it):
 - `sendTabStripCommand(command): number` sends a command and returns its id (unique for the app's lifetime, also
   across JS reloads). Commands:
   - `{ op: "activate", strip, key }`: make that tab the strip's active tab.
@@ -274,11 +274,9 @@ ordered transaction that names its cause. There are no echo windows, timers or "
   `ac.syncSheets` (components/dev/devHarness.ts).
 
 ## Dev tooling (DEV builds)
-- LogBox is disabled (its shadows crash react-native-macos); console errors/warnings go to
-  `$ARDIA_DATA_DIR/dev-console.log`.
 - components/dev/devHarness.ts runs `$ARDIA_DATA_DIR/dev-eval.js` against the store — use it to drive a running instance.
 - Menus per instance: scratchpad `axmenus` tool (System Events confuses instances sharing a bundle id).
-- Swipes (layout/SwipeOverlay, layout/ProfileSwipe, packages/ardiacore/ios/ArdiaSwipe.mm): `globalThis.acSwipe.pane(tabId).devSimulate(steps, { ignorePreference: true })`
+- Swipes (layout/SwipeOverlay, layout/ProfileSwipe): `globalThis.acSwipe.pane(tabId).devSimulate(steps, { ignorePreference: true })`
   and `.sidebar(windowId)` play synthetic trackpad gestures through the real tracker (pages scroll and ack for real); `acSwipe.history` opens the back/forward list.
 
 ## Internal pages, Settings, Import (components/pages, settings, import)

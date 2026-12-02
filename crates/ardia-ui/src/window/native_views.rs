@@ -14,6 +14,7 @@ struct Owned {
     window: WindowId,
     view: NativeView,
     corners: Option<Corners<Pixels>>,
+    hole: Corners<Pixels>,
 }
 
 #[derive(Default)]
@@ -27,6 +28,7 @@ impl Global for NativeOwners {}
 pub struct NativeViews {
     slots: HashMap<(TabId, bool), usize>,
     retired_seen: u64,
+    refused: std::collections::HashSet<usize>,
 }
 
 const RETIRED_KEPT: usize = 1024;
@@ -199,10 +201,14 @@ impl NativeViews {
         let view = match unsafe { NativeView::new(raw, window, cx) } {
             Ok(view) => view,
             Err(error) => {
-                log::debug!("tab {tab} has no native view here: {error}");
+                if self.refused.insert(pointer) {
+                    log::debug!("tab {tab} has no native view here: {error}");
+                    ardia_telemetry::counts::count("page_views_refused_by_window");
+                }
                 return None;
             }
         };
+        self.refused.remove(&pointer);
         view.reserve_action::<RunReservedCommand>();
         view.set_background(background, cx);
         cx.default_global::<NativeOwners>().views.insert(
@@ -211,6 +217,7 @@ impl NativeViews {
                 window: me,
                 view: view.clone(),
                 corners: None,
+                hole: Corners::default(),
             },
         );
         self.slots.insert(slot, pointer);
@@ -243,6 +250,41 @@ impl NativeViews {
                 owned.corners = Some(corners);
             }
         }
+    }
+
+    pub fn hole(
+        &mut self,
+        tab: &TabId,
+        corners: Corners<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let Some(pointer) = self.slots.get(&(tab.clone(), false)).copied() else {
+            return;
+        };
+        let me = window.window_handle().window_id();
+        let Some(owners) = cx.try_global::<NativeOwners>() else {
+            return;
+        };
+        let needs = owners
+            .views
+            .get(&pointer)
+            .is_some_and(|owned| owned.window == me && owned.hole != corners);
+        if needs {
+            let owners = cx.global_mut::<NativeOwners>();
+            if let Some(owned) = owners.views.get_mut(&pointer) {
+                window.set_native_view_hole_radius(&owned.view, corners);
+                owned.hole = corners;
+            }
+        }
+    }
+
+    pub fn hole_of(&self, tab: &TabId, cx: &App) -> Option<Corners<Pixels>> {
+        let pointer = self.slots.get(&(tab.clone(), false))?;
+        cx.try_global::<NativeOwners>()?
+            .views
+            .get(pointer)
+            .map(|owned| owned.hole)
     }
 
     pub fn focus_handle(&self, tab: &TabId, cx: &App) -> Option<FocusHandle> {
@@ -294,6 +336,7 @@ impl NativeViews {
         if retired.is_empty() {
             return Vec::new();
         }
+        self.refused.retain(|pointer| !retired.contains(pointer));
         let gone: Vec<usize> = self
             .slots
             .values()
@@ -341,6 +384,15 @@ impl NativeViews {
             .views
             .get(pointer)
             .and_then(|owned| owned.corners)
+    }
+
+    pub fn view_of(&self, tab: &TabId, owner: WindowId, cx: &App) -> Option<NativeView> {
+        let pointer = self.slots.get(&(tab.clone(), false))?;
+        cx.try_global::<NativeOwners>()?
+            .views
+            .get(pointer)
+            .filter(|owned| owned.window == owner)
+            .map(|owned| owned.view.clone())
     }
 
     pub fn owner_of(handle: NativeViewHandle, cx: &App) -> Option<WindowId> {

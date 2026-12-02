@@ -1,3 +1,4 @@
+import { withSidebarMove } from "../pins/sidebarOrderEdits";
 import { noteForegroundLink } from "./detours";
 import { withEntry } from "../browser/changes";
 import type { StateCreator } from "zustand";
@@ -260,7 +261,7 @@ export const createTabsSlice: StateCreator<BrowserState, [], [], TabsSlice> = (s
       let k = 0;
       const tabIds = w.tabIds.map((t) => (inSection.has(t) ? moved[k++]! : t));
       const window = { ...w, tabIds };
-      return { windows: { ...s.windows, [w.id]: window }, groups: syncGroupOrder(s.groups, window) };
+      return { ...withSidebarMove(s, w.tabIds, tabIds, [id]), windows: { ...s.windows, [w.id]: window }, groups: syncGroupOrder(s.groups, window) };
     });
   },
 

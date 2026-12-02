@@ -77,7 +77,7 @@ final class BrowseForMeHost {
 
   private func report(_ settled: ResearchSession) {
     guard settled === session else { return }
-    send(["name": "settled", "outcome": Self.outcome(of: settled), "chatGPTFellBack": settled.chatGPTFellBack])
+    send(["name": "settled", "outcome": Self.outcome(of: settled), "chatGPTFellBack": settled.chatGPTFellBack, "refusedPrivateAddress": settled.refusedPrivateAddress])
   }
 
   static func outcome(of session: ResearchSession) -> String {

@@ -20,6 +20,7 @@
 #include "base/time/time.h"
 #include "base/types/expected.h"
 #include "chrome/browser/ardia/ac_engine.h"
+#include "chrome/browser/ardia/ac_password_login_revision.h"
 #include "chrome/browser/password_manager/factories/account_password_store_factory.h"
 #include "chrome/browser/password_manager/factories/profile_password_store_factory.h"
 #include "components/keyed_service/core/service_access_type.h"
@@ -41,7 +42,7 @@ using CredentialsOrError = base::expected<Credentials, PasswordStoreBackendError
 enum class Store { kProfile, kAccount };
 
 constexpr size_t kEscapedBytesPerUnit = 6;
-constexpr size_t kBytesPerLogin = 128;
+constexpr size_t kBytesPerLogin = 176;
 
 std::string_view NameOf(Store store) {
   return store == Store::kProfile ? "profile" : "account";
@@ -83,7 +84,7 @@ size_t JSONBound(const Credentials& profile, const Credentials& account) {
   return bytes;
 }
 
-bool AppendLogin(const StoredCredential& credential, bool first, std::string& json) {
+bool AppendLogin(const StoredCredential& credential, bool first, bool account, std::string& json) {
   if (!first) {
     json += ',';
   }
@@ -103,6 +104,10 @@ bool AppendLogin(const StoredCredential& credential, bool first, std::string& js
   const base::Time modified =
       credential.date_password_modified.is_null() ? credential.date_created : credential.date_password_modified;
   json += base::NumberToString(modified.is_null() ? 0.0 : modified.InMillisecondsFSinceUnixEpoch());
+  const std::string revision = PasswordLoginRevision(credential, account);
+  if (!revision.empty()) {
+    json += ",\"revision\":\"" + revision + "\"";
+  }
   json += '}';
   return valid;
 }
@@ -236,7 +241,7 @@ void LoginsRead::Send() {
       if (!Synced(credential)) {
         continue;
       }
-      valid &= AppendLogin(credential, first, json);
+      valid &= AppendLogin(credential, first, list == &*account_, json);
       first = false;
     }
   }

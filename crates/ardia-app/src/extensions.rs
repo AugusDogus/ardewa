@@ -1,6 +1,8 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ardia_engine::{EngineTabId, ExtensionActionStates, ExtensionViewKind, Services, TabCommand};
+use ardia_state::extension_rules::ExtensionInstallSource;
 use ardia_state::{ProfileId, TabId, WindowId};
 use ardia_ui::host_data::{ExtensionItem, ExtensionList, ExtensionPopupView, HostTopics};
 use ardia_ui::primitives::favicon::decode_data_uri;
@@ -9,27 +11,51 @@ use serde_json::{Value, json};
 use crate::coordinator::AppCoordinator;
 
 pub const MAX_DROPPED_CRX: u64 = 1 << 30;
+const MAX_CRX_INSTALLS: usize = 4;
 pub const DROPPED_CRX_FOLDER: &str = "DroppedExtensions";
 const STAGED_CRX_NAME: &str = "extension.crx";
 const STAGING_PREFIX: &str = "ardia-crx-";
 const STAGING_MARKER: &str = ".ardia-staged-crx";
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 thread_local! {
     static AFTER_STAGING_LISTED: std::cell::RefCell<Option<Box<dyn Fn()>>> =
         std::cell::RefCell::new(None);
 }
 
+#[cfg(unix)]
 static STAGED_THIS_RUN: parking_lot::Mutex<std::collections::BTreeSet<String>> =
     parking_lot::Mutex::new(std::collections::BTreeSet::new());
+
+struct CrxInstallSlot(Arc<AtomicUsize>);
+
+impl CrxInstallSlot {
+    fn reserve(active: Arc<AtomicUsize>) -> Option<Self> {
+        active
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                (count < MAX_CRX_INSTALLS).then_some(count + 1)
+            })
+            .ok()?;
+        Some(Self(active))
+    }
+}
+
+impl Drop for CrxInstallSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 pub struct StagedCrx {
     pub folder: std::path::PathBuf,
     pub file: std::path::PathBuf,
+    #[cfg(unix)]
     root: std::os::fd::OwnedFd,
+    #[cfg(unix)]
     name: String,
 }
 
+#[cfg(unix)]
 impl Drop for StagedCrx {
     fn drop(&mut self) {
         use std::os::fd::AsFd;
@@ -44,10 +70,12 @@ impl Drop for StagedCrx {
     }
 }
 
+#[cfg(unix)]
 fn refused(why: &str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidInput, why.to_owned())
 }
 
+#[cfg(unix)]
 fn owned_fd(fd: libc::c_int) -> std::io::Result<std::os::fd::OwnedFd> {
     use std::os::fd::FromRawFd;
     if fd < 0 {
@@ -56,6 +84,7 @@ fn owned_fd(fd: libc::c_int) -> std::io::Result<std::os::fd::OwnedFd> {
     Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
 }
 
+#[cfg(unix)]
 fn open_dir_at(
     parent: std::os::fd::BorrowedFd<'_>,
     name: &std::ffi::CStr,
@@ -70,6 +99,7 @@ fn open_dir_at(
     })
 }
 
+#[cfg(unix)]
 fn private_staging_folder(owner: u32, mode: u32, me: u32) -> std::io::Result<()> {
     if owner != me {
         return Err(refused("the staging folder belongs to someone else"));
@@ -80,6 +110,7 @@ fn private_staging_folder(owner: u32, mode: u32, me: u32) -> std::io::Result<()>
     Ok(())
 }
 
+#[cfg(unix)]
 fn open_staging_root(
     root: &std::path::Path,
     create: bool,
@@ -118,6 +149,7 @@ fn open_staging_root(
     Ok(Some(dir.into()))
 }
 
+#[cfg(unix)]
 fn entries_of(dir: std::os::fd::BorrowedFd<'_>) -> std::io::Result<Vec<std::ffi::CString>> {
     use std::os::fd::{AsRawFd, IntoRawFd};
     let copy = owned_fd(unsafe { libc::fcntl(dir.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) })?;
@@ -129,7 +161,7 @@ fn entries_of(dir: std::os::fd::BorrowedFd<'_>) -> std::io::Result<Vec<std::ffi:
     unsafe { libc::rewinddir(stream) };
     let mut names = Vec::new();
     loop {
-        unsafe { *libc::__error() = 0 };
+        crate::posix::clear_errno();
         let entry = unsafe { libc::readdir(stream) };
         if entry.is_null() {
             let problem = std::io::Error::last_os_error();
@@ -148,11 +180,13 @@ fn entries_of(dir: std::os::fd::BorrowedFd<'_>) -> std::io::Result<Vec<std::ffi:
     Ok(names)
 }
 
+#[cfg(unix)]
 fn is_staging_name(name: &[u8]) -> bool {
     name.strip_prefix(STAGING_PREFIX.as_bytes())
         .is_some_and(|id| id.len() == 32 && id.iter().all(u8::is_ascii_hexdigit))
 }
 
+#[cfg(unix)]
 fn entry_info(
     dir: std::os::fd::BorrowedFd<'_>,
     name: &std::ffi::CStr,
@@ -173,6 +207,7 @@ fn entry_info(
     Ok(info)
 }
 
+#[cfg(unix)]
 fn remove_staged_folder(
     root: std::os::fd::BorrowedFd<'_>,
     name: &std::ffi::CStr,
@@ -246,6 +281,7 @@ fn remove_staged_folder(
     Ok(true)
 }
 
+#[cfg(unix)]
 pub fn stage_dropped_crx(
     path: &std::path::Path,
     root: &std::path::Path,
@@ -317,6 +353,7 @@ pub fn stage_dropped_crx(
     Ok(staged)
 }
 
+#[cfg(unix)]
 pub fn reclaim_dropped_crx_staging(root: &std::path::Path) -> std::io::Result<usize> {
     use std::os::fd::AsFd;
     let Some(dir) = open_staging_root(root, false)? else {
@@ -335,6 +372,25 @@ pub fn reclaim_dropped_crx_staging(root: &std::path::Path) -> std::io::Result<us
         }
     }
     Ok(reclaimed)
+}
+
+#[cfg(not(unix))]
+pub fn stage_dropped_crx(
+    path: &std::path::Path,
+    root: &std::path::Path,
+    limit: u64,
+) -> std::io::Result<StagedCrx> {
+    let _ = (path, root, limit);
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "Installing a dropped extension needs Ardia on macOS or Linux for now.",
+    ))
+}
+
+#[cfg(not(unix))]
+pub fn reclaim_dropped_crx_staging(root: &std::path::Path) -> std::io::Result<usize> {
+    let _ = root;
+    Ok(0)
 }
 
 pub const POPUP_SIZE: (f32, f32) = (25.0, 25.0);
@@ -425,7 +481,8 @@ pub fn parse_list(reply: &Value, private: bool) -> Vec<ExtensionItem> {
                 action_enabled: true,
                 may_modify: flag(row, "mayModify"),
                 options_url: Some(text(row, "optionsUrl")).filter(|url| !url.is_empty()),
-                from_web_store: flag(row, "fromWebStore"),
+                from_web_store: ExtensionInstallSource::from_engine_row(row)
+                    == ExtensionInstallSource::WebStore,
                 side_panel: !text(row, "sidePanel").is_empty(),
             })
         })
@@ -466,6 +523,85 @@ fn popup_url(states: &ExtensionActionStates, extension_id: &str) -> Option<Strin
     url.starts_with("chrome-extension://").then_some(url)
 }
 
+pub(crate) struct ExtensionLoad {
+    request: Arc<()>,
+    stage: ExtensionLoadStage,
+}
+
+#[derive(Clone, Copy)]
+enum ExtensionLoadStage {
+    Listing { refresh: bool },
+    ReadingManifests,
+}
+
+impl crate::coordinator::Bridge {
+    pub(crate) fn begin_extension_load(
+        &mut self,
+        profile: &ProfileId,
+        refresh: bool,
+    ) -> Option<Arc<()>> {
+        if let Some(load) = self.extension_loads.get_mut(profile) {
+            match &mut load.stage {
+                ExtensionLoadStage::Listing { refresh: again } => {
+                    *again |= refresh;
+                    return None;
+                }
+                ExtensionLoadStage::ReadingManifests if !refresh => return None,
+                ExtensionLoadStage::ReadingManifests => {}
+            }
+        }
+        let request = Arc::new(());
+        self.extension_loads.insert(
+            profile.clone(),
+            ExtensionLoad {
+                request: request.clone(),
+                stage: ExtensionLoadStage::Listing { refresh: false },
+            },
+        );
+        Some(request)
+    }
+
+    fn advance_extension_load(&mut self, profile: &ProfileId, request: &Arc<()>) -> Option<bool> {
+        let load = self.extension_loads.get_mut(profile)?;
+        let ExtensionLoadStage::Listing { refresh } = load.stage else {
+            return None;
+        };
+        if !Arc::ptr_eq(&load.request, request) {
+            return None;
+        }
+        if refresh {
+            self.extension_loads.remove(profile);
+        } else {
+            load.stage = ExtensionLoadStage::ReadingManifests;
+        }
+        Some(refresh)
+    }
+
+    pub(crate) fn finish_extension_load(&mut self, profile: &ProfileId, request: &Arc<()>) -> bool {
+        let matches = self.extension_loads.get(profile).is_some_and(|load| {
+            Arc::ptr_eq(&load.request, request)
+                && matches!(load.stage, ExtensionLoadStage::ReadingManifests)
+        });
+        if matches {
+            self.extension_loads.remove(profile);
+        }
+        matches
+    }
+
+    fn is_latest_extension_load(&self, profile: &ProfileId, request: &Arc<()>) -> bool {
+        self.extension_loads
+            .get(profile)
+            .is_some_and(|load| Arc::ptr_eq(&load.request, request))
+    }
+
+    pub(crate) fn forget_extension_load(&mut self, profile: &ProfileId) {
+        self.extension_watched.remove(profile);
+        self.extension_loads.remove(profile);
+        self.extension_lists.remove(profile);
+        self.new_tab_pages.forget_extension_list(profile);
+    }
+}
+
 impl AppCoordinator {
     fn extension_profile(&self, window: &WindowId) -> Option<(ProfileId, bool)> {
         let state = self.store.snapshot();
@@ -486,9 +622,10 @@ impl AppCoordinator {
 
     pub(crate) fn extension_list(&self, window: &WindowId) -> ExtensionList {
         let shown = self.shown_tab(window);
+        let profile = self.extension_profile(window).map(|(profile, _)| profile);
         let cached = self.bridge.lock().toolbar_snapshots.get(window).cloned();
         match cached {
-            Some((tab, list)) if tab == shown && list.loaded => list,
+            Some((tab, list)) if tab == shown && list.loaded && list.profile == profile => list,
             Some((_, list)) => {
                 self.schedule_snapshot(window);
                 list
@@ -496,12 +633,38 @@ impl AppCoordinator {
             None => {
                 self.schedule_snapshot(window);
                 ExtensionList {
-                    profile: self.extension_profile(window).map(|(profile, _)| profile),
+                    profile,
                     loaded: false,
                     items: Arc::default(),
                 }
             }
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn menu_extensions(
+        &self,
+        state: &ardia_state::BrowserState,
+    ) -> Vec<ardia_engine::macos::menu::MenuEntry> {
+        let Some(window) = crate::menu_bridge::focused_window(state) else {
+            return Vec::new();
+        };
+        let Some((profile, private)) = self.extension_profile(&window) else {
+            return Vec::new();
+        };
+        let bridge = self.bridge.lock();
+        bridge
+            .extension_lists
+            .get(&profile)
+            .into_iter()
+            .flat_map(|items| items.iter())
+            .filter(|(item, incognito)| item.enabled && item.has_action && (!private || *incognito))
+            .map(|(item, _)| ardia_engine::macos::menu::MenuEntry {
+                id: item.id.clone(),
+                title: item.name.clone(),
+                current: false,
+            })
+            .collect()
     }
 
     fn schedule_snapshot(&self, window: &WindowId) {
@@ -610,15 +773,23 @@ impl AppCoordinator {
     }
 
     pub(crate) fn fetch_extensions(&self, profile: &ProfileId) {
+        self.load_extensions(profile, false);
+    }
+
+    fn reload_extensions(&self, profile: &ProfileId) {
+        self.load_extensions(profile, true);
+    }
+
+    fn load_extensions(&self, profile: &ProfileId, refresh: bool) {
         let (Some(engine), Some(dir)) = (self.engine(), self.service_profile_dir(profile)) else {
             return;
         };
-        let watch = {
+        let (request, watch) = {
             let mut bridge = self.bridge.lock();
-            if !bridge.extension_loading.insert(profile.clone()) {
+            let Some(request) = bridge.begin_extension_load(profile, refresh) else {
                 return;
-            }
-            bridge.extension_watched.insert(profile.clone())
+            };
+            (request, bridge.extension_watched.insert(profile.clone()))
         };
         let services = Services::new(engine.as_ref(), &dir);
         if watch {
@@ -637,6 +808,9 @@ impl AppCoordinator {
         let default_profile =
             self.store().snapshot().settings.default_profile_id == profile.as_str();
         let consent = crate::counted::token();
+        let expected_folder =
+            crate::reconcile::canonical_profile_folder(&self.store().snapshot(), profile);
+        let expected_gen = self.bridge.lock().profile_generation(profile);
         let reply = services.extensions().list();
         let me = self.weak();
         let profile = profile.clone();
@@ -663,12 +837,23 @@ impl AppCoordinator {
             let Some(me) = me.upgrade() else {
                 return;
             };
-            me.read_new_tab_list(&profile, listed.as_ref().ok().cloned(), profile_dir);
-            let items = match listed {
+            let current_state = me.store().snapshot();
+            if !current_state.profiles.contains_key(&profile)
+                || crate::reconcile::canonical_profile_folder(&current_state, &profile)
+                    != expected_folder
+                || me.bridge.lock().profile_generation(&profile) != expected_gen
+                || !me
+                    .bridge
+                    .lock()
+                    .is_latest_extension_load(&profile, &request)
+            {
+                return;
+            }
+            let items = match &listed {
                 Ok(value) => {
-                    let all = parse_list(&value, false);
+                    let all = parse_list(value, false);
                     note_extensions_installed(&profile, &all);
-                    let private: Vec<String> = parse_list(&value, true)
+                    let private: Vec<String> = parse_list(value, true)
                         .into_iter()
                         .map(|item| item.id)
                         .collect();
@@ -686,35 +871,116 @@ impl AppCoordinator {
             };
             {
                 let mut bridge = me.bridge.lock();
-                bridge.extension_loading.remove(&profile);
-                bridge.extension_lists.insert(profile, items);
+                let Some(refresh) = bridge.advance_extension_load(&profile, &request) else {
+                    return;
+                };
+                if refresh {
+                    drop(bridge);
+                    me.reload_extensions(&profile);
+                    return;
+                }
+                bridge.extension_lists.insert(profile.clone(), items);
+                bridge.action_states.clear();
             }
+            me.read_new_tab_list(&profile, listed.ok(), profile_dir, request);
             me.password_app_lists_changed();
             me.refresh_snapshots();
+            #[cfg(target_os = "macos")]
+            me.wake();
         });
     }
 
-    pub(crate) fn extensions_changed(&self) {
-        let stale: Vec<ProfileId> = {
+    pub(crate) fn refresh_toolbar_extensions(&self) {
+        let profiles = {
             let mut bridge = self.bridge.lock();
             bridge.action_states.clear();
-            bridge
-                .extension_lists
-                .drain()
-                .map(|(profile, _)| profile)
-                .collect()
+            bridge.action_refresh_pending = false;
+            bridge.action_refresh_gen = bridge.action_refresh_gen.wrapping_add(1);
+            bridge.action_refresh_at = Some(std::time::Instant::now());
+            let profiles: std::collections::HashSet<_> = bridge
+                .extension_loads
+                .keys()
+                .chain(bridge.extension_lists.keys())
+                .cloned()
+                .collect();
+            bridge.extension_lists.clear();
+            profiles
         };
-        for profile in stale {
-            self.fetch_extensions(&profile);
+        for profile in profiles {
+            self.reload_extensions(&profile);
         }
-        self.refresh_extension_settings();
         self.refresh_snapshots();
     }
 
+    pub(crate) fn extensions_changed(&self) {
+        self.refresh_toolbar_extensions();
+        self.refresh_extension_settings();
+    }
+
     pub(crate) fn extension_actions_changed(&self) {
+        self.extension_actions_changed_at(std::time::Instant::now());
+    }
+
+    fn extension_actions_changed_at(&self, now: std::time::Instant) {
+        let coalesce = std::time::Duration::from_millis(150);
+        let schedule = {
+            let mut bridge = self.bridge.lock();
+            bridge.action_states.clear();
+            if bridge.toolbar_snapshots.is_empty() {
+                return;
+            }
+            if let Some(last) = bridge.action_refresh_at {
+                let elapsed = now.saturating_duration_since(last);
+                if elapsed < coalesce {
+                    if bridge.action_refresh_pending {
+                        return;
+                    }
+                    bridge.action_refresh_pending = true;
+                    bridge.action_refresh_gen = bridge.action_refresh_gen.wrapping_add(1);
+                    Some((coalesce.saturating_sub(elapsed), bridge.action_refresh_gen))
+                } else {
+                    bridge.action_refresh_at = Some(now);
+                    bridge.action_refresh_pending = false;
+                    bridge.action_refresh_gen = bridge.action_refresh_gen.wrapping_add(1);
+                    None
+                }
+            } else {
+                bridge.action_refresh_at = Some(now);
+                bridge.action_refresh_pending = false;
+                bridge.action_refresh_gen = bridge.action_refresh_gen.wrapping_add(1);
+                None
+            }
+        };
+        if let Some((wait, generation)) = schedule {
+            if !self.later_under(
+                "ardia-extension-actions",
+                crate::counted::token(),
+                wait,
+                move |me| me.flush_extension_actions_changed(generation),
+            ) {
+                self.flush_extension_actions_changed(generation);
+            }
+            return;
+        }
         ardia_telemetry::counts::count("extension_action_refreshes");
-        self.bridge.lock().action_states.clear();
         self.refresh_snapshots();
+    }
+
+    fn flush_extension_actions_changed(&self, generation: u64) {
+        let should_refresh = {
+            let mut bridge = self.bridge.lock();
+            if !bridge.action_refresh_pending || bridge.action_refresh_gen != generation {
+                return;
+            }
+            bridge.action_refresh_pending = false;
+            bridge.action_refresh_at = Some(std::time::Instant::now());
+            bridge.action_states.clear();
+            !bridge.toolbar_snapshots.is_empty()
+        };
+        if should_refresh {
+            ardia_telemetry::counts::count("extension_action_refreshes");
+            self.refresh_snapshots();
+        }
     }
 
     pub(crate) fn pin_extension(&self, window: &WindowId, extension_id: &str, pinned: bool) {
@@ -753,7 +1019,7 @@ impl AppCoordinator {
                 );
             }
             me.bridge.lock().extension_lists.remove(&profile);
-            me.fetch_extensions(&profile);
+            me.reload_extensions(&profile);
         });
     }
 
@@ -849,7 +1115,7 @@ impl AppCoordinator {
                 },
             );
         }
-        if self.backend() == ardia_engine::EngineBackend::Mac
+        if self.hands_out_page_views()
             && let (Some(side), Ok(view)) = (self.side(), engine.native_view_handle(opened))
         {
             side.borrow_mut().views.insert(opened, view);
@@ -942,7 +1208,7 @@ impl AppCoordinator {
                 log::warn!("{id} couldn't be removed: {problem}");
             }
             me.bridge.lock().extension_lists.remove(&profile);
-            me.fetch_extensions(&profile);
+            me.reload_extensions(&profile);
         });
     }
 
@@ -998,7 +1264,7 @@ impl AppCoordinator {
             if let Err(problem) = configured {
                 log::warn!("{id} couldn't move: {problem}");
                 me.bridge.lock().extension_lists.remove(&profile);
-                me.fetch_extensions(&profile);
+                me.reload_extensions(&profile);
             }
         });
     }
@@ -1191,7 +1457,7 @@ impl AppCoordinator {
                 ExtensionViewKind::SidePanel,
             ) {
                 Ok(Some(opened)) => {
-                    if self.backend() == ardia_engine::EngineBackend::Mac
+                    if self.hands_out_page_views()
                         && let (Some(side), Ok(view)) =
                             (self.side(), engine.native_view_handle(opened))
                     {
@@ -1360,17 +1626,14 @@ impl AppCoordinator {
         window: &WindowId,
     ) -> Option<ardia_ui::host_data::ExtensionInstallView> {
         let focused = self.store.snapshot().focus_order.first().cloned();
-        self.bridge
-            .lock()
-            .prompts
-            .held()
+        self.held_prompts()
             .into_iter()
             .find_map(|event| match event {
                 ardia_engine::EngineEvent::ExtensionInstallPrompt { tab, prompt, .. } => {
-                    let owner = tab
-                        .and_then(|tab| self.state_tab(tab))
-                        .and_then(|tab| self.window_of(&tab))
-                        .or_else(|| focused.clone());
+                    let owner = match tab {
+                        Some(tab) => self.state_tab(tab).and_then(|tab| self.window_of(&tab)),
+                        None => focused.clone(),
+                    };
                     (owner.as_ref() == Some(window)).then(|| {
                         ardia_ui::host_data::ExtensionInstallView {
                             request_id: prompt.request_id.clone(),
@@ -1385,37 +1648,68 @@ impl AppCoordinator {
             })
     }
 
-    pub(crate) fn install_dropped_crx(&self, window: &WindowId, path: &str) {
-        if self
-            .store
-            .snapshot()
-            .window(window.as_str())
-            .is_none_or(|w| w.profile_id.is_incognito())
-        {
-            return;
+    pub(crate) fn drop_tab_held_prompts(&self, tab: EngineTabId) {
+        let dropped = self.bridge.lock().prompts.forget_engine_tab(tab);
+        if !dropped.installs.is_empty() {
+            if let Some(engine) = self.engine() {
+                for request_id in &dropped.installs {
+                    if let Err(problem) = engine.resolve_extension_install(request_id, false) {
+                        log::debug!(
+                            "the cancelled extension install prompt was already gone: {problem}"
+                        );
+                    }
+                }
+            }
+            self.signal.emit(HostTopics::EXTENSIONS);
         }
-        let Some((profile, _)) = self.extension_profile(window) else {
+        if dropped.cast {
+            self.signal.emit(HostTopics::CAST);
+        }
+        if dropped.page {
+            self.signal.emit(HostTopics::PAGE);
+        }
+    }
+
+    pub(crate) fn install_dropped_crx(&self, window: &WindowId, path: &str) {
+        let Some((profile, false)) = self.extension_profile(window) else {
             return;
         };
+        self.stage_crx_install(&profile, None, path);
+    }
+
+    fn stage_crx_install(&self, profile: &ProfileId, tab: Option<EngineTabId>, path: &str) {
         let (Some(_), Some(dir), Some(data)) = (
             self.engine(),
-            self.service_profile_dir(&profile),
+            self.service_profile_dir(profile),
             self.config.data_dir.clone(),
         ) else {
             return;
         };
+        let active = self.bridge.lock().crx_installs.clone();
+        let Some(slot) = CrxInstallSlot::reserve(active) else {
+            ardia_telemetry::counts::count("dropped_crx_refused");
+            self.notify(
+                ardia_state::windows::ToastKind::Error,
+                "Too many extension installs. Finish one and try again.".to_owned(),
+            );
+            return;
+        };
         let source = std::path::PathBuf::from(path);
+        let profile = profile.clone();
         let me = self.weak();
         let token = crate::counted::token();
         let posted = token.clone();
         let started = crate::counted::thread_under("crx-staging", token, move || {
             let staged =
-                stage_dropped_crx(&source, &data.join(DROPPED_CRX_FOLDER), MAX_DROPPED_CRX);
+                stage_dropped_crx(&source, &data.join(DROPPED_CRX_FOLDER), MAX_DROPPED_CRX)
+                    .map(|file| (file, slot));
             if staged.is_err() {
                 ardia_telemetry::counts::count("dropped_crx_refused");
             }
             if let Some(me) = me.upgrade() {
-                me.post_under(posted, move |me| me.install_staged_crx(staged, &dir));
+                me.post_under(posted, move |me| {
+                    me.install_staged_crx(staged, &profile, &dir, tab)
+                });
             }
         });
         if let Err(problem) = started {
@@ -1447,7 +1741,41 @@ impl AppCoordinator {
         }
     }
 
-    fn install_staged_crx(&self, staged: std::io::Result<StagedCrx>, dir: &str) {
+    fn page_drop_target(&self, tab: EngineTabId) -> Option<(ProfileId, i32)> {
+        let info = self.engine()?.tab_info(tab).ok()?;
+        if info.closed || info.tab_id <= 0 {
+            return None;
+        }
+        match self.profile_owner(info.profile?)?.owner {
+            crate::maps::ProfileOwner::Regular(profile) => Some((profile, info.tab_id)),
+            crate::maps::ProfileOwner::Private(_) => None,
+        }
+    }
+
+    pub(crate) fn install_crx_dropped_on_page(&self, tab: Option<EngineTabId>, paths: &[String]) {
+        let Some(tab) = tab else {
+            return;
+        };
+        let Some((profile, _)) = self.page_drop_target(tab) else {
+            return;
+        };
+        if paths.len() > 16 || paths.iter().map(String::len).sum::<usize>() > 128 * 1024 {
+            ardia_telemetry::counts::count("dropped_crx_refused");
+            return;
+        }
+        for path in ardia_ui::host_data::crx_paths(paths) {
+            ardia_telemetry::counts::count("dropped_crx_from_pages");
+            self.stage_crx_install(&profile, Some(tab), &path);
+        }
+    }
+
+    fn install_staged_crx(
+        &self,
+        staged: std::io::Result<(StagedCrx, CrxInstallSlot)>,
+        profile: &ProfileId,
+        dir: &str,
+        tab: Option<EngineTabId>,
+    ) {
         let staged = match staged {
             Ok(staged) => staged,
             Err(problem) => {
@@ -1461,17 +1789,30 @@ impl AppCoordinator {
         let Some(engine) = self.engine() else {
             return;
         };
+        let tab_id = if let Some(tab) = tab {
+            let Some((owner, tab_id)) = self.page_drop_target(tab) else {
+                return;
+            };
+            if &owner != profile {
+                return;
+            }
+            Some(tab_id)
+        } else {
+            None
+        };
+        let (staged, slot) = staged;
         let reply = Services::new(engine.as_ref(), dir)
             .extensions()
-            .install_crx(&staged.file.to_string_lossy());
+            .install_crx(&staged.file.to_string_lossy(), tab_id);
         let me = self.weak();
         self.spawn(async move {
             let installed = reply.await;
-            drop(staged);
+            drop((staged, slot));
             let Some(me) = me.upgrade() else {
                 return;
             };
             match installed {
+                Ok(result) if result["canceled"].as_bool() == Some(true) => {}
                 Ok(_) => me.extensions_changed(),
                 Err(problem) => me.notify(
                     ardia_state::windows::ToastKind::Error,
@@ -1823,7 +2164,92 @@ fn note_extensions_installed(profile: &ProfileId, listed: &[ExtensionItem]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use ardia_engine::BrowserEngine;
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_menu_does_not_queue_work_for_an_unloaded_extension_list() {
+        use ardia_state::ids::IdGen;
+        use ardia_state::persistence::session::{LoadOptions, SessionData};
+
+        let state = ardia_state::BrowserState::from_session(
+            SessionData::fresh(LoadOptions::default()),
+            1_795_000_000_000,
+        );
+        let store = Arc::new(ardia_state::BrowserStore::in_memory(
+            state,
+            IdGen::with_launch("menu-extension-list"),
+        ));
+        let engine = Arc::new(ardia_engine::MockBrowserEngine::started());
+        let coordinator = AppCoordinator::new(store, engine, crate::CoordinatorConfig::default());
+        coordinator.set_waker(|| {});
+        coordinator.start();
+        for _ in 0..12 {
+            coordinator.poll_parked();
+            if coordinator.pump().rounds == 0 && coordinator.poll_parked() == 0 {
+                break;
+            }
+        }
+        let state = coordinator.store.snapshot();
+        assert!(crate::menu_bridge::focused_window(&state).is_some());
+        coordinator.bridge.lock().extension_lists.clear();
+
+        assert!(coordinator.menu_extensions(&state).is_empty());
+        assert!(coordinator.bridge.lock().snapshots_pending.is_empty());
+    }
+
+    #[test]
+    fn a_late_extension_reply_leaves_the_reopened_profiles_request_pending() {
+        let mut bridge = crate::coordinator::Bridge::default();
+        let profile = ProfileId::new("work");
+        let old = bridge.begin_extension_load(&profile, false).unwrap();
+        assert_eq!(bridge.advance_extension_load(&profile, &old), Some(false));
+
+        bridge.forget_extension_load(&profile);
+        let current = bridge.begin_extension_load(&profile, false).unwrap();
+        assert_eq!(bridge.advance_extension_load(&profile, &old), None);
+        assert!(!bridge.finish_extension_load(&profile, &old));
+        assert_eq!(
+            bridge.advance_extension_load(&profile, &current),
+            Some(false)
+        );
+        assert!(!bridge.finish_extension_load(&profile, &old));
+        assert!(bridge.finish_extension_load(&profile, &current));
+    }
+
+    #[test]
+    fn new_tab_demand_coalesces_through_manifest_read_and_refresh_can_replace_it() {
+        let mut bridge = crate::coordinator::Bridge::default();
+        let profile = ProfileId::new("work");
+        let first = bridge.begin_extension_load(&profile, false).unwrap();
+        assert!(bridge.begin_extension_load(&profile, false).is_none());
+        assert_eq!(bridge.advance_extension_load(&profile, &first), Some(false));
+        assert!(bridge.begin_extension_load(&profile, false).is_none());
+
+        let refresh = bridge.begin_extension_load(&profile, true).unwrap();
+        assert!(!bridge.finish_extension_load(&profile, &first));
+        assert!(bridge.begin_extension_load(&profile, false).is_none());
+        assert_eq!(
+            bridge.advance_extension_load(&profile, &refresh),
+            Some(false)
+        );
+        assert!(bridge.finish_extension_load(&profile, &refresh));
+        assert!(bridge.begin_extension_load(&profile, false).is_some());
+    }
+
+    #[test]
+    fn registry_changes_during_the_list_request_skip_stale_manifest_reads() {
+        let mut bridge = crate::coordinator::Bridge::default();
+        let profile = ProfileId::new("work");
+        let listed = bridge.begin_extension_load(&profile, false).unwrap();
+        assert!(bridge.begin_extension_load(&profile, true).is_none());
+        assert_eq!(bridge.advance_extension_load(&profile, &listed), Some(true));
+        assert!(!bridge.finish_extension_load(&profile, &listed));
+        assert!(bridge.begin_extension_load(&profile, true).is_some());
+    }
+
+    #[cfg(unix)]
     fn a_crx_beside(root: &std::path::Path) -> std::path::PathBuf {
         let dropped = root.join("blocker.crx");
         std::fs::write(&dropped, b"Cr24 checked").unwrap();
@@ -1831,6 +2257,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_staging_folder_that_is_a_link_or_open_to_others_is_refused() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
@@ -1866,6 +2293,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_staging_folder_owned_by_someone_else_is_refused() {
         let me = unsafe { libc::geteuid() };
         assert!(private_staging_folder(me, 0o40700, me).is_ok());
@@ -1874,13 +2302,14 @@ mod tests {
         assert!(private_staging_folder(me, 0o40750, me).is_err());
         let dir = tempfile::tempdir().unwrap();
         let dropped = a_crx_beside(&std::fs::canonicalize(dir.path()).unwrap());
-        let problem = stage_dropped_crx(&dropped, std::path::Path::new("/private/var/db"), 64)
+        let problem = stage_dropped_crx(&dropped, std::path::Path::new("/usr"), 64)
             .err()
             .expect("a root-owned folder was used");
         assert!(problem.to_string().contains("someone else"), "{problem}");
     }
 
     #[test]
+    #[cfg(unix)]
     fn launch_reclaim_removes_only_folders_it_staged_and_leaves_the_rest() {
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
@@ -1939,6 +2368,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn clean_up_never_unlinks_a_file_that_appeared_after_it_listed_the_folder() {
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
@@ -2030,6 +2460,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_dropped_crx_is_staged_off_the_calling_thread_then_installed_from_the_staged_copy() {
         use std::os::unix::fs::DirBuilderExt;
         let dir = tempfile::tempdir().unwrap();
@@ -2070,6 +2501,137 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn repeated_crx_drops_share_staging_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let dropped = a_crx_beside(&root);
+        let (app, engine, _) = dropping_app(&root);
+        let window = app.focused_window().unwrap();
+        let path = dropped.to_str().unwrap();
+
+        for _ in 0..5 {
+            app.install_dropped_crx(&window, path);
+        }
+        let state = app.store().snapshot();
+        let toasts = &state.window(window.as_str()).unwrap().chrome.toasts;
+        assert!(
+            toasts
+                .iter()
+                .any(|toast| toast.message.contains("Too many extension installs"))
+        );
+
+        let staging = root.join(DROPPED_CRX_FOLDER);
+        let finished = |total| {
+            installs(&engine) >= total
+                && std::fs::read_dir(&staging).is_ok_and(|mut files| files.next().is_none())
+        };
+        pump_until(&app, || finished(4));
+        assert!(finished(4));
+        assert_eq!(installs(&engine), 4);
+
+        app.install_dropped_crx(&window, path);
+        pump_until(&app, || finished(5));
+        assert!(finished(5));
+        assert_eq!(installs(&engine), 5);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_crx_dropped_on_a_page_is_staged_like_one_dropped_on_the_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let dropped = a_crx_beside(&root);
+        let page = root.join("page.html");
+        std::fs::write(&page, b"<p>").unwrap();
+        let (app, engine, seen) = dropping_app(&root);
+        let window = app.focused_window().unwrap();
+        let previous_profile = app
+            .store()
+            .snapshot()
+            .window(window.as_str())
+            .unwrap()
+            .profile_id
+            .clone();
+        let profile = app
+            .dispatch_action(ardia_state::Action::CreateProfile {
+                name: "Work".into(),
+                color: None,
+                icon: None,
+            })
+            .unwrap()
+            .profile
+            .unwrap();
+        let state_tab = app
+            .dispatch_action(ardia_state::Action::NewTab {
+                window: window.clone(),
+                tab: ardia_state::NewTab {
+                    profile: Some(profile.clone()),
+                    url: Some("https://example.test/".into()),
+                    ..Default::default()
+                },
+            })
+            .unwrap()
+            .tab
+            .unwrap();
+        pump_until(&app, || app.engine_tab(&state_tab).is_some());
+        let tab = app.engine_tab(&state_tab).unwrap();
+        app.dispatch_action(ardia_state::Action::SwitchProfile {
+            window: window.clone(),
+            profile: previous_profile,
+        })
+        .unwrap();
+        app.pump();
+        assert_ne!(
+            app.store()
+                .snapshot()
+                .window(window.as_str())
+                .unwrap()
+                .profile_id,
+            profile
+        );
+        let path = |file: &std::path::Path| file.to_string_lossy().into_owned();
+        engine.emit(ardia_engine::EngineEvent::ExtensionFilesDropped {
+            tab: None,
+            paths: vec![path(&dropped)],
+        });
+        engine.emit(ardia_engine::EngineEvent::ExtensionFilesDropped {
+            tab: Some(tab),
+            paths: vec![path(&dropped), path(&page)],
+        });
+        app.pump();
+        engine.emit(ardia_engine::EngineEvent::ExtensionFilesDropped {
+            tab: Some(tab),
+            paths: vec![path(&dropped)],
+        });
+        pump_until(&app, || installs(&engine) > 0);
+        let install_profile = app.service_profile_dir(&profile).unwrap();
+        assert!(engine.calls().iter().any(|call| {
+            matches!(
+                call,
+                ardia_engine::mock::MockCall::Service { name, profile_dir, args }
+                    if name == "ac_extensions_install_crx" && profile_dir == &install_profile
+                        && args["tabId"] == engine.tab_info(tab).unwrap().tab_id
+            )
+        }));
+        let seen = seen.lock().clone();
+        assert_eq!(
+            seen.len(),
+            1,
+            "a drop with a file that isn't a .crx installs nothing"
+        );
+        let staging = root.join(DROPPED_CRX_FOLDER);
+        assert!(
+            std::path::Path::new(&seen[0].0).starts_with(&staging),
+            "{} wasn't staged",
+            seen[0].0
+        );
+        assert_eq!(seen[0].1, b"Cr24 checked");
+        assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 0);
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn a_dropped_crx_is_copied_from_the_file_that_was_checked_into_a_private_folder() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
@@ -2261,7 +2823,7 @@ mod tests {
     fn lists_parse_leniently_and_keep_private_windows_to_allowed_extensions() {
         let reply = json!({"extensions": [
             {"id": "a", "name": "Alpha", "enabled": true, "pinned": true, "pinnedIndex": 2, "incognito": true,
-             "icon": "data:image/png;base64,iVBORw0KGgo="},
+             "icon": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="},
             {"id": "b", "enabled": false, "pinned": "yes"},
             {"name": "no id"},
             "garbage"
@@ -2303,5 +2865,51 @@ mod tests {
         );
         states.get_mut("a").unwrap().popup = Some(json!("javascript:alert(1)"));
         assert_eq!(popup_url(&states, "a"), None);
+    }
+
+    #[test]
+    fn rapid_extension_action_bursts_coalesce_instead_of_refreshing_each_event() {
+        let started = crate::telemetry::test_client::start_isolated(true);
+        let consent = ardia_telemetry::consent_now();
+        let store = Arc::new(ardia_state::BrowserStore::in_memory(
+            ardia_state::BrowserState::from_session(
+                ardia_state::persistence::session::SessionData::fresh(Default::default()),
+                1_795_000_000_000,
+            ),
+            ardia_state::ids::IdGen::with_launch("ext-coalesce"),
+        ));
+        let shared: Arc<dyn ardia_engine::BrowserEngine> =
+            Arc::new(ardia_engine::MockBrowserEngine::started());
+        let app = AppCoordinator::new(store, shared, crate::CoordinatorConfig::default());
+        app.start();
+        app.pump();
+        let window = app.focused_window().expect("a window");
+        app.bridge
+            .lock()
+            .toolbar_snapshots
+            .insert(window, (None, ExtensionList::default()));
+        ardia_telemetry::counts::take(consent.as_ref());
+        let t0 = std::time::Instant::now();
+        for offset in 0..20 {
+            app.extension_actions_changed_at(t0 + std::time::Duration::from_millis(offset));
+        }
+        let immediate = ardia_telemetry::counts::take(consent.as_ref())
+            .get("extension_action_refreshes")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        assert_eq!(immediate, 1);
+        let current_gen = app.bridge.lock().action_refresh_gen;
+        app.flush_extension_actions_changed(current_gen.wrapping_sub(1));
+        assert!(
+            app.bridge.lock().action_refresh_pending,
+            "a stale timer callback must not consume a newer burst"
+        );
+        app.flush_extension_actions_changed(current_gen);
+        let trailing = ardia_telemetry::counts::take(consent.as_ref())
+            .get("extension_action_refreshes")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        assert_eq!(trailing, 1);
+        drop(started);
     }
 }

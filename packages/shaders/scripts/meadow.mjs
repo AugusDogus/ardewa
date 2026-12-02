@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 const HELP = `Builds the onboarding intro's meadow from ardia.dev's hero scene.
 
-  node scripts/meadow.mjs           write ios/Meadow (index.html, posters.json and the posters) and windows/meadow/page.ts
+  node scripts/meadow.mjs           write assets/meadow (index.html, posters.json and the posters) and windows/meadow/page.ts
   node scripts/meadow.mjs --check   fail if either differs from what the site's sources build
 
 The page runs apps/site/src/scripts/meadowApp.ts, which starts the site's own createMeadow and
@@ -31,7 +31,7 @@ const check = args.includes("--check");
 
 const repo = fileURLToPath(new URL("../../../", import.meta.url));
 const site = join(repo, "apps/site/src");
-const out = fileURLToPath(new URL("../ios/Meadow/", import.meta.url));
+const out = fileURLToPath(new URL("../assets/meadow/", import.meta.url));
 const windowsPage = fileURLToPath(new URL("../windows/meadow/page.ts", import.meta.url));
 const shim = fileURLToPath(new URL("../src/meadowPage/shim.ts", import.meta.url));
 const appIcon = join(repo, "apps/browser/assets/app-icon.png");
@@ -172,14 +172,14 @@ if (check) {
   if (differs(windowsPage, windows)) stale.push("windows/meadow/page.ts");
   const extra = present.filter((name) => !files.has(name));
   if (stale.length || extra.length) {
-    console.error(`packages/shaders/ios/Meadow or windows/meadow/page.ts is out of date (${[...stale, ...extra].join(", ")}): run node packages/shaders/scripts/meadow.mjs`);
+    console.error(`packages/shaders/assets/meadow or windows/meadow/page.ts is out of date (${[...stale, ...extra].join(", ")}): run node packages/shaders/scripts/meadow.mjs`);
     process.exit(1);
   }
-  console.log(`✓ ios/Meadow and windows/meadow/page.ts match the site's meadow (${files.size + 1} files)`);
+  console.log(`✓ assets/meadow and windows/meadow/page.ts match the site's meadow (${files.size + 1} files)`);
 } else {
   rmSync(out, { recursive: true, force: true });
   mkdirSync(out, { recursive: true });
   for (const [name, bytes] of files) writeFileSync(join(out, name), bytes);
   writeFileSync(windowsPage, windows);
-  console.log(`wrote ${files.size} files to packages/shaders/ios/Meadow and windows/meadow/page.ts`);
+  console.log(`wrote ${files.size} files to packages/shaders/assets/meadow and windows/meadow/page.ts`);
 }

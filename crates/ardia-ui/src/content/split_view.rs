@@ -447,6 +447,19 @@ pub struct DropRules {
     pub candidates: Vec<(TabId, Rect)>,
 }
 
+impl DropRules {
+    fn in_span(mut self, [left, right]: [f32; 2]) -> Self {
+        self.candidates.retain_mut(|(_, pane)| {
+            let exposed_left = pane.x.max(left);
+            let exposed_right = pane.right().min(right);
+            pane.x = exposed_left;
+            pane.w = exposed_right - exposed_left;
+            pane.w > 0.0
+        });
+        self
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DropContext {
     pub droppable: HashSet<TabId>,
@@ -650,6 +663,7 @@ struct PaneDropTargets {
     window_key: String,
     tears_off: bool,
     area: Rect,
+    exposed: [f32; 2],
     page: Rect,
     bar: (Arc<dyn crate::UiHost>, crate::look::Palette),
 }
@@ -683,6 +697,7 @@ struct DropAim<'a> {
     ctx: &'a DropContext,
     panes: &'a [(TabId, Rect)],
     area: Rect,
+    exposed: [f32; 2],
     key: &'a str,
 }
 
@@ -700,6 +715,7 @@ impl DropAim<'_> {
         let on_page = rules.is_some();
         let next = rules.and_then(|rules| {
             let current = held.read(cx).target.clone();
+            let rules = rules.in_span(self.exposed);
             pane_drop_target(&rules.candidates, px_, py_, current.as_ref(), rules.sides)
         });
         let changed = {
@@ -729,6 +745,7 @@ struct PaneLanding {
     bar_palette: crate::look::Palette,
     window_key: String,
     area: Rect,
+    exposed: [f32; 2],
     page: Rect,
 }
 
@@ -738,6 +755,7 @@ impl PaneLanding {
             ctx: &self.ctx,
             panes: &self.panes,
             area: self.area,
+            exposed: self.exposed,
             key: &self.window_key,
         }
         .apply(&self.held, drag, at, cx);
@@ -864,6 +882,7 @@ impl RenderOnce for PaneDropTargets {
                 ctx: &self.ctx,
                 panes: &self.panes,
                 area: self.area,
+                exposed: self.exposed,
                 key: &self.window_key,
             };
             if aim.apply(&held, drag, crate::scale::logical_point(pointer), cx) {
@@ -876,7 +895,8 @@ impl RenderOnce for PaneDropTargets {
                 let rules = now
                     .dragged
                     .as_ref()
-                    .and_then(|d| drop_rules(&self.ctx, &self.panes, d))?;
+                    .and_then(|d| drop_rules(&self.ctx, &self.panes, d))?
+                    .in_span(self.exposed);
                 let pane = rules.candidates.iter().find(|(t, _)| *t == target.tab)?.1;
                 let from = now
                     .dragged
@@ -903,6 +923,7 @@ impl RenderOnce for PaneDropTargets {
         let move_held = held.clone();
         let move_key = self.window_key.clone();
         let area = self.area;
+        let exposed = self.exposed;
         let landing = Rc::new(PaneLanding {
             held: held.clone(),
             ctx: Arc::clone(&self.ctx),
@@ -913,6 +934,7 @@ impl RenderOnce for PaneDropTargets {
             bar_palette: self.bar.1,
             window_key: self.window_key.clone(),
             area,
+            exposed,
             page: self.page,
         });
         let dragging = cx.has_active_drag();
@@ -929,6 +951,7 @@ impl RenderOnce for PaneDropTargets {
                         ctx: &move_ctx,
                         panes: &panes,
                         area,
+                        exposed,
                         key: &move_key,
                     };
                     if aim.apply(&move_held, drag, at, cx) {
@@ -1050,6 +1073,14 @@ fn card_drop_targets(c: &Chrome, panes: Vec<(TabId, Rect)>) -> AnyElement {
     let ctx = DropContext::new(c.state, c.window);
     let page = c.layout.page();
     let toolbar = c.layout.toolbar.max(0.0);
+    let mut exposed = [0.0, page.w];
+    if let Some(sidebar) = c.layout.peek {
+        if c.layout.trailing {
+            exposed[1] = exposed[1].min(sidebar.x - page.x);
+        } else {
+            exposed[0] = exposed[0].max(sidebar.right() - page.x);
+        }
+    }
     PaneDropTargets {
         panes,
         ctx: Arc::new(ctx),
@@ -1057,6 +1088,7 @@ fn card_drop_targets(c: &Chrome, panes: Vec<(TabId, Rect)>) -> AnyElement {
         window_key: c.window.id.as_str().to_owned(),
         tears_off: c.window.kind != ardia_state::windows::WindowKind::Incognito,
         area: Rect::new(page.x, page.y - toolbar, page.w, page.h + toolbar),
+        exposed,
         page,
         bar: (Arc::clone(c.host), *c.p),
     }

@@ -1,7 +1,9 @@
 use std::sync::Arc;
 
+use ardia_app::menu_bridge::IDC_VIEW_SOURCE;
 use ardia_app::{AppCoordinator, CoordinatorConfig};
-use ardia_engine::{BrowserEngine, MockBrowserEngine};
+use ardia_engine::mock::MockCall;
+use ardia_engine::{MockBrowserEngine, TabAction};
 use ardia_state::actions::{Action, NewTab};
 use ardia_state::ids::IdGen;
 use ardia_state::persistence::session::{LoadOptions, SessionData};
@@ -12,6 +14,7 @@ use serde_json::json;
 
 struct Harness {
     app: Arc<AppCoordinator>,
+    engine: Arc<MockBrowserEngine>,
 }
 
 impl Harness {
@@ -23,11 +26,11 @@ impl Harness {
             ),
             IdGen::with_launch("menutargets"),
         ));
-        let engine: Arc<dyn BrowserEngine> = Arc::new(MockBrowserEngine::started());
-        let app = AppCoordinator::new(store, engine, CoordinatorConfig::default());
+        let engine = Arc::new(MockBrowserEngine::started());
+        let app = AppCoordinator::new(store, engine.clone(), CoordinatorConfig::default());
         app.set_waker(|| {});
         app.start();
-        let harness = Harness { app };
+        let harness = Harness { app, engine };
         harness.pump();
         harness
             .app
@@ -196,5 +199,217 @@ fn a_close_aimed_at_a_tab_closes_it_even_while_the_command_bar_is_open() {
             .chrome
             .command_bar
             .open
+    );
+}
+
+#[test]
+fn close_tab_with_a_peek_open_closes_the_peek_unless_a_tab_is_named() {
+    let h = Harness::new();
+    let window = h.window();
+    let other = h.open(&window, "https://other.example/");
+    let under = h.open(&window, "https://under.example/");
+    h.app
+        .dispatch_action(Action::ActivateTab { tab: under.clone() })
+        .unwrap();
+    let open_peek = || {
+        h.app
+            .dispatch_action(Action::OpenPeek {
+                window: window.clone(),
+                url: "https://peeked.example/".into(),
+                source: None,
+            })
+            .unwrap();
+        h.pump();
+        assert!(
+            h.app
+                .store()
+                .snapshot()
+                .shown_peek(window.as_str())
+                .is_some()
+        );
+    };
+
+    open_peek();
+    h.app.run_command("closeTab", None).unwrap();
+    h.pump();
+    let state = h.app.store().snapshot();
+    assert!(
+        state.shown_peek(window.as_str()).is_none(),
+        "the menu's Close Tab closes the Peek"
+    );
+    assert!(
+        state.tab(under.as_str()).is_some(),
+        "the tab under it stays"
+    );
+
+    open_peek();
+    h.app
+        .answer_control(
+            "run",
+            &json!({ "command": "closeTab", "tab": other.as_str() }),
+        )
+        .unwrap();
+    h.pump();
+    let state = h.app.store().snapshot();
+    assert!(state.tab(other.as_str()).is_none(), "the named tab closes");
+    assert!(state.tab(under.as_str()).is_some());
+}
+
+#[test]
+fn page_commands_with_a_peek_open_run_on_the_peek() {
+    let h = Harness::new();
+    let window = h.window();
+    let under = h.open(&window, "https://under.example/");
+    h.app
+        .dispatch_action(Action::ActivateTab { tab: under.clone() })
+        .unwrap();
+    h.app
+        .dispatch_action(Action::OpenPeek {
+            window: window.clone(),
+            url: "https://peeked.example/".into(),
+            source: None,
+        })
+        .unwrap();
+    h.pump();
+    let peek = h
+        .app
+        .store()
+        .snapshot()
+        .shown_peek(window.as_str())
+        .expect("a peek")
+        .tab_id
+        .clone();
+
+    h.app.run_command("toggleMute", None).unwrap();
+    h.pump();
+    let state = h.app.store().snapshot();
+    assert!(state.tab(peek.as_str()).expect("the peek").muted);
+    assert!(
+        !state.tab(under.as_str()).expect("the tab under").muted,
+        "Mute with a Peek open mutes the Peek, as in 0.2.49"
+    );
+
+    h.app.run_command("toggleMute", Some("site")).unwrap();
+    h.pump();
+    assert_eq!(
+        h.app.store().snapshot().settings.muted_sites,
+        ["peeked.example"]
+    );
+}
+
+#[test]
+fn peek_control_zoom_keeps_an_explicit_tab_target() {
+    let h = Harness::new();
+    let window = h.window();
+    let under = h.open(&window, "https://under-zoom.example/");
+    h.app
+        .dispatch_action(Action::OpenPeek {
+            window: window.clone(),
+            url: "https://peek-zoom.example/".into(),
+            source: Some(under.clone()),
+        })
+        .unwrap();
+    h.pump();
+    let peek = h
+        .app
+        .store()
+        .snapshot()
+        .shown_peek(window.as_str())
+        .expect("a peek")
+        .tab_id
+        .clone();
+    let zoom = |tab: &TabId| h.app.store().snapshot().tab(tab.as_str()).unwrap().zoom;
+    for (command, value) in [
+        ("zoomIn", 1.1),
+        ("zoomOut", 1.0),
+        ("zoomIn", 1.1),
+        ("zoomReset", 1.0),
+    ] {
+        h.app
+            .answer_control("run", &json!({ "command": command, "tab": under.as_str() }))
+            .unwrap();
+        h.pump();
+        assert!((zoom(&under) - value).abs() < 0.001, "{command}");
+        assert_eq!(zoom(&peek), 1.0);
+    }
+}
+
+#[test]
+fn peek_control_view_source_uses_the_peek_or_the_named_tab() {
+    for named in [false, true] {
+        let h = Harness::new();
+        let window = h.window();
+        let background = h.open(&window, "https://background-source.example/");
+        let under = h.open(&window, "https://under-source.example/");
+        h.app
+            .dispatch_action(Action::OpenPeek {
+                window: window.clone(),
+                url: "https://peek-source.example/".into(),
+                source: Some(under.clone()),
+            })
+            .unwrap();
+        h.pump();
+        let state = h.app.store().snapshot();
+        let target = if named {
+            &background
+        } else {
+            &state.shown_peek(window.as_str()).expect("a peek").tab_id
+        };
+        let engine_tab = h.app.engine_tab(target).expect("a Chromium tab");
+        h.engine.take_calls();
+        let request = if named {
+            json!({ "command": "viewSource", "tab": background.as_str() })
+        } else {
+            json!({ "command": "viewSource" })
+        };
+        h.app.answer_control("run", &request).unwrap();
+        h.pump();
+        assert_eq!(h.active(&window), under);
+        let calls = h.engine.take_calls();
+        let source_tabs: Vec<_> = calls
+            .iter()
+            .filter_map(|call| match call {
+                MockCall::TabAction(tab, TabAction::ExecuteChromeCommand { command })
+                    if *command == IDC_VIEW_SOURCE =>
+                {
+                    Some(*tab)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(source_tabs, [engine_tab]);
+    }
+}
+
+#[test]
+fn the_native_mute_title_follows_the_same_peek_as_the_command() {
+    let h = Harness::new();
+    let window = h.window();
+    let under = h.open(&window, "https://under.example/");
+    h.app
+        .dispatch_action(Action::ActivateTab { tab: under.clone() })
+        .unwrap();
+    h.app.run_command("toggleMute", Some("site")).unwrap();
+    let mute_title = || {
+        h.app
+            .menu_titles(&h.app.store().snapshot())
+            .into_iter()
+            .find_map(|(command, title)| (command == "toggleMute").then_some(title))
+    };
+    assert_eq!(mute_title(), Some("Unmute Site"));
+    h.app
+        .dispatch_action(Action::OpenPeek {
+            window,
+            url: "https://peeked.example/".into(),
+            source: Some(under),
+        })
+        .unwrap();
+    h.pump();
+    assert_eq!(mute_title(), None);
+    h.app.run_command("toggleMute", None).unwrap();
+    assert_eq!(mute_title(), Some("Unmute Tab"));
+    assert_eq!(
+        h.app.store().snapshot().settings.muted_sites,
+        ["under.example"]
     );
 }

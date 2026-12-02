@@ -11,6 +11,7 @@ use crate::ipc::{ControlError, control_window};
 
 pub const DEVTOOLS_ENDPOINT: &str = "control.devtoolsEndpoint";
 pub const DEVTOOLS_ENDPOINT_CALL: &str = "ac_cli_devtools_endpoint";
+pub const DEVTOOLS_REVOKE_CALL: &str = "ac_cli_token_revoke";
 pub const SERVER_OFF: &str = "The DevTools token connection isn't running.";
 pub const UNREADABLE: &str = "Ardia couldn't read the DevTools token.";
 pub const STALE: &str = "The DevTools token connection restarted while Ardia read it; ask again.";
@@ -590,18 +591,35 @@ impl AppCoordinator {
     }
 }
 
-pub fn endpoint_from_engine(reply: &Value) -> Result<Value, &'static str> {
+pub fn endpoint_from_engine(
+    reply: &Value,
+    expected_grant: Option<&str>,
+) -> Result<Value, &'static str> {
     let port = whole(reply.get("port")).filter(|p| (1..=65535).contains(p));
     let generation = whole(reply.get("generation")).filter(|g| *g > 0);
     let (Some(port), Some(generation)) = (port, generation) else {
         return Err(SERVER_OFF);
     };
+    if let Some(expected) = expected_grant
+        && reply.get("grant").and_then(Value::as_str) != Some(expected)
+    {
+        return Err(UNREADABLE);
+    }
     let token = reply
         .get("token")
         .and_then(Value::as_str)
         .filter(|t| is_token(t))
         .ok_or(UNREADABLE)?;
     Ok(json!({ "port": port, "generation": generation, "token": token }))
+}
+
+pub fn endpoint_args(scope: &crate::control_doorbell::TokenScope) -> Value {
+    match scope {
+        crate::control_doorbell::TokenScope::Server => json!({}),
+        crate::control_doorbell::TokenScope::Grant { id, until } => {
+            json!({ "grant": id, "until": until })
+        }
+    }
 }
 
 pub fn endpoint_from_status(status: &Value, pid: u32) -> Result<Value, &'static str> {
@@ -718,15 +736,35 @@ mod tests {
     fn devtools_endpoints_are_checked_like_the_old_app() {
         let token = "a".repeat(32);
         assert_eq!(
-            endpoint_from_engine(&json!({ "port": 9222, "generation": 3, "token": token })),
+            endpoint_from_engine(
+                &json!({ "port": 9222, "generation": 3, "token": token }),
+                None
+            ),
             Ok(json!({ "port": 9222, "generation": 3, "token": token }))
         );
         assert_eq!(
-            endpoint_from_engine(&json!({ "port": 0, "generation": 3, "token": token })),
+            endpoint_from_engine(
+                &json!({ "port": 9222, "generation": 3, "token": token, "grant": "c7" }),
+                Some("c7")
+            ),
+            Ok(json!({ "port": 9222, "generation": 3, "token": token }))
+        );
+        assert_eq!(
+            endpoint_from_engine(
+                &json!({ "port": 9222, "generation": 3, "token": token }),
+                Some("c7")
+            ),
+            Err(UNREADABLE)
+        );
+        assert_eq!(
+            endpoint_from_engine(&json!({ "port": 0, "generation": 3, "token": token }), None),
             Err(SERVER_OFF)
         );
         assert_eq!(
-            endpoint_from_engine(&json!({ "port": 9222, "generation": 3, "token": "short" })),
+            endpoint_from_engine(
+                &json!({ "port": 9222, "generation": 3, "token": "short" }),
+                None
+            ),
             Err(UNREADABLE)
         );
         assert_eq!(

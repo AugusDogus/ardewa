@@ -15,9 +15,10 @@ export async function importSafariExport(path: string) {
   const signal = importSignal();
   startProgress({ bookmarks: "active", history: "active", passwords: "active", autofill: "active" }, 1);
   try {
-    const data = await importModule().importSafariExport(path);
+    const data = await importModule().importSafariExport(path, { signal });
     const failed: ImportKind[] = [];
-    const counts = await applySafari(target, data, false, (k) => failed.push(k), consent);
+    const counts = await applySafari(target, data, false, (k) => failed.push(k), consent, signal);
+    if (signal.aborted) return;
     noteUntitledBookmarks(untitledLinks(data.bookmarks), consent);
     updateStatus(signal, () => ({ bookmarks: "done", history: failed.includes("history") ? "failed" : "done", passwords: "done", autofill: failed.includes("autofill") ? "failed" : "done" }));
     finishImport(signal, { counts, failures: failed.map((kind) => ({ kind, profiles: [] })), notes: [], extensions: NO_EXTENSIONS });
@@ -36,7 +37,8 @@ export async function importSafariDirect() {
   try {
     const data = await api.importSafariDirect({ signal });
     const failed: ImportKind[] = [];
-    const counts = await applySafari(target, data, safariCookies, (k) => failed.push(k), consent);
+    const counts = await applySafari(target, data, safariCookies, (k) => failed.push(k), consent, signal);
+    if (signal.aborted) return;
     noteUntitledBookmarks(untitledLinks(data.bookmarks), consent);
     updateStatus(signal, () => ({ bookmarks: "done", history: failed.includes("history") ? "failed" : "done", tabs: "done", ...(safariCookies ? { cookies: failed.includes("cookies") ? "failed" : ("done" as const) } : {}) }));
     finishImport(signal, { counts, failures: failed.map((kind) => ({ kind, profiles: [] })), notes: [], extensions: NO_EXTENSIONS });

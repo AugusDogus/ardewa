@@ -224,7 +224,7 @@ pub fn command(window: &WindowId, command: LiveCommand) -> Option<Msg> {
             folder,
             manual: true,
         }),
-        LiveCommand::FixError { .. } => Msg::SettingsAt(Pane::General),
+        LiveCommand::FixError { .. } => Msg::SettingsAt(Pane::Automations),
         LiveCommand::ShowAll { folder, section } => Msg::Live(StateCommand::ShowAllIn {
             folder,
             section: section.key().to_owned(),

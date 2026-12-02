@@ -25,7 +25,12 @@ pub const BOTTOM: f32 = 24.0;
 pub const REVEAL_ACTION: &str = "reveal:";
 pub const SHOW_SYNCED_TAB: &str = "showSyncedTab:";
 pub const OPEN_SETTINGS_ACTION: &str = "openSettings";
+pub const ENGINE_VIDEO_SETTINGS_ACTION: &str = "engineVideoSettings";
 pub const BUSY_TAB_ACTION: &str = "busyTab:";
+
+pub fn open_settings_action(section: &str) -> String {
+    format!("{OPEN_SETTINGS_ACTION}:{section}")
+}
 pub const BUSY_TAB_SLEEP: &str = "busyTabSleep:";
 pub const BUSY_TAB_KEEP: &str = "busyTabKeep:";
 pub const QUOTE_LINK_ACTION: &str = "copyQuoteLink:";
@@ -67,8 +72,15 @@ fn action_title(toast: &Toast, action: &str) -> &'static str {
         } else {
             "Show in File Explorer"
         }
-    } else if action == OPEN_SETTINGS_ACTION {
-        "Open Settings"
+    } else if action == OPEN_SETTINGS_ACTION
+        || action == ENGINE_VIDEO_SETTINGS_ACTION
+        || action.starts_with("openSettings:")
+    {
+        if action == "openSettings:advanced" {
+            "Settings"
+        } else {
+            "Open Settings"
+        }
     } else if action == CONFIG_PROBLEMS_ACTION {
         "Dismiss"
     } else if toast.kind == ToastKind::Undo {

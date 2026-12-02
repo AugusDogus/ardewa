@@ -1,4 +1,4 @@
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ardia_ui::host_data::SyncStatus;
 use ardia_ui::sync_api::{DeviceKind, SyncAction, SyncAnswer, SyncState};
@@ -11,8 +11,8 @@ use crate::coordinator::AppCoordinator;
 use crate::ipc::ControlError;
 use crate::sync_engine::ui_bridge;
 
-const SETTLE: Duration = Duration::from_millis(3000);
-const SETTLE_STEP: Duration = Duration::from_millis(50);
+const ACKNOWLEDGED: Duration = Duration::from_secs(15);
+const ACKNOWLEDGED_ANSWER: Duration = Duration::from_secs(20);
 
 fn state_name(state: SyncState) -> &'static str {
     match state {
@@ -167,23 +167,48 @@ fn writable(c: &AppCoordinator, what: &str) -> Result<SyncStatus, ControlError> 
     Ok(s)
 }
 
-async fn settles(
-    weak: std::sync::Weak<AppCoordinator>,
-    check: impl Fn(&AppCoordinator) -> bool,
-) -> bool {
-    let until = Instant::now() + SETTLE;
-    loop {
-        let Some(c) = weak.upgrade() else {
-            return false;
-        };
-        if check(&c) {
-            return true;
-        }
-        drop(c);
-        if Instant::now() >= until {
-            return false;
-        }
-        let _ = crate::content_blocker::delay(SETTLE_STEP).await;
+fn acknowledgement() -> (
+    ui_bridge::ChoiceAck,
+    futures::channel::oneshot::Receiver<bool>,
+) {
+    let (sent, answered) = futures::channel::oneshot::channel();
+    let ack = ui_bridge::ChoiceAck::new(move |landed| {
+        let _ = sent.send(landed);
+    });
+    (ack, answered)
+}
+
+async fn answer_of(answered: futures::channel::oneshot::Receiver<bool>) -> Option<bool> {
+    use futures::FutureExt as _;
+    let timeout = crate::content_blocker::delay(ACKNOWLEDGED).fuse();
+    let answered = answered.fuse();
+    futures::pin_mut!(timeout, answered);
+    futures::select! {
+        landed = answered => Some(landed.unwrap_or(false)),
+        _ = timeout => None,
+    }
+}
+
+fn turned(on: bool) -> &'static str {
+    if on { "on" } else { "off" }
+}
+
+fn still_saving(what: &str, on: bool) -> ControlError {
+    didnt(format!(
+        "{what} is still being saved and may still turn {}.",
+        turned(on)
+    ))
+}
+
+async fn landed(
+    answered: futures::channel::oneshot::Receiver<bool>,
+    what: String,
+    on: bool,
+) -> Result<(), ControlError> {
+    match answer_of(answered).await {
+        Some(true) => Ok(()),
+        Some(false) => Err(didnt(format!("{what} didn't turn {}.", turned(on)))),
+        None => Err(still_saving(&what, on)),
     }
 }
 
@@ -226,20 +251,11 @@ fn set_type(c: &AppCoordinator, _: u64, p: Value, done: Done) {
     }
     let kind = p["type"].as_str().unwrap_or_default().to_owned();
     let on = on_param(&p);
-    c.write_sync_type(&kind, on);
+    let (ack, answered) = acknowledgement();
+    c.write_sync_type_then(&kind, on, Some(ack));
     let weak = c.weak();
     later(c, done, async move {
-        let wanted = kind.clone();
-        let took = settles(weak.clone(), move |c| {
-            current(c).data_types.get(&wanted).copied() == Some(on)
-        })
-        .await;
-        if !took {
-            return Err(didnt(format!(
-                "{kind} didn't turn {}.",
-                if on { "on" } else { "off" }
-            )));
-        }
+        landed(answered, kind.clone(), on).await?;
         let c = upgraded(&weak)?;
         Ok(summary(&c))
     });
@@ -267,23 +283,11 @@ fn set_profile(c: &AppCoordinator, _: u64, p: Value, done: Done) {
         return done(Err(e));
     }
     let on = on_param(&p);
-    c.write_profile_synced(profile.clone(), on);
+    let (ack, answered) = acknowledgement();
+    c.write_profile_synced_then(profile.clone(), on, Some(ack));
     let weak = c.weak();
     later(c, done, async move {
-        let id = profile.clone();
-        let took = settles(weak.clone(), move |c| {
-            current(c)
-                .profiles
-                .iter()
-                .any(|l| l.profile_id == id && l.enabled == on)
-        })
-        .await;
-        if !took {
-            return Err(didnt(format!(
-                "profile {profile} didn't turn {}.",
-                if on { "on" } else { "off" }
-            )));
-        }
+        landed(answered, format!("profile {profile}"), on).await?;
         let c = upgraded(&weak)?;
         Ok(summary(&c))
     });
@@ -309,19 +313,24 @@ fn set_open_tabs(c: &AppCoordinator, _: u64, p: Value, done: Done) {
         )));
     }
     let on = on_param(&p);
-    c.write_profile_tabs_synced(profile.clone(), on);
+    let (ack, answered) = acknowledgement();
+    c.write_profile_tabs_synced_then(profile.clone(), on, Some(ack));
     let weak = c.weak();
     later(c, done, async move {
-        let id = profile.clone();
-        let took = settles(weak.clone(), move |c| {
-            now(c).profiles.get(&id).is_some_and(|p| p.sync_tabs == on)
-        })
-        .await;
-        if !took {
-            return Err(didnt(format!(
-                "profile {profile}'s open tabs didn't turn {}.",
-                if on { "on" } else { "off" }
-            )));
+        match answer_of(answered).await {
+            Some(true) => {}
+            Some(false) => {
+                return Err(didnt(format!(
+                    "profile {profile}'s open tabs are {} on this Mac, but other devices weren't told yet because the change didn't save to sync.",
+                    turned(on)
+                )));
+            }
+            None => {
+                return Err(didnt(format!(
+                    "profile {profile}'s open tabs are {} on this Mac, and the sync commit is still waiting to finish.",
+                    turned(on)
+                )));
+            }
         }
         let c = upgraded(&weak)?;
         Ok(summary(&c))
@@ -398,7 +407,7 @@ pub const METHODS: &[SocketMethod] = &[
         params: || old::params("sync.setType"),
         result: "{status, types, profiles, …}",
         run: Run::Later(set_type),
-        wait: None,
+        wait: Some(ACKNOWLEDGED_ANSWER),
     },
     SocketMethod {
         name: "sync.setProfile",
@@ -407,7 +416,7 @@ pub const METHODS: &[SocketMethod] = &[
         params: || old::params("sync.setProfile"),
         result: "{status, types, profiles, …}",
         run: Run::Later(set_profile),
-        wait: None,
+        wait: Some(ACKNOWLEDGED_ANSWER),
     },
     SocketMethod {
         name: "sync.setOpenTabs",
@@ -416,7 +425,7 @@ pub const METHODS: &[SocketMethod] = &[
         params: || old::params("sync.setOpenTabs"),
         result: "{status, types, profiles, …}",
         run: Run::Later(set_open_tabs),
-        wait: None,
+        wait: Some(ACKNOWLEDGED_ANSWER),
     },
     SocketMethod {
         name: "sync.devices",

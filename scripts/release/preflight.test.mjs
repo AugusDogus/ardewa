@@ -5,25 +5,12 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { channelOf, feedFacts, pbxSettings, preflight } from "./preflight.mjs";
+import { channelOf, feedFacts, preflight, versionSettings } from "./preflight.mjs";
 
 const root = fileURLToPath(new URL("../..", import.meta.url));
 const tool = join(root, "scripts/release/preflight.mjs");
-const PBX = "apps/browser/macos/Ardia.xcodeproj/project.pbxproj";
-const PLIST = "apps/browser/macos/Ardia-macOS/Info.plist";
-
-function config(name, version, build) {
-  return `\t\tA${name} /* ${name} */ = {
-\t\t\tisa = XCBuildConfiguration;
-\t\t\tbuildSettings = {
-\t\t\t\tCURRENT_PROJECT_VERSION = ${build};
-\t\t\t\tMACOSX_DEPLOYMENT_TARGET = 15.0;
-\t\t\t\tMARKETING_VERSION = ${version};
-\t\t\t};
-\t\t\tname = ${name};
-\t\t};
-`;
-}
+const VERSION_FILE = "version.env";
+const PLIST = "crates/ardia-app/resources/Info.plist";
 
 function feed(items) {
   const body = items
@@ -49,13 +36,12 @@ const LIVE = feed([
   ["1.2.3-nightly.1", 39, "nightly"],
 ]);
 
-function fixture({ version = "1.2.3", builds = [42, 42], versions, notes = "---\ndate: 2026-11-22\nheadline: A test release.\n---\n\n- A fix.\n", plistVersion = "$(MARKETING_VERSION)", plistBuild = "$(CURRENT_PROJECT_VERSION)" } = {}) {
+function fixture({ version = "1.2.3", builds = [42], versions, minMacos = "15.0", notes = "---\ndate: 2026-11-22\nheadline: A test release.\n---\n\n- A fix.\n", plistVersion = "@VERSION@", plistBuild = "@BUILD@" } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "ac-preflight-"));
-  const marketing = versions ?? builds.map(() => version);
-  mkdirSync(dirname(join(dir, PBX)), { recursive: true });
+  const marketing = versions ?? [version];
   writeFileSync(
-    join(dir, PBX),
-    `// !$*UTF8*$!\n{\n\tobjects = {\n${builds.map((build, i) => config(i ? "Release" : "Debug", marketing[i], build)).join("")}\t};\n}\n`,
+    join(dir, VERSION_FILE),
+    [...marketing.map((value) => `ARDIA_VERSION=${value}`), ...builds.map((build) => `ARDIA_BUILD=${build}`), `ARDIA_MIN_MACOS=${minMacos}`, ""].join("\n"),
   );
   mkdirSync(dirname(join(dir, PLIST)), { recursive: true });
   writeFileSync(
@@ -91,7 +77,7 @@ async function run(options) {
 
 function withoutReleaseInputs(env) {
   const copy = { ...env };
-  for (const name of ["MAC_APP", "GPUI_REF", "PORT_SHA"]) delete copy[name];
+  for (const name of ["GPUI_REF", "PORT_SHA"]) delete copy[name];
   return copy;
 }
 
@@ -101,9 +87,9 @@ test("channelOf takes stable and nightly versions only", () => {
   for (const bad of ["0.2", "v0.2.48", "0.2.48-beta.1", "0.2.48-nightly", "0.2.48 "]) assert.equal(channelOf(bad), null, bad);
 });
 
-test("pbxSettings counts every configuration and quoted values", () => {
-  const text = '\t\t\t\tMARKETING_VERSION = 1.0;\n\t\t\t\tMARKETING_VERSION = "1.0";\n\t\t\t\tMARKETING_VERSION = 1.1;\n';
-  assert.deepEqual(pbxSettings(text, "MARKETING_VERSION"), { count: 3, distinct: ["1.0", "1.1"] });
+test("versionSettings counts every line that sets a key", () => {
+  const text = "ARDIA_VERSION=1.0\nARDIA_VERSION=1.0 \nARDIA_VERSION=1.1\nOTHER_ARDIA_VERSION=2.0\n";
+  assert.deepEqual(versionSettings(text, "ARDIA_VERSION"), { count: 3, distinct: ["1.0", "1.1"] });
 });
 
 test("feedFacts reads the newest build of either channel and whether the version is listed", () => {
@@ -134,26 +120,28 @@ test("a nightly gets the pacman pkgver that sorts before its stable", async () =
 
 test("a build number at or below the feed's newest fails in every mode, a nightly's build included", async () => {
   for (const mode of ["release", "dry-run", "candidate"]) {
-    const result = await run({ version: "1.2.3", root: fixture({ builds: [41, 41] }), mode });
+    const result = await run({ version: "1.2.3", root: fixture({ builds: [41] }), mode });
     assert.equal(result.ok, false, mode);
     assert.match(result.fails.join("\n"), /build number \(41\) must be above every build in the feed, nightly or stable \(newest: 41\)/);
   }
 });
 
-test("configurations that disagree on the version or the build fail, even in a dry run", async () => {
+test("a version file that sets the version or the build twice fails, even in a dry run", async () => {
   const builds = await run({ version: "1.2.3", root: fixture({ builds: [42, 43] }), mode: "dry-run" });
-  assert.match(builds.fails.join("\n"), /disagree on CURRENT_PROJECT_VERSION: 42, 43/);
+  assert.match(builds.fails.join("\n"), /sets ARDIA_BUILD 2 times: 42, 43/);
   const versions = await run({ version: "1.2.3", root: fixture({ versions: ["1.2.3", "1.2.2"] }), mode: "dry-run" });
-  assert.match(versions.fails.join("\n"), /disagree on MARKETING_VERSION: 1.2.3, 1.2.2/);
-  const unnumbered = await run({ version: "1.2.3", root: fixture({ builds: ["42a", "42a"] }), mode: "dry-run" });
-  assert.match(unnumbered.fails.join("\n"), /CURRENT_PROJECT_VERSION is 42a, not a whole number/);
+  assert.match(versions.fails.join("\n"), /sets ARDIA_VERSION 2 times: 1.2.3, 1.2.2/);
+  const unnumbered = await run({ version: "1.2.3", root: fixture({ builds: ["42a"] }), mode: "dry-run" });
+  assert.match(unnumbered.fails.join("\n"), /ARDIA_BUILD is 42a, not a whole number/);
+  const minimum = await run({ version: "1.2.3", root: fixture({ minMacos: "15.4" }), mode: "dry-run" });
+  assert.match(minimum.fails.join("\n"), /ARDIA_MIN_MACOS isn't one whole macOS version: 15.4/);
 });
 
-test("MARKETING_VERSION must be the version, except for a local candidate, which takes the next build", async () => {
+test("ARDIA_VERSION must be the version, except for a local candidate, which takes the next build", async () => {
   const root = fixture({ version: "1.2.2", notes: null });
   for (const mode of ["release", "dry-run"]) {
     const result = await run({ version: "1.2.3", root, mode });
-    assert.match(result.fails.join("\n"), /MARKETING_VERSION is 1.2.2: commit the bump to 1.2.3/, mode);
+    assert.match(result.fails.join("\n"), /ARDIA_VERSION is 1.2.2: commit the bump to 1.2.3/, mode);
     assert.match(result.fails.join("\n"), /no docs\/release-notes\/1.2.3.md/, mode);
   }
   const candidate = await run({ version: "1.2.3", root, mode: "candidate" });
@@ -172,8 +160,8 @@ test("notes that are empty, bodiless or unreadable fail", async () => {
 
 test("an Info.plist with a hard-coded version fails", async () => {
   const result = await run({ version: "1.2.3", root: fixture({ plistVersion: "1.2.3", plistBuild: "42" }), mode: "dry-run" });
-  assert.match(result.fails.join("\n"), /CFBundleShortVersionString is 1.2.3, not \$\(MARKETING_VERSION\)/);
-  assert.match(result.fails.join("\n"), /CFBundleVersion is 42, not \$\(CURRENT_PROJECT_VERSION\)/);
+  assert.match(result.fails.join("\n"), /CFBundleShortVersionString 1.2.3, not @VERSION@/);
+  assert.match(result.fails.join("\n"), /CFBundleVersion 42, not @BUILD@/);
 });
 
 test("a .SRCINFO that drifted from its PKGBUILD fails", async () => {
@@ -185,7 +173,7 @@ test("a .SRCINFO that drifted from its PKGBUILD fails", async () => {
 });
 
 test("an already released nightly that is still the newest build only warns in a dry run, and stops a real release", async () => {
-  const root = fixture({ version: "1.2.3-nightly.2", builds: [41, 41] });
+  const root = fixture({ version: "1.2.3-nightly.2", builds: [41] });
   const dry = await run({ version: "1.2.3-nightly.2", root, mode: "dry-run" });
   assert.deepEqual(dry.fails, []);
   assert.match(dry.warns.join("\n"), /the feed already lists 1.2.3-nightly.2 \(a real release would stop here\)/);
@@ -194,7 +182,7 @@ test("an already released nightly that is still the newest build only warns in a
 });
 
 test("an already released stable, or one with a newer build above it, fails a dry run, which publish.sh would refuse at its end", async () => {
-  const root = fixture({ version: "1.2.2", builds: [40, 40] });
+  const root = fixture({ version: "1.2.2", builds: [40] });
   const dry = await run({ version: "1.2.2", root, mode: "dry-run" });
   assert.match(dry.fails.join("\n"), /build number \(40\) must be above every build in the feed, nightly or stable \(newest: 41\)/);
   assert.match(dry.fails.join("\n"), /already lists 1.2.2: publish.sh --dry-run refuses a stable/);
@@ -218,10 +206,8 @@ test("an empty feed fails unless it's --feed none or a 404 with --allow-no-feed"
   }
 });
 
-test("--values-out hands release.sh the values it checked, quotes and the .0 taken off", async () => {
-  const root = fixture({ builds: ['"42"', '"42"'] });
-  const pbx = join(root, PBX);
-  writeFileSync(pbx, readFileSync(pbx, "utf8").replaceAll("MACOSX_DEPLOYMENT_TARGET = 15.0;", 'MACOSX_DEPLOYMENT_TARGET = "15.0";'));
+test("--values-out hands release.sh the values it checked, the .0 taken off", async () => {
+  const root = fixture();
   const valuesOut = join(root, "values");
   const result = await run({ version: "1.2.3", root, valuesOut });
   assert.deepEqual(result.fails, []);
@@ -268,8 +254,7 @@ test("the CLI refuses a bad version and finishes the repo's own checks in under 
   assert.match(bad.stdout, /::error::1.2 is neither/);
   const usage = spawnSync(process.execPath, [tool, "1.2.3", "--mode", "yolo"], { encoding: "utf8" });
   assert.equal(usage.status, 64);
-  const pbx = readFileSync(join(root, PBX), "utf8");
-  const version = pbxSettings(pbx, "MARKETING_VERSION").distinct[0];
+  const version = versionSettings(readFileSync(join(root, VERSION_FILE), "utf8"), "ARDIA_VERSION").distinct[0];
   const started = Date.now();
   const own = spawnSync(process.execPath, [tool, version, "--mode", "candidate", "--feed", "none"], { encoding: "utf8" });
   assert.equal(own.status, 0, own.stdout + own.stderr);
@@ -300,12 +285,12 @@ test("a feed cut off, not well-formed, without items, or with items appcast.py w
 
 test("a dry run of a listed nightly whose build differs from the checkout's fails, as publish.sh would", async () => {
   const live = feed([["1.2.4-nightly.1", 140, "nightly"], ["1.2.3", 138]]);
-  const result = await run({ version: "1.2.4-nightly.1", root: fixture({ version: "1.2.4-nightly.1", builds: [139, 139] }), mode: "dry-run", responses: [{ status: 200, body: live }] });
+  const result = await run({ version: "1.2.4-nightly.1", root: fixture({ version: "1.2.4-nightly.1", builds: [139] }), mode: "dry-run", responses: [{ status: 200, body: live }] });
   assert.match(result.fails.join("\n"), /already lists 1.2.4-nightly.1 as build 140, not 139/);
 });
 
 test("a stable that isn't above the latest stable in the feed fails, as publish.sh would refuse it", async () => {
-  const root = fixture({ version: "1.2.1", builds: [42, 42] });
+  const root = fixture({ version: "1.2.1", builds: [42] });
   for (const mode of ["release", "dry-run"]) {
     const result = await run({ version: "1.2.1", root, mode });
     assert.match(result.fails.join("\n"), /1.2.1 isn't above the latest stable release in the feed \(1.2.2\)/, mode);
@@ -313,7 +298,7 @@ test("a stable that isn't above the latest stable in the feed fails, as publish.
   const candidate = await run({ version: "1.2.1", root, mode: "candidate" });
   assert.deepEqual(candidate.fails, []);
   assert.match(candidate.warns.join("\n"), /isn't above the latest stable/);
-  const nightly = await run({ version: "1.2.1-nightly.1", root: fixture({ version: "1.2.1-nightly.1", builds: [42, 42] }) });
+  const nightly = await run({ version: "1.2.1-nightly.1", root: fixture({ version: "1.2.1-nightly.1", builds: [42] }) });
   assert.deepEqual(nightly.fails, []);
 });
 
@@ -329,11 +314,11 @@ test("the 8 MB cap counts UTF-8 bytes while the body streams, and applies to a f
 });
 
 test("already_released says nightly-newest only when a dry run let a released nightly at this build through", async () => {
-  const root = fixture({ version: "1.2.3-nightly.2", builds: [41, 41] });
+  const root = fixture({ version: "1.2.3-nightly.2", builds: [41] });
   const valuesOut = join(root, "values");
   await run({ version: "1.2.3-nightly.2", root, mode: "dry-run", valuesOut });
   assert.match(readFileSync(valuesOut, "utf8"), /^already_released=nightly-newest$/m);
-  const missing = fixture({ version: "1.2.4", builds: [42, 42] });
+  const missing = fixture({ version: "1.2.4", builds: [42] });
   await run({ version: "1.2.4", root: missing, mode: "dry-run", valuesOut, allowNoFeed: true, responses: [{ status: 404 }] });
   assert.match(readFileSync(valuesOut, "utf8"), /^already_released=none$/m);
 });
@@ -345,7 +330,7 @@ function preflightStep() {
   return body.split("\n").map((line) => line.slice(10)).join("\n");
 }
 
-function runPreflightStep({ dryRun, published, alreadyReleased, version = "1.2.3-nightly.2", latest = "v1.2.2", outage = "" }) {
+function runPreflightStep({ dryRun, published, alreadyReleased, version = "1.2.3-nightly.2", latest = "v1.2.2", outage = "", fullGpui = true, checkRuns = "1\tcompleted\tsuccess\tGPUI crates" }) {
   const dir = mkdtempSync(join(tmpdir(), "ac-preflight-step-"));
   const bin = join(dir, "bin");
   mkdirSync(bin);
@@ -354,7 +339,9 @@ function runPreflightStep({ dryRun, published, alreadyReleased, version = "1.2.3
   mkdirSync(join(dir, "engine"));
   const stub = (path, body) => { writeFileSync(path, `#!/usr/bin/env bash\n${body}\n`); chmodSync(path, 0o755); };
   stub(join(dir, "engine/engine-key.sh"), "echo 0123456789abcdef0123");
-  stub(join(bin, "gh"), `case "$*" in ${outage || "never-matches"}) echo "HTTP 503: Service Unavailable (https://api.github.com/repos/ardia-browser/ardia/releases)" >&2; exit 1 ;; esac\ncase "$*" in *--json*) echo "${latest}"; exit 0 ;; esac\n${published ? "exit 0" : 'echo "release not found" >&2; exit 1'}`);
+  const checkRunsFile = join(dir, "check-runs.tsv");
+  writeFileSync(checkRunsFile, `${checkRuns}\n`);
+  stub(join(bin, "gh"), `case "$*" in *workflows/gpui.yml/runs*event=push*) echo ${fullGpui ? 1 : 0}; exit 0 ;; *workflows/gpui.yml/runs*) echo 1; exit 0 ;; *check-runs*) cat "${checkRunsFile}"; exit 0 ;; esac\ncase "$*" in ${outage || "never-matches"}) echo "HTTP 503: Service Unavailable (https://api.github.com/repos/ardia-browser/ardia/releases)" >&2; exit 1 ;; esac\ncase "$*" in *--json*) echo "${latest}"; exit 0 ;; esac\n${published ? "exit 0" : 'echo "release not found" >&2; exit 1'}`);
   stub(join(bin, "node"), `out=""; while [ $# -gt 0 ]; do [ "$1" = --values-out ] && out="$2"; shift; done; printf 'release_build=41\\nalready_released=${alreadyReleased}\\n' > "$out"`);
   const result = spawnSync("bash", ["-c", preflightStep()], {
     cwd: dir,
@@ -363,6 +350,12 @@ function runPreflightStep({ dryRun, published, alreadyReleased, version = "1.2.3
   });
   return { status: result.status, output: result.stdout + result.stderr };
 }
+
+test("release preflight requires a successful full GPUI run even if scoped PR checks passed", () => {
+  const onlyPr = runPreflightStep({ dryRun: true, published: false, alreadyReleased: "none", fullGpui: false });
+  assert.notEqual(onlyPr.status, 0);
+  assert.match(onlyPr.output, /no successful full GPUI run from a main or release-tag push/);
+});
 
 test("the preflight job lets a dry run past a published release only for the newest nightly at this build", () => {
   const ok = runPreflightStep({ dryRun: true, published: true, alreadyReleased: "nightly-newest" });
@@ -411,4 +404,46 @@ test("a GitHub outage while looking a release up stops the preflight job instead
   assert.match(latest.output, /::error::couldn't ask GitHub for the latest release, so this stops rather than guess: HTTP 503/);
   const absent = runPreflightStep({ dryRun: false, published: false, alreadyReleased: "none", version: "1.2.3" });
   assert.equal(absent.status, 0, absent.output);
+});
+
+test("release preflight evaluates only the latest check run per name and ignores Land queue checks", () => {
+  const superseded = runPreflightStep({
+    dryRun: true,
+    published: false,
+    alreadyReleased: "none",
+    checkRuns: [
+      "200\tcompleted\tsuccess\tGPUI crates",
+      "100\tcompleted\tfailure\tGPUI crates",
+      "150\tcompleted\tcancelled\tCommand",
+      "250\tcompleted\tsuccess\tCommand",
+      "300\tcompleted\tcancelled\tevaluate",
+      "301\tin_progress\tnull\tLand gate",
+      "302\tcompleted\tfailure\tsweep",
+    ].join("\n"),
+  });
+  assert.equal(superseded.status, 0, superseded.output);
+
+  const newerFailure = runPreflightStep({
+    dryRun: true,
+    published: false,
+    alreadyReleased: "none",
+    checkRuns: [
+      "100\tcompleted\tsuccess\tGPUI crates",
+      "200\tcompleted\tfailure\tGPUI crates",
+    ].join("\n"),
+  });
+  assert.notEqual(newerFailure.status, 0);
+  assert.match(newerFailure.output, /has failed checks: completed failure GPUI crates/);
+
+  const newerRunning = runPreflightStep({
+    dryRun: true,
+    published: false,
+    alreadyReleased: "none",
+    checkRuns: [
+      "100\tcompleted\tsuccess\tGPUI crates",
+      "200\tin_progress\tnull\tGPUI crates",
+    ].join("\n"),
+  });
+  assert.notEqual(newerRunning.status, 0);
+  assert.match(newerRunning.output, /still has checks running: in_progress null GPUI crates/);
 });

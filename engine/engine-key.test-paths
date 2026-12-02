@@ -1,0 +1,3 @@
+engine/*/tests/**
+packages/core-rs/tests/**
+packages/core-rs/crates/*/tests/**

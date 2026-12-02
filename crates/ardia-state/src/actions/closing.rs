@@ -55,11 +55,14 @@ impl Tx<'_> {
         gone: &HashSet<TabId>,
     ) -> Option<TabId> {
         if let Some(split) = self.s.split_of(closed.as_str()) {
-            let other = split
-                .tab_ids()
-                .into_iter()
-                .filter(|p| !gone.contains(p) && self.s.tabs.contains_key(p))
-                .max_by_key(|p| self.s.tabs[p].last_active_at);
+            let panes = split.tab_ids();
+            let eligible: Vec<&TabId> = panes
+                .iter()
+                .filter(|p| {
+                    !gone.contains(*p) && self.s.tabs.get(*p).is_some_and(|t| !t.is_unloaded())
+                })
+                .collect();
+            let other = self.most_recent(self.awake_first(eligible).into_iter());
             if other.is_some() {
                 return other;
             }
@@ -88,14 +91,19 @@ impl Tx<'_> {
             .copied()
             .filter(|t| !self.s.in_pinned_container(t.as_str()) || self.s.tabs[*t].holds_page())
             .collect();
-        let pool: Vec<&TabId> = if self.s.settings.after_closing_tab
-            == AfterClosingTab::PreviouslyActive
-            || (regular.is_empty() && !pinned_closed)
-        {
-            left.clone()
-        } else {
-            regular
-        };
+        let pool: Vec<&TabId> =
+            if self.s.settings.after_closing_tab == AfterClosingTab::PreviouslyActive {
+                left.clone()
+            } else if !regular.is_empty() || pinned_closed {
+                regular
+            } else {
+                let open: Vec<&TabId> = left
+                    .iter()
+                    .copied()
+                    .filter(|t| !self.s.tabs[*t].is_unloaded())
+                    .collect();
+                if open.is_empty() { left.clone() } else { open }
+            };
         let at = order.iter().position(|t| *t == closed).unwrap_or(0);
         let below: Vec<&TabId> = pool
             .iter()
@@ -576,8 +584,11 @@ impl Tx<'_> {
             if view.iter().any(|t| gone.contains(t))
                 && view.iter().all(|t| {
                     gone.contains(t)
-                        || self.s.tabs.get(*t).is_some_and(|t| t.is_unloaded())
-                        || (kept_running && self.kept_with_top_app(t))
+                        || self
+                            .s
+                            .tabs
+                            .get(*t)
+                            .is_some_and(|t| self.s.ignored_on_close(t, keep))
                 })
             {
                 let keeps_beside_top_apps = kept_running
@@ -721,7 +732,13 @@ impl Tx<'_> {
             .split_of(id.as_str())
             .map(|s| s.tab_ids())
             .unwrap_or_default();
-        self.most_recent(panes.iter().filter(|p| !closing.contains(*p)))
+        let eligible: Vec<&TabId> = panes
+            .iter()
+            .filter(|p| {
+                !closing.contains(*p) && self.s.tabs.get(*p).is_some_and(|t| !t.is_unloaded())
+            })
+            .collect();
+        self.most_recent(self.awake_first(eligible).into_iter())
     }
 
     pub(super) fn last_regular_tab(
@@ -747,12 +764,96 @@ impl Tx<'_> {
             .copied()
             .filter(|t| panes.contains(t))
             .collect();
-        let pool = if partners.is_empty() {
-            candidates
-        } else {
+        let awake_partners: Vec<&TabId> = partners
+            .iter()
+            .copied()
+            .filter(|t| !self.is_asleep(t))
+            .collect();
+        let awake_candidates: Vec<&TabId> = candidates
+            .iter()
+            .copied()
+            .filter(|t| !self.is_asleep(t))
+            .collect();
+        let pool = if !awake_partners.is_empty() {
+            awake_partners
+        } else if !awake_candidates.is_empty() {
+            awake_candidates
+        } else if !partners.is_empty() {
             partners
+        } else {
+            candidates
         };
-        self.most_recent(self.awake_first(pool).into_iter())
+        self.most_recent(pool.into_iter())
+    }
+
+    fn hidden_in_collapsed_group(&self, tab: &TabId) -> bool {
+        let mut at = groups::innermost_group_of(&self.s.groups, tab.as_str());
+        let mut hops = 0;
+        while let Some(id) = at {
+            let Some(group) = self.s.groups.get(&id) else {
+                break;
+            };
+            if group.collapsed
+                && !group
+                    .shown_tab_ids
+                    .as_ref()
+                    .is_some_and(|ids| ids.contains(tab))
+            {
+                return true;
+            }
+            hops += 1;
+            if hops > self.s.groups.len() {
+                break;
+            }
+            at = group.parent_id.clone();
+        }
+        false
+    }
+
+    fn beside_live_pinned_tab(
+        &self,
+        w: &BrowserWindow,
+        id: &TabId,
+        closing: &HashSet<TabId>,
+        skip_top_apps: bool,
+    ) -> Option<TabId> {
+        let above = match self.s.settings.after_closing_tab {
+            AfterClosingTab::TabAbove => true,
+            AfterClosingTab::TabBelow => false,
+            AfterClosingTab::PreviouslyActive => return None,
+        };
+        let profile = &self.s.tabs.get(id)?.profile_id;
+        let same_section_tile = self.is_tile(id);
+        let order: Vec<&TabId> = w
+            .tab_ids
+            .iter()
+            .filter(|t| {
+                self.s
+                    .tabs
+                    .get(*t)
+                    .is_some_and(|t| &t.profile_id == profile)
+                    && self.s.in_pinned_container(t.as_str())
+                    && self.is_tile(t) == same_section_tile
+            })
+            .collect();
+        let at = order.iter().position(|t| *t == id)?;
+        let eligible = |t: &&TabId, awake_only: bool| {
+            !closing.contains(*t)
+                && self.s.tabs.get(*t).is_some_and(|tab| tab.holds_page())
+                && (!awake_only || !self.is_asleep(t))
+                && !(skip_top_apps && self.kept_with_top_app(t))
+                && !self.hidden_in_collapsed_group(t)
+        };
+        let pick = |awake_only: bool| {
+            let pick_above = || order[..at].iter().rev().find(|t| eligible(t, awake_only));
+            let pick_below = || order[at + 1..].iter().find(|t| eligible(t, awake_only));
+            if above {
+                pick_above().or_else(pick_below)
+            } else {
+                pick_below().or_else(pick_above)
+            }
+        };
+        pick(true).or_else(|| pick(false)).map(|t| (*t).clone())
     }
 
     pub(super) fn last_live_pinned_tab(
@@ -840,7 +941,41 @@ impl Tx<'_> {
         if !unloaded.is_empty() {
             self.closed_mut().push_tabs(unloaded);
         }
-        let leaving_splits: HashSet<TabId> = unloading
+        let mut planned: Vec<(WindowId, ProfileId, bool, bool, Option<TabId>)> = Vec::new();
+        for w in &windows {
+            for (profile, active) in w.active_tab_ids.iter().filter(|(_, a)| gone.contains(*a)) {
+                let shown = *profile == w.profile_id;
+                let count_kept = shown && leaving.contains(active) && self.runs_in_front(active);
+                let top_app = self.with_top_app(active);
+                let inside_split = self
+                    .s
+                    .split_of(active.as_str())
+                    .is_some_and(|s| s.tab_ids().iter().any(|p| !closing.contains(p)));
+                let directional = !inside_split && !(top_app && keep);
+                let beside = directional
+                    .then(|| self.beside_live_pinned_tab(w, active, &closing, keep))
+                    .flatten();
+                let row = (!top_app)
+                    .then(|| {
+                        self.other_pane(active, &closing)
+                            .or(beside.clone())
+                            .or_else(|| self.last_live_pinned_tab(w, active, &closing, true))
+                    })
+                    .flatten()
+                    .or(beside);
+                let replacement = row
+                    .or_else(|| self.last_regular_tab(w, active, &closing))
+                    .or_else(|| self.last_live_pinned_tab(w, active, &closing, keep));
+                planned.push((
+                    w.id.clone(),
+                    profile.clone(),
+                    shown,
+                    count_kept,
+                    replacement,
+                ));
+            }
+        }
+        let leaving_splits: HashSet<TabId> = gone
             .iter()
             .filter(|id| {
                 !self
@@ -861,40 +996,28 @@ impl Tx<'_> {
             let rest = self.s.splits[&split].without_panes(&leaving_splits);
             self.replace_split(&split, Some(rest));
         }
-        for w in windows {
-            for (profile, active) in w.active_tab_ids.iter().filter(|(_, a)| gone.contains(*a)) {
-                let shown = *profile == w.profile_id;
-                if shown && leaving.contains(active) && self.runs_in_front(active) {
-                    self.out.counts.push(("top_app_closes_kept_running", 1));
-                }
-                let row = (!self.with_top_app(active))
-                    .then(|| {
-                        self.other_pane(active, &closing)
-                            .or_else(|| self.last_live_pinned_tab(&w, active, &closing, true))
-                    })
-                    .flatten();
-                let replacement = row
-                    .or_else(|| self.last_regular_tab(&w, active, &closing))
-                    .or_else(|| self.last_live_pinned_tab(&w, active, &closing, keep));
-                let replacement = match replacement {
-                    Some(tab) => tab,
-                    None => match self.new_tab(
-                        &w.id,
-                        NewTab {
-                            profile: Some(profile.clone()),
-                            background: !shown,
-                            ..NewTab::default()
-                        },
-                    ) {
-                        Ok(tab) => tab,
-                        Err(_) => continue,
+        for (window, profile, shown, count_kept, replacement) in planned {
+            if count_kept {
+                self.out.counts.push(("top_app_closes_kept_running", 1));
+            }
+            let replacement = match replacement {
+                Some(tab) => tab,
+                None => match self.new_tab(
+                    &window,
+                    NewTab {
+                        profile: Some(profile.clone()),
+                        background: !shown,
+                        ..NewTab::default()
                     },
-                };
-                if shown {
-                    self.activate(&replacement);
-                } else if let Some(win) = self.window_mut(&w.id) {
-                    win.active_tab_ids.insert(profile.clone(), replacement);
-                }
+                ) {
+                    Ok(tab) => tab,
+                    Err(_) => continue,
+                },
+            };
+            if shown {
+                self.activate(&replacement);
+            } else if let Some(win) = self.window_mut(&window) {
+                win.active_tab_ids.insert(profile, replacement);
             }
         }
     }

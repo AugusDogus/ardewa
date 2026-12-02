@@ -7,11 +7,12 @@ use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use ardia_app::control_peer::Policy;
+use ardia_app::control_scope::{ControlScope, Entered};
 use ardia_app::ipc::socket::ControlServer;
 use ardia_app::{AppCoordinator, CoordinatorConfig};
 use ardia_engine::{
-    ArmedPanel, BrowserEngine, DownloadEvent, DownloadItem, EngineEvent, FilePanelAsk,
-    MockBrowserEngine,
+    ArmedPanel, BrowserEngine, DownloadEvent, DownloadItem, EngineEvent, FileChooserAsk,
+    FilePanelAsk, MockBrowserEngine,
 };
 use ardia_state::actions::{Action, NewTab};
 use ardia_state::ids::IdGen;
@@ -28,10 +29,12 @@ struct Rig {
     writer: UnixStream,
     lines: Receiver<Option<Value>>,
     next_id: u64,
+    _scope: Entered,
 }
 
 impl Rig {
     fn new() -> Self {
+        let scope = ControlScope::isolated();
         let dir = tempfile::tempdir().expect("dir");
         let engine = Arc::new(MockBrowserEngine::started());
         let shared: Arc<dyn BrowserEngine> = engine.clone();
@@ -90,6 +93,7 @@ impl Rig {
             writer,
             lines,
             next_id: 0,
+            _scope: scope,
         };
         rig.result("hello", json!({ "protocol": 4 }));
         rig
@@ -854,6 +858,42 @@ impl Rig {
             .join(arm["arm"].as_str().expect("arm id"))
     }
 
+    fn chooser_in(&self, tab: &TabId, frame_origin: Option<&str>) -> ArmedPanel {
+        let engine_tab = self.app.engine_tab(tab).expect("engine tab");
+        let info = self.engine.tab_info(engine_tab).expect("tab info");
+        let state = self.app.store().snapshot();
+        let engine_window = state
+            .tab(tab.as_str())
+            .and_then(|t| self.app.engine_window(&t.window_id));
+        let origin = frame_origin.map_or_else(
+            || info.document_origin.clone().unwrap_or_default(),
+            str::to_owned,
+        );
+        self.engine.simulate_file_chooser(
+            engine_tab,
+            &FileChooserAsk {
+                multiple: false,
+                files: true,
+                main_frame: frame_origin.is_none(),
+                origin,
+                documents: info.committed_document_count,
+                window: engine_window,
+            },
+        )
+    }
+
+    fn navigate(&self, tab: &TabId, url: &str) {
+        self.app
+            .dispatch_action(Action::Navigate {
+                tab: tab.clone(),
+                input: url.into(),
+            })
+            .expect("navigate");
+        for _ in 0..6 {
+            self.app.pump();
+        }
+    }
+
     fn engine_window(&self, window: &WindowId) -> ardia_engine::EngineWindowId {
         self.app.engine_window(window).expect("engine window")
     }
@@ -936,12 +976,13 @@ impl Rig {
 }
 
 #[test]
-fn files_arm_upload_answers_the_tabs_next_chooser_with_its_own_copies() {
+fn files_arm_upload_answers_only_the_armed_tabs_own_document() {
     let mut rig = files_rig();
     let (_scratch, real) = real_dir();
     let report = real.join("report.pdf");
     std::fs::write(&report, "pdf").expect("write");
     let tab = rig.open("https://a.example/");
+    let sibling = rig.open("https://b.example/");
     let armed = rig.result(
         "files.armUpload",
         json!({ "tab": tab.as_str(), "paths": [text(&report)] }),
@@ -956,16 +997,30 @@ fn files_arm_upload_answers_the_tabs_next_chooser_with_its_own_copies() {
     let expires = armed["expiresAt"].as_f64().expect("expires");
     let made = armed["armedAt"].as_f64().expect("armed at");
     assert!((expires - made - 120_000.0).abs() < 1.0);
-    let other = rig.open_window(ardia_state::windows::WindowKind::Main);
     assert_eq!(
-        rig.engine
-            .simulate_file_panel(rig.engine_window(&other), &chooser()),
+        rig.chooser_in(&sibling, None),
         ArmedPanel::NotArmed,
-        "a chooser in another window isn't answered"
+        "another tab in the same window gets nothing"
     );
     let window = rig.engine_window(&rig.window());
-    let ArmedPanel::Chose(picked) = rig.engine.simulate_file_panel(window, &chooser()) else {
-        panic!("the chooser in the tab's window is answered");
+    assert_eq!(
+        rig.engine.simulate_file_panel(window, &chooser()),
+        ArmedPanel::NotArmed,
+        "a window's open panel names no tab, so it is never answered"
+    );
+    assert_eq!(
+        rig.chooser_in(&tab, Some("https://frame.example")),
+        ArmedPanel::NotArmed,
+        "a frame of another origin in the armed document gets nothing"
+    );
+    assert_eq!(
+        rig.chooser_in(&tab, Some("")),
+        ArmedPanel::NotArmed,
+        "an opaque frame gets nothing"
+    );
+    assert_eq!(rig.arm_row(&armed)["state"], "armed");
+    let ArmedPanel::Chose(picked) = rig.chooser_in(&tab, None) else {
+        panic!("the armed tab's own document is answered");
     };
     assert_eq!(picked.len(), 1);
     assert_ne!(picked[0], text(&report), "the page gets Ardia's copy");
@@ -973,7 +1028,7 @@ fn files_arm_upload_answers_the_tabs_next_chooser_with_its_own_copies() {
     assert!(picked[0].ends_with("/0/report.pdf"));
     assert_eq!(std::fs::read_to_string(&picked[0]).expect("copy"), "pdf");
     assert_eq!(
-        rig.engine.simulate_file_panel(window, &chooser()),
+        rig.chooser_in(&tab, None),
         ArmedPanel::NotArmed,
         "a once arm answers one chooser"
     );
@@ -981,6 +1036,140 @@ fn files_arm_upload_answers_the_tabs_next_chooser_with_its_own_copies() {
     assert_eq!(row["state"], "answered");
     assert_eq!(row["chosen"], json!([text(&report)]));
     assert_eq!(row["answered"], 1);
+}
+
+#[test]
+fn files_arm_upload_ends_when_its_tab_leaves_the_armed_document() {
+    let mut rig = files_rig();
+    let (_scratch, real) = real_dir();
+    let report = real.join("report.pdf");
+    std::fs::write(&report, "pdf").expect("write");
+    let tab = rig.open("https://a.example/");
+    let armed = rig.result(
+        "files.armUpload",
+        json!({ "tab": tab.as_str(), "paths": [text(&report)] }),
+    );
+    assert!(rig.arm_copies(&armed).exists());
+    rig.navigate(&tab, "https://evil.example/");
+    assert_eq!(
+        rig.chooser_in(&tab, None),
+        ArmedPanel::NotArmed,
+        "the next document in the tab gets nothing"
+    );
+    let row = rig.arm_row(&armed);
+    assert_eq!(row["state"], "cleared");
+    assert_eq!(row["reason"], "navigated");
+    assert_eq!(row["answered"], 0);
+    assert!(
+        !rig.arm_copies(&armed).exists(),
+        "an arm that never answered drops its copies"
+    );
+    let again = rig.result(
+        "files.armUpload",
+        json!({ "tab": tab.as_str(), "paths": [text(&report)] }),
+    );
+    rig.navigate(&tab, "https://a.example/");
+    assert_eq!(
+        rig.chooser_in(&tab, None),
+        ArmedPanel::NotArmed,
+        "coming back to the first origin is still a new document"
+    );
+    assert_eq!(rig.arm_row(&again)["reason"], "navigated");
+}
+
+#[test]
+fn a_webkit_upload_arm_answers_only_its_own_tabs_file_chooser() {
+    use ardia_app::webkit::file_panel::UploadAsk;
+    let mut rig = files_rig();
+    let (_scratch, real) = real_dir();
+    let report = real.join("report.pdf");
+    std::fs::write(&report, "pdf").expect("write");
+    let tab = rig.open("https://a.example/");
+    let arm = |rig: &mut Rig| {
+        rig.result(
+            "files.armUpload",
+            json!({ "tab": tab.as_str(), "paths": [text(&report)] }),
+        )
+    };
+    let first = arm(&mut rig);
+    let folder = rig.app.answer_armed_webkit_panel(
+        &tab,
+        &UploadAsk {
+            multiple: false,
+            directories: true,
+            origin: "https://a.example".into(),
+            documents: None,
+        },
+    );
+    assert_eq!(
+        folder,
+        ArmedPanel::NotArmed,
+        "a folder chooser is never answered, so the person's own panel shows"
+    );
+    assert_eq!(
+        rig.arm_row(&first)["state"],
+        "armed",
+        "and the arm waits on"
+    );
+    let other_origin = rig.app.answer_armed_webkit_panel(
+        &tab,
+        &UploadAsk {
+            multiple: false,
+            directories: false,
+            origin: "https://evil.example".into(),
+            documents: None,
+        },
+    );
+    assert_eq!(
+        other_origin,
+        ArmedPanel::NotArmed,
+        "a cross-origin frame never takes an upload arm"
+    );
+    assert_eq!(rig.arm_row(&first)["state"], "armed");
+    let other = rig.open("https://b.example/");
+    assert_eq!(
+        rig.app.answer_armed_webkit_panel(
+            &other,
+            &UploadAsk {
+                multiple: false,
+                directories: false,
+                origin: "https://b.example".into(),
+                documents: None,
+            },
+        ),
+        ArmedPanel::NotArmed,
+        "another tab in the same window never takes an arm staged for this one"
+    );
+    assert_eq!(rig.arm_row(&first)["state"], "armed");
+    let ArmedPanel::Chose(picked) = rig.app.answer_armed_webkit_panel(
+        &tab,
+        &UploadAsk {
+            multiple: false,
+            directories: false,
+            origin: "https://a.example".into(),
+            documents: None,
+        },
+    ) else {
+        panic!("a WebKit file chooser in the tab takes the arm");
+    };
+    assert_eq!(picked.len(), 1);
+    assert!(picked[0].ends_with("/0/report.pdf"));
+    assert_eq!(rig.arm_row(&first)["state"], "answered");
+    let second = arm(&mut rig);
+    assert_eq!(
+        rig.app.answer_armed_webkit_panel(
+            &tab,
+            &UploadAsk {
+                multiple: false,
+                directories: false,
+                origin: "https://a.example".into(),
+                documents: Some(99),
+            },
+        ),
+        ArmedPanel::NotArmed,
+        "a native WebKit commit ends the arm before any queued event runs"
+    );
+    assert_eq!(rig.arm_row(&second)["reason"], "navigated");
 }
 
 #[test]
@@ -1076,16 +1265,22 @@ fn files_disarm_and_closing_the_tab_end_arms_and_drop_their_copies() {
     );
     let (code, message) = rig.error(
         "files.armUpload",
-        json!({ "tab": sibling.as_str(), "paths": [text(&b)] }),
+        json!({ "tab": tab.as_str(), "paths": [text(&b)] }),
     );
     assert_eq!(code, "refused");
     assert_eq!(
         message,
         format!(
-            "Upload arm {} already waits in this tab's window, and a file chooser names only its window; clear it with files.disarm first.",
+            "Upload arm {} already waits in this tab; clear it with files.disarm first.",
             one["arm"].as_str().unwrap()
         )
     );
+    let beside = rig.result(
+        "files.armUpload",
+        json!({ "tab": sibling.as_str(), "paths": [text(&b)] }),
+    );
+    assert_eq!(beside["state"], "armed", "a sibling tab arms on its own");
+    rig.result("files.disarm", json!({ "arms": [beside["arm"]] }));
     let folder = rig.result(
         "files.armDownload",
         json!({ "path": text(&real), "once": false }),
@@ -1257,9 +1452,5 @@ fn turning_control_off_clears_every_file_arm_and_its_copies() {
         !rig.arm_copies(&armed).exists(),
         "control off drops the copies"
     );
-    let window = rig.engine_window(&rig.window());
-    assert_eq!(
-        rig.engine.simulate_file_panel(window, &chooser()),
-        ArmedPanel::NotArmed
-    );
+    assert_eq!(rig.chooser_in(&tab, None), ArmedPanel::NotArmed);
 }

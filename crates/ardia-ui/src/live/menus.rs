@@ -289,14 +289,14 @@ pub fn live_folder_menu(state: &LiveState, folder_id: &str, dark: bool) -> Vec<M
                 }))
                 .entry()
             } else {
-                item.msg(Msg::SettingsAt(Pane::General)).entry()
+                item.msg(Msg::SettingsAt(Pane::Automations)).entry()
             }
         })
         .chain([
             MenuEntry::Separator,
             MenuItem::new("live-settings", "Live Folder Settings…")
                 .icon(Icon::Gear)
-                .msg(Msg::SettingsAt(Pane::General))
+                .msg(Msg::SettingsAt(Pane::Automations))
                 .entry(),
         ])
         .collect();
@@ -343,7 +343,7 @@ pub fn live_folder_menu(state: &LiveState, folder_id: &str, dark: bool) -> Vec<M
                 MenuItem::new("fixError", "Resolve Warning…")
                     .icon(Icon::Warning)
                     .msg(Msg::Count("live_folder_warning_resolves"))
-                    .msg(Msg::SettingsAt(Pane::General))
+                    .msg(Msg::SettingsAt(Pane::Automations))
                     .entry()
             })
             .into_iter()

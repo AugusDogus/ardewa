@@ -1,0 +1,148 @@
+---
+title: "The ardia command"
+description: "Drive the Ardia you're running from the terminal: read and act on pages, organize tabs, react to events and reach every part of the browser."
+date: "2026-12-01"
+category: "Command Line"
+categoryOrder: 4
+categoryIcon: "terminal"
+order: 0
+---
+# The ardia command
+
+The `ardia` command drives the Ardia you're running from your terminal, shell scripts and other tools, with your own tabs and signed-in sites.
+
+## What you can do with it
+
+- **Read and use web pages** in your own browser, logged in as you: read a page's text, fill a form, click through a flow, take a screenshot, pull a table into JSON. See [Pages](/cli/browse).
+- **Organize your workspace**: open tabs in a group, pin, move, sleep, rename, build a whole layout in one call. See [Tabs, groups and windows](/cli/tabs).
+- **Run Ardia's own commands** (new tab, toggle sidebar, select tab 3) from a script or a keyboard tool.
+- **Read your browser data**: history, pinned tabs, bookmarks, downloads and per-site notes. See [History, bookmarks and notes](/cli/data).
+- **Reach anything else** in the browser with `ardia call`: settings, profiles, splits, extensions, sync and more. See [ardia call](/cli/call).
+- **React to the browser**: run a program when a page loads, a tab goes idle or the Mac wakes. See [Events and hooks](/cli/events).
+- **Set Ardia up from files**: `config.json`, themes, userscripts and plugins. See [Config and themes](/config).
+
+## Install it
+
+<Tabs>
+  <TabContent title="macOS">
+    On macOS the command comes with the official **Command Line** plugin.
+
+    <Steps>
+      <Step title="Open Settings › Plugins">
+        Find **Command Line** under **Official**. Onboarding offers it too.
+      </Step>
+      <Step title="Click Install… and confirm">
+        Ardia downloads the plugin, checks it against the copy this version of Ardia was released with, and shows what it gets. Installing it turns on **Let programs control Ardia**, unless you turned that off yourself.
+      </Step>
+      <Step title="Open a new terminal window and check">
+        ```bash
+        ardia --version
+        ardia tabs
+        ```
+      </Step>
+    </Steps>
+
+    Ardia links the command at `~/.local/bin/ardia`. **Settings › Advanced › Command line and automation › Programs on your PATH** shows whether it's on your PATH, or why not, with **Try Again**.
+
+    The command updates with Ardia: when a new Ardia brings a new version and it asks for nothing new, it installs by itself. To remove it, open Command Line in Settings › Plugins and click **Remove…**.
+  </TabContent>
+  <TabContent title="Linux">
+    <Steps>
+      <Step title="Open Settings › Advanced">
+        Go to **Command line and automation**.
+      </Step>
+      <Step title="Turn on ardia command">
+        Ardia installs the command from its own package and links it at `~/.local/bin/ardia`. If something goes wrong, the row shows why, with **Try Again**.
+      </Step>
+      <Step title="Check it works">
+        ```bash
+        ardia --version
+        ardia tabs
+        ```
+      </Step>
+    </Steps>
+  </TabContent>
+</Tabs>
+
+<Callout type="note">
+  If your shell says `ardia: command not found`, `~/.local/bin` isn't on your PATH yet. Open a new terminal window, or add `export PATH="$HOME/.local/bin:$PATH"` to your shell's startup file.
+</Callout>
+
+## The control switch
+
+The command only reaches Ardia while **Settings › Advanced › Command line and automation › Let programs control Ardia** is on. With it off, commands that talk to Ardia exit with code `2` and say that Ardia can't be reached. Commands that only work on files (`ardia config`, `ardia theme`, `ardia plugins check`) work either way.
+
+<Callout type="warning">
+  While control is on, any program you run can fully control Ardia: every tab and page, your signed-in sites and their cookies, and uploads and downloads of any file on your computer. Turn it off when you don't need it.
+</Callout>
+
+An Off you chose stays off across restarts, and installing or updating a plugin doesn't turn it back on.
+
+### The control pill
+
+While a program drives Ardia, a pill at the bottom of the page says so ("The ardia command is controlling Ardia"), with a **Stop** button.
+
+- **Stop** turns control off at once. Whatever the command was doing ends, and it reports the outcome as unknown.
+- The pill's close button hides it without stopping control.
+- **Settings › Advanced › Show the control pill** turns the pill off for good, and **Show the control pill as an icon and Stop** makes it smaller.
+
+Reading commands like `ardia tabs`, `ardia windows` and `ardia events` don't show the pill, so a hook runner connected all day doesn't keep it up.
+
+### Other programs (macOS)
+
+The bundled `ardia` gets in at once. Any other program that connects to Ardia's control socket has to ask first: Ardia shows "A program wants to control Ardia" with the program's name, who signed it and its path. You choose **Allow Once**, **Allow for 30 Minutes**, **Always Allow** or **Don't Allow**. The programs you allowed are listed in **Settings › Advanced › Programs you let in**, where removing one also closes its open connections.
+
+## First commands
+
+```bash
+ardia --help                       # every command
+ardia tabs                         # your windows, spaces, pinned tabs and groups
+ardia windows                      # windows and their tabs
+ardia commands                     # Ardia commands you can run
+ardia run newTab                   # run one
+ardia browse open example.com --read   # read a page in a background tab
+ardia history --days 1             # what you visited today
+ardia methods                      # everything ardia call can reach
+```
+
+Every command has its own help: `ardia <command> --help`, and for pages `ardia browse <command> --help`.
+
+## How it reaches the browser
+
+The command talks to the Ardia that's running on your computer. It never starts a browser of its own, so it always works with your real tabs, profiles and logins.
+
+- **The control socket** carries most commands (`tabs`, `run`, `call`, `events`, `history` and the rest). It's a private socket in Ardia's data folder that only your user account can open, and it exists only while control is on.
+- **Pages** (`ardia browse`) are driven through the browser's DevTools connection, the same one Chrome's developer tools use, so the command can read, click and type in any tab.
+- **`ardia browse` works in background tabs of its own.** It never takes over the tab you're looking at unless you ask it to (`ardia browse here` or `ardia browse tab active`), and `ardia browse close` closes only the tabs it opened.
+- **Private windows are never reachable.** They don't appear in lists, don't send events and can't be driven.
+
+By default the command finds the installed Ardia. `--data-dir DIR` (or `$ARDIA_DATA_DIR`) points it at another Ardia data folder.
+
+## Next
+
+<Columns cols={2}>
+  <Card title="Pages" icon="globe" href="/cli/browse">
+    Read pages, click, fill forms, take screenshots, wait, batch and script with `ardia browse`.
+  </Card>
+  <Card title="Tabs, groups and windows" icon="layout-panel-left" href="/cli/tabs">
+    List and organize tabs and groups, run Ardia commands, apply whole layouts.
+  </Card>
+  <Card title="History, bookmarks and notes" icon="history" href="/cli/data">
+    Read history, pinned tabs, bookmarks and downloads, and keep notes per site.
+  </Card>
+  <Card title="ardia call" icon="plug" href="/cli/call">
+    Discover and call any method Ardia offers, with parameters as JSON.
+  </Card>
+  <Card title="Events and hooks" icon="zap" href="/cli/events">
+    Stream events, run a program for each one, keep hooks running at login.
+  </Card>
+  <Card title="Scripting" icon="file-code" href="/cli/scripting">
+    JSON output, exit codes, options, environment variables and full recipes.
+  </Card>
+  <Card title="Reference" icon="book-open" href="/cli/reference">
+    Every command and subcommand, with its usage line and every flag.
+  </Card>
+  <Card title="Config and themes" icon="settings" href="/config">
+    `ardia config`, `ardia theme`, userscripts and hooks.json.
+  </Card>
+</Columns>

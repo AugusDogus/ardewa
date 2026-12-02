@@ -34,7 +34,6 @@ pub const MAX_COOKIE_KEYS: usize = 20_000;
 pub const MAX_STORAGE_ORIGINS: usize = 400;
 pub const TOUCH_STEP_MS: f64 = 5_000.0;
 pub const HOP_WINDOW_MS: f64 = 3.0 * 60_000.0;
-pub const WEBKIT_PURGE_WINDOW_MS: f64 = 7.0 * 24.0 * 60.0 * 60_000.0;
 pub const MAX_READ_DOMAINS: usize = 64;
 pub const MAX_WEBKIT_COOKIES: usize = 4000;
 pub const MAX_EXPORTED: usize = 500;
@@ -130,6 +129,36 @@ pub fn cookie_fingerprint(cookie: &PageCookie) -> String {
     format!("{}|{expiry}", fingerprint_of(&cookie.value))
 }
 
+fn merge_site_cookies(
+    source: &[PageCookie],
+    dest: &[PageCookie],
+    base: &Base,
+    now_seconds: f64,
+    source_wins: bool,
+    to: PageEngine,
+    webkit_drops_count: impl Fn(&str) -> bool,
+) -> Merged<PageCookie> {
+    merge_into(
+        &cookie_map(source, now_seconds),
+        &cookie_map(dest, now_seconds),
+        base,
+        cookie_fingerprint,
+        |source, dest| source_wins && (source.is_none() || dest.is_none()),
+        |key| to == PageEngine::Webkit || webkit_drops_count(key),
+        |key| to == PageEngine::Chromium || webkit_drops_count(key),
+    )
+}
+
+pub(crate) fn cookie_reaches_host(domain: &str, host: &str) -> bool {
+    let bare = domain.trim_start_matches('.');
+    !bare.is_empty()
+        && (host == bare
+            || (domain.starts_with('.')
+                && host
+                    .strip_suffix(bare)
+                    .is_some_and(|prefix| prefix.ends_with('.'))))
+}
+
 pub fn storage_fingerprint(value: &str) -> String {
     fingerprint_of(value)
 }
@@ -181,8 +210,9 @@ pub fn merge_into<T: Clone>(
     dest: &BTreeMap<String, T>,
     base: &Base,
     fingerprint: impl Fn(&T) -> String,
-    source_wins: bool,
-    source_drops_count: bool,
+    source_wins: impl Fn(Option<&T>, Option<&T>) -> bool,
+    source_drops_count: impl Fn(&str) -> bool,
+    dest_drops_count: impl Fn(&str) -> bool,
 ) -> Merged<T> {
     let mut merged = Merged {
         put: Vec::new(),
@@ -215,16 +245,19 @@ pub fn merge_into<T: Clone>(
             }
             continue;
         }
-        if sf == bf {
+        let restore_dest = s.is_some() && d.is_none() && bf.is_some() && !dest_drops_count(key);
+        if !restore_dest && sf == bf {
             continue;
         }
-        if s.is_none() && !source_drops_count {
+        if s.is_none() && !source_drops_count(key) {
             merged.held += 1;
             continue;
         }
-        if df != bf {
+        if restore_dest {
+            merged.held += 1;
+        } else if df != bf {
             merged.conflicts += 1;
-            if !source_wins {
+            if !source_wins(s, d) {
                 continue;
             }
         }
@@ -564,10 +597,6 @@ pub fn source_is_newer(
     let source = entry.and_then(|e| e.at.get(other(to))).unwrap_or(0.0);
     let dest = entry.and_then(|e| e.at.get(to)).unwrap_or(0.0);
     source >= dest
-}
-
-pub fn trusts_drops_from(from: PageEngine, last_used: Option<f64>, now: f64) -> bool {
-    from == PageEngine::Chromium || now - last_used.unwrap_or(0.0) < WEBKIT_PURGE_WINDOW_MS
 }
 
 fn reach_owners(profile: &ProfileLedger) -> HashMap<String, Vec<String>> {
@@ -983,6 +1012,193 @@ pub fn begin_site_data_clear(profile: &str) -> LocalBoxFuture<'static, bool> {
     .boxed_local()
 }
 
+struct SiteClearGuard(Option<String>);
+
+impl Drop for SiteClearGuard {
+    fn drop(&mut self) {
+        if let Some(profile) = self.0.take() {
+            end_site_data_clear(None, &profile, false, false);
+        }
+    }
+}
+
+pub(super) fn suffix_subdomain_of(host: &str, target_site: &str) -> Option<String> {
+    let bare = bare_domain(host);
+    let target = bare_domain(target_site);
+    if bare.is_empty() || target.is_empty() || bare == target {
+        return None;
+    }
+    bare.ends_with(&format!(".{target}")).then_some(bare)
+}
+
+pub fn same_registrable_site_in(
+    candidate_host: &str,
+    target_site: &str,
+    resolved: &HashMap<String, String>,
+) -> bool {
+    let bare = bare_domain(candidate_host);
+    let target = bare_domain(target_site);
+    if bare.is_empty() || target.is_empty() {
+        return false;
+    }
+    if bare == target {
+        return true;
+    }
+    bare.ends_with(&format!(".{target}")) && resolved.get(&bare).is_some_and(|site| site == &target)
+}
+
+fn ledger_site_clear_candidates(
+    data_dir: Option<&Path>,
+    profile: &str,
+    target_site: &str,
+) -> Vec<String> {
+    with_ledger(data_dir, |ledger| {
+        let Some(p) = ledger.get(profile) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for key in p.cookies.keys() {
+            if let Some(host) = suffix_subdomain_of(domain_of_key(key), target_site) {
+                out.push(host);
+            }
+        }
+        for origin in p.storage.keys() {
+            if let Some(host) = suffix_subdomain_of(&host_of_origin(origin), target_site) {
+                out.push(host);
+            }
+        }
+        out
+    })
+}
+
+pub fn forget_site_bases(
+    data_dir: Option<&Path>,
+    profile: &str,
+    target_site: &str,
+    resolved: &HashMap<String, String>,
+    cookies: bool,
+    storage: bool,
+) {
+    let target = bare_domain(target_site);
+    if target.is_empty() || (!cookies && !storage) {
+        return;
+    }
+    let changed = with_ledger(data_dir, |ledger| {
+        let Some(p) = ledger.get_mut(profile) else {
+            return false;
+        };
+        let cookies_before = p.cookies.len();
+        let storage_before = p.storage.len();
+        if cookies {
+            p.cookies
+                .retain(|key, _| !same_registrable_site_in(domain_of_key(key), &target, resolved));
+        }
+        if storage {
+            p.storage.retain(|origin, _| {
+                !same_registrable_site_in(&host_of_origin(origin), &target, resolved)
+            });
+        }
+        p.cookies.len() != cookies_before || p.storage.len() != storage_before
+    });
+    if changed {
+        save_now();
+    }
+}
+
+#[cfg(target_os = "macos")]
+type WebKitClearSnapshot = native::SiteClearSnapshot;
+
+#[cfg(not(target_os = "macos"))]
+struct WebKitClearSnapshot;
+
+fn snapshot_webkit_site_clear(
+    profile: &str,
+    target_site: &str,
+) -> LocalBoxFuture<'static, (WebKitClearSnapshot, Vec<String>, bool)> {
+    #[cfg(target_os = "macos")]
+    {
+        native::snapshot_site_clear(profile, target_site)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (profile, target_site);
+        futures::future::ready((WebKitClearSnapshot, Vec::new(), true)).boxed_local()
+    }
+}
+
+fn execute_webkit_site_clear(
+    snapshot: WebKitClearSnapshot,
+    target_site: &str,
+    resolved: &HashMap<String, String>,
+) -> LocalBoxFuture<'static, (u64, bool)> {
+    #[cfg(target_os = "macos")]
+    {
+        native::execute_site_clear(snapshot, target_site, resolved)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (snapshot, target_site, resolved);
+        futures::future::ready((0, true)).boxed_local()
+    }
+}
+
+fn resolve_domains_with_engine(
+    engine: Arc<dyn ardia_engine::BrowserEngine>,
+    hosts: Vec<String>,
+) -> LocalBoxFuture<'static, HashMap<String, String>> {
+    let mut resolved = HashMap::new();
+    let mut missing = Vec::new();
+    let mut seen = HashSet::new();
+    with_book(|book| {
+        for host in hosts {
+            let bare = bare_domain(&host);
+            if bare.is_empty() || !seen.insert(bare.clone()) {
+                continue;
+            }
+            if let Some(site) = book.domains.get(&bare) {
+                resolved.insert(bare, site.clone());
+            } else {
+                missing.push(bare);
+            }
+        }
+    });
+    if missing.is_empty() {
+        return futures::future::ready(resolved).boxed_local();
+    }
+    async move {
+        for chunk in missing.chunks(256) {
+            let chunk_vec = chunk.to_vec();
+            let reply = Services::new(engine.as_ref(), "")
+                .sites()
+                .registrable_domains(&chunk_vec);
+            let work = async move {
+                let mut batch = Vec::new();
+                if let Ok(value) = reply.await
+                    && let Some(domains) = value.get("domains").and_then(Value::as_array)
+                {
+                    for (host, domain) in chunk_vec.iter().zip(domains) {
+                        if let Some(domain) = domain.as_str() {
+                            let site = bare_domain(domain);
+                            if !site.is_empty()
+                                && (host == &site || host.ends_with(&format!(".{site}")))
+                            {
+                                remember_domain(host, &site);
+                                batch.push((host.clone(), site));
+                            }
+                        }
+                    }
+                }
+                batch
+            };
+            for (host, site) in with_deadline(work, LOOKUP_DEADLINE, Vec::new()).await {
+                resolved.insert(host, site);
+            }
+        }
+        resolved
+    }
+    .boxed_local()
+}
+
 pub fn end_site_data_clear(data_dir: Option<&Path>, profile: &str, site_data: bool, history: bool) {
     with_book(|book| {
         *book.clears.entry(profile.to_owned()).or_insert(0) += 1;
@@ -1290,6 +1506,7 @@ pub struct WebKitRead {
 }
 
 struct CarryWrite {
+    webkit_restore: Option<(u64, Vec<String>)>,
     profile: String,
     site: String,
     to: PageEngine,
@@ -1338,6 +1555,104 @@ fn parse_items(value: &Value) -> Option<StorageItems> {
 }
 
 impl AppCoordinator {
+    pub fn clear_one_site(
+        &self,
+        engine: Arc<dyn ardia_engine::BrowserEngine>,
+        dir: String,
+        carry_profile: String,
+        origin: String,
+    ) -> oneshot::Receiver<ardia_engine::EngineResult<Value>> {
+        let (answer, reply) = oneshot::channel();
+        let settled = begin_site_data_clear(&carry_profile);
+        let guard = SiteClearGuard(Some(carry_profile.clone()));
+        let data_dir = self.config().data_dir.clone();
+        let host = web_origin(&origin)
+            .map(|o| host_of_origin(&o))
+            .unwrap_or_default();
+        let consent = ardia_telemetry::counts::consent_in_scope();
+        self.spawn_under(consent, async move {
+            let _guard = guard;
+            let drained = settled.await;
+            let off_the_record = carry_profile.contains('@');
+            let mut cleared = Services::new(engine.as_ref(), &dir)
+                .sites()
+                .clear_data_in(&origin, off_the_record)
+                .await;
+            let mut wk_cookies = 0u64;
+            let mut local_ok = drained;
+            if let Ok(value) = cleared.as_mut() {
+                let engine_domain = value
+                    .as_object_mut()
+                    .and_then(|obj| obj.remove("domain"))
+                    .and_then(|d| d.as_str().map(bare_domain))
+                    .filter(|d| !d.is_empty());
+                if !host.is_empty() {
+                    let (target_site, site_resolved) = if let Some(domain) = engine_domain {
+                        remember_domain(&host, &domain);
+                        (domain, true)
+                    } else {
+                        let looked_up =
+                            resolve_domains_with_engine(Arc::clone(&engine), vec![host.clone()])
+                                .await;
+                        if let Some(site) = looked_up.get(&host) {
+                            (site.clone(), true)
+                        } else {
+                            (host.clone(), false)
+                        }
+                    };
+                    let mut all_candidates = ledger_site_clear_candidates(
+                        data_dir.as_deref(),
+                        &carry_profile,
+                        &target_site,
+                    );
+                    let (wk_snapshot, wk_candidates, listed_ok) =
+                        snapshot_webkit_site_clear(&carry_profile, &target_site).await;
+                    all_candidates.extend(wk_candidates);
+                    let mut resolved =
+                        resolve_domains_with_engine(Arc::clone(&engine), all_candidates.clone())
+                            .await;
+                    if site_resolved {
+                        resolved.insert(host.clone(), target_site.clone());
+                    }
+                    let all_candidates_resolved = all_candidates
+                        .iter()
+                        .all(|h| resolved.contains_key(&bare_domain(h)));
+                    let (deleted, webkit_ok) =
+                        execute_webkit_site_clear(wk_snapshot, &target_site, &resolved).await;
+                    wk_cookies = deleted;
+                    let chromium_cookies_ok =
+                        value.get("cookies").and_then(Value::as_u64).is_some();
+                    let chromium_storage_ok = value
+                        .get("storage")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let scope_ok =
+                        site_resolved && listed_ok && all_candidates_resolved && webkit_ok;
+                    forget_site_bases(
+                        data_dir.as_deref(),
+                        &carry_profile,
+                        &target_site,
+                        &resolved,
+                        chromium_cookies_ok && scope_ok,
+                        chromium_storage_ok && scope_ok,
+                    );
+                    local_ok = drained && scope_ok;
+                }
+                if let Some(obj) = value.as_object_mut() {
+                    if let Some(n) = obj.get("cookies").and_then(Value::as_u64) {
+                        obj.insert("cookies".into(), json!(n + wk_cookies));
+                    }
+                    let chromium_storage =
+                        obj.get("storage").and_then(Value::as_bool).unwrap_or(false);
+                    obj.insert("storage".into(), json!(chromium_storage && local_ok));
+                }
+            }
+            drop(_guard);
+            let _ = answer.send(cleared);
+        });
+        reply
+    }
+
     pub fn carries_site_data(&self) -> bool {
         self.store()
             .snapshot()
@@ -1721,14 +2036,22 @@ impl AppCoordinator {
                         .sites()
                         .write_storage(&origin, set, &change.remove)
                         .await;
+                    let reply = reply.ok();
+                    let stopped = reply
+                        .as_ref()
+                        .and_then(|v| v.get("stoppedByClear").and_then(Value::as_bool))
+                        == Some(true);
                     let written = reply
-                        .ok()
                         .and_then(|v| v.get("written").and_then(Value::as_u64))
                         .unwrap_or(0);
+                    stored += written;
+                    if stopped {
+                        ardia_telemetry::counts::count("site_data_writes_stopped_by_engine_clear");
+                        break;
+                    }
                     if written >= wanted {
                         landed.insert(origin);
                     }
-                    stored += written;
                 }
             }
             Some((cookies, removed, stored, landed, same_site_kept, replaced))
@@ -1762,6 +2085,13 @@ impl AppCoordinator {
                 .get("sameSiteKept")
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
+            let stopped = value
+                .get("stoppedByClear")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            if stopped > 0 {
+                ardia_telemetry::counts::add("site_data_writes_stopped_by_engine_clear", stopped);
+            }
             for _ in 0..replaced.min(MAX_EXPORTED as u64) {
                 telemetry::note_webkit_count("cookieReplaced");
             }
@@ -1783,7 +2113,7 @@ impl AppCoordinator {
         self.carry_site_while(profile, site, to, origin, None)
     }
 
-    fn carry_site_while(
+    pub(crate) fn carry_site_while(
         self: &Arc<Self>,
         profile: String,
         site: String,
@@ -1860,12 +2190,15 @@ impl AppCoordinator {
                 domains.push(d.clone());
             }
         }
+        let restore_revision = self.webkit_restore_revision(profile);
         let seen = commit_count(profile);
         let mut chromium = self.read_chromium(profile, &domains, &origins).await;
+        let mut webkit_origins = self.webkit_origins_with_checked_data(profile);
         let mut webkit = self.read_webkit(profile, &domains, &origins).await;
         let turn = enter_commit_lane(profile).await;
         if committed_since(profile, seen, &domains, &origins) {
             chromium = self.read_chromium(profile, &domains, &origins).await;
+            webkit_origins = self.webkit_origins_with_checked_data(profile);
             webkit = self.read_webkit(profile, &domains, &origins).await;
         }
         let Some(mut webkit) = webkit else {
@@ -1956,7 +2289,12 @@ impl AppCoordinator {
         let open_source = self.open_in(profile, site, from);
         let open_dest = self.open_in(profile, site, to);
         let wins = source_is_newer(Some(&entry), to, open_source, open_dest);
-        let drops = trusts_drops_from(from, entry.at.get(from), now);
+        let current_origins = self.webkit_origins_with_checked_data(profile);
+        webkit_origins.retain(|origin, grant| current_origins.get(origin) == Some(grant));
+        let webkit_hosts: HashSet<String> = webkit_origins
+            .keys()
+            .map(|origin| host_of_origin(origin))
+            .collect();
         let (source_cookies, dest_cookies, source_storage, dest_storage) =
             if from == PageEngine::Chromium {
                 (
@@ -1973,13 +2311,19 @@ impl AppCoordinator {
                     &chromium.storage,
                 )
             };
-        let cookies = merge_into(
-            &cookie_map(source_cookies, now_seconds),
-            &cookie_map(dest_cookies, now_seconds),
+        let cookies = merge_site_cookies(
+            source_cookies,
+            dest_cookies,
             &cookie_base,
-            cookie_fingerprint,
+            now_seconds,
             wins,
-            drops,
+            to,
+            |key| {
+                let domain = domain_of_key(key);
+                webkit_hosts
+                    .iter()
+                    .any(|host| cookie_reaches_host(domain, host))
+            },
         );
         let mut conflicts = cookies.conflicts;
         let mut held = cookies.held;
@@ -1992,7 +2336,19 @@ impl AppCoordinator {
                 .storage
                 .clone()
         });
+        let mut checked_origins = Vec::new();
         for o in &origins {
+            let has_storage_base = storage_bases.get(o).is_some_and(|base| !base.is_empty());
+            let storage_readable = matches!(
+                (source_storage.get(o), dest_storage.get(o)),
+                (Some(Some(_)), Some(Some(_)))
+            );
+            if to == PageEngine::Webkit
+                && covered_by(&host_of_origin(o), &domains)
+                && (storage_readable || !has_storage_base)
+            {
+                checked_origins.push(o.clone());
+            }
             let (Some(Some(s)), Some(Some(d))) = (source_storage.get(o), dest_storage.get(o))
             else {
                 continue;
@@ -2003,8 +2359,9 @@ impl AppCoordinator {
                 &storage_map(d),
                 &before,
                 |v: &String| storage_fingerprint(v),
-                wins,
-                drops,
+                |_, _| wins,
+                |_| from == PageEngine::Chromium || webkit_origins.contains_key(o),
+                |_| to == PageEngine::Chromium || webkit_origins.contains_key(o),
             );
             conflicts += merged.conflicts;
             held += merged.held;
@@ -2033,6 +2390,8 @@ impl AppCoordinator {
             return SiteDataCarry::default();
         };
         let plan = CarryWrite {
+            webkit_restore: (!checked_origins.is_empty())
+                .then_some((restore_revision, checked_origins)),
             profile: profile.to_owned(),
             site: site.to_owned(),
             to,
@@ -2079,6 +2438,7 @@ impl AppCoordinator {
         claim: WriteClaim,
     ) -> SiteDataCarry {
         let CarryWrite {
+            webkit_restore,
             profile,
             site,
             to,
@@ -2202,6 +2562,10 @@ impl AppCoordinator {
             ardia_telemetry::counts::count("site_data_carries_dropped_by_clear");
             return carry;
         }
+        let reconciled = cookies_landed && storage.keys().all(|o| landed.contains(o));
+        if reconciled && let Some((revision, checked_origins)) = webkit_restore {
+            self.note_webkit_restored(profile, checked_origins, revision);
+        }
         with_ledger(data_dir.as_deref(), |ledger| {
             let p = ledger.entry(profile.to_owned()).or_default();
             for key in cookie_base.keys() {
@@ -2226,7 +2590,7 @@ impl AppCoordinator {
                     settled_base(before, &merged.base, &keys, landed_here),
                 );
             }
-            if cookies_landed && storage.keys().all(|o| landed.contains(o)) {
+            if reconciled {
                 site_entry(ledger, profile, site).carried.set(to, now_ms());
             }
             if let Some(p) = ledger.get_mut(profile) {
@@ -2606,12 +2970,14 @@ mod tests {
             &cookie_map(&chromium, now),
             &Base::new(),
             cookie_fingerprint,
-            true,
-            false,
+            |_, _| true,
+            |_| false,
+            |_| true,
         );
         let epoch = clear_epoch(profile);
         let claim = claim_write(profile, epoch).expect("no clear is running");
         let plan = CarryWrite {
+            webkit_restore: None,
             profile: profile.to_owned(),
             site: site.to_owned(),
             to: PageEngine::Chromium,
@@ -2693,6 +3059,7 @@ mod tests {
         let epoch = clear_epoch(profile);
         let claim = claim_write(profile, epoch).expect("no clear is running");
         let plan = CarryWrite {
+            webkit_restore: None,
             profile: profile.to_owned(),
             site: site.to_owned(),
             to: PageEngine::Chromium,
@@ -3121,6 +3488,431 @@ mod tests {
         );
     }
 
+    fn two_origins_of_one_site() -> BTreeMap<String, StorageChange> {
+        let mut storage = BTreeMap::new();
+        for origin in ["https://app.example.com", "https://login.example.com"] {
+            storage.insert(
+                origin.to_owned(),
+                StorageChange {
+                    set: vec![("k".into(), "v".into())],
+                    remove: Vec::new(),
+                },
+            );
+        }
+        storage
+    }
+
+    fn storage_writes(mock: &ardia_engine::MockBrowserEngine) -> usize {
+        mock.calls()
+            .iter()
+            .filter(|call| {
+                matches!(call, ardia_engine::mock::MockCall::Service { name, .. } if name == "ac_local_storage_write")
+            })
+            .count()
+    }
+
+    #[test]
+    fn clearing_a_site_turns_away_a_carry_planned_before_it() {
+        let (app, mock, profile, page) = carry_app("site-clear-fence");
+        chromium_accepts(&mock, &[]);
+        remember_domain("app.example.com", "example.com");
+        remember_domain("example.com", "example.com");
+        with_ledger(None, |ledger| {
+            let p = ledger.entry(profile.clone()).or_default();
+            p.cookies
+                .insert("sid\u{1}.example.com\u{1}/".into(), "f|1".into());
+            p.cookies
+                .insert("other\u{1}.other.net\u{1}/".into(), "f|2".into());
+            p.storage.insert(
+                "https://app.example.com".into(),
+                [("k".into(), "v".into())].into(),
+            );
+            p.storage.insert(
+                "https://other.net".into(),
+                [("k".into(), "v".into())].into(),
+            );
+        });
+        mock.set_service_handler("ac_local_storage_write", |_, _| Ok(json!({ "written": 1 })));
+        mock.set_service_handler("ac_site_data_clear", |_, _| {
+            Ok(json!({ "cookies": 0, "storage": true }))
+        });
+        let carry = write_plan_with(
+            &app,
+            &profile,
+            page,
+            "example.com",
+            Vec::new(),
+            Vec::new(),
+            None,
+            two_origins_of_one_site(),
+            None,
+        );
+        let engine: Arc<dyn ardia_engine::BrowserEngine> = mock.clone();
+        let dir = app.profile_dir_of(&profile).expect("the profile's folder");
+        let mut clear = app.clear_one_site(
+            engine,
+            dir,
+            profile.clone(),
+            "https://app.example.com".into(),
+        );
+        let carried = futures::executor::block_on(carry);
+        assert_eq!(
+            (storage_writes(&mock), carried.storage),
+            (0, 0),
+            "neither origin of the cleared site is written once the clear has begun"
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let outcome = loop {
+            if let Some(answer) = (&mut clear).now_or_never() {
+                break answer.expect("the clear answers");
+            }
+            assert!(Instant::now() < deadline, "the clear never finished");
+            app.pump();
+            app.poll_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        outcome.expect("the clear succeeds");
+        assert!(
+            write_allowed(&profile, clear_epoch(&profile)),
+            "carries planned after the clear write again"
+        );
+        with_ledger(None, |ledger| {
+            let p = &ledger[&profile];
+            assert!(!p.cookies.contains_key("sid\u{1}.example.com\u{1}/"));
+            assert!(p.cookies.contains_key("other\u{1}.other.net\u{1}/"));
+            assert!(!p.storage.contains_key("https://app.example.com"));
+            assert!(p.storage.contains_key("https://other.net"));
+        });
+    }
+
+    #[test]
+    fn dropping_a_submitted_site_clear_keeps_its_fence_until_the_engine_finishes() {
+        let (app, mock, profile, _page) = carry_app("site-clear-drop");
+        remember_domain("example.com", "example.com");
+        mock.set_service_handler("ac_site_data_clear", |_, _| {
+            Ok(json!({ "cookies": 1, "storage": true }))
+        });
+        mock.gate().hold(|kind| {
+            matches!(
+                kind,
+                ardia_engine::mock_gate::HeldKind::Service { name, .. }
+                    if name == "ac_site_data_clear"
+            )
+        });
+        let engine: Arc<dyn ardia_engine::BrowserEngine> = mock.clone();
+        let dir = app.profile_dir_of(&profile).expect("the profile's folder");
+        let before = clear_epoch(&profile);
+        let clear = app.clear_one_site(engine, dir, profile.clone(), "https://example.com".into());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while mock.gate().held().is_empty() {
+            assert!(Instant::now() < deadline, "ac_site_data_clear never ran");
+            app.pump();
+            app.poll_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(clear);
+        app.pump();
+        app.poll_parked();
+        assert!(
+            !write_allowed(&profile, clear_epoch(&profile)),
+            "dropping the caller receiver does not release the fence while deletion is still running"
+        );
+        mock.gate().stop_holding();
+        mock.gate().release_all();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !write_allowed(&profile, clear_epoch(&profile)) {
+            assert!(Instant::now() < deadline, "the fence never released");
+            app.pump();
+            app.poll_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(clear_epoch(&profile) > before);
+    }
+
+    #[test]
+    fn stopped_by_clear_from_cookie_import_is_counted() {
+        let _started = crate::telemetry::test_client::start_isolated(true);
+        let (app, mock, profile, _page) = carry_app("cookie-import-stopped");
+        mock.set_service_handler("ac_cookies_import", |_, _| {
+            Ok(json!({ "imported": 0, "replaced": 0, "sameSiteKept": 0, "stoppedByClear": 2 }))
+        });
+        let take = || ardia_telemetry::counts::take(ardia_telemetry::consent_now().as_ref());
+        let _ = take();
+        let carried = futures::executor::block_on(ardia_telemetry::counts::counting_in(
+            ardia_telemetry::consent_now(),
+            app.export_webkit_cookies(&profile, vec![cookie("a", "1"), cookie("b", "2")]),
+        ));
+        assert_eq!(carried, 0);
+        let counts = take();
+        assert_eq!(counts["site_data_writes_stopped_by_engine_clear"], 2);
+    }
+
+    #[test]
+    fn clearing_a_private_suffix_leaves_sibling_tenants_alone() {
+        let (app, mock, profile, _page) = carry_app("private-suffix-clear");
+        mock.set_service_handler("ac_site_data_clear", |_, _| {
+            Ok(json!({ "cookies": 1, "storage": true, "domain": "github.io" }))
+        });
+        mock.set_service_handler("ac_registrable_domains", |_, args| {
+            let hosts = args["hosts"].as_array().cloned().unwrap_or_default();
+            let domains: Vec<Value> = hosts
+                .into_iter()
+                .map(|host| {
+                    let name = host.as_str().unwrap_or_default();
+                    if name == "alice.github.io" || name.ends_with(".alice.github.io") {
+                        json!("alice.github.io")
+                    } else {
+                        json!(name)
+                    }
+                })
+                .collect();
+            Ok(json!({ "domains": domains }))
+        });
+        with_ledger(None, |ledger| {
+            let p = ledger.entry(profile.clone()).or_default();
+            p.cookies
+                .insert("root\u{1}.github.io\u{1}/".into(), "f|1".into());
+            p.cookies
+                .insert("tenant\u{1}.alice.github.io\u{1}/".into(), "f|2".into());
+            p.storage.insert(
+                "https://github.io".into(),
+                [("k".into(), "v".into())].into(),
+            );
+            p.storage.insert(
+                "https://alice.github.io".into(),
+                [("k".into(), "v".into())].into(),
+            );
+        });
+        let engine: Arc<dyn ardia_engine::BrowserEngine> = mock;
+        let dir = app.profile_dir_of(&profile).expect("the profile's folder");
+        let mut clear =
+            app.clear_one_site(engine, dir, profile.clone(), "https://github.io".into());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let outcome = loop {
+            if let Some(answer) = (&mut clear).now_or_never() {
+                break answer.expect("the clear answers");
+            }
+            assert!(Instant::now() < deadline, "the clear never finished");
+            app.pump();
+            app.poll_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let value = outcome.expect("the clear succeeds");
+        assert_eq!(value["storage"], json!(true));
+        with_ledger(None, |ledger| {
+            let p = &ledger[&profile];
+            assert!(!p.cookies.contains_key("root\u{1}.github.io\u{1}/"));
+            assert!(p.cookies.contains_key("tenant\u{1}.alice.github.io\u{1}/"));
+            assert!(!p.storage.contains_key("https://github.io"));
+            assert!(p.storage.contains_key("https://alice.github.io"));
+        });
+    }
+
+    #[test]
+    fn clearing_an_uncached_subdomain_uses_engine_domain_for_ledger() {
+        let (app, mock, profile, _page) = carry_app("uncached-engine-domain-clear");
+        mock.set_service_handler("ac_site_data_clear", |_, _| {
+            Ok(json!({ "cookies": 1, "storage": true, "domain": "uncached-engine.test" }))
+        });
+        mock.set_service_handler("ac_registrable_domains", |_, _| {
+            Err(ardia_engine::EngineError::failed("lookup failed"))
+        });
+        with_ledger(None, |ledger| {
+            let p = ledger.entry(profile.clone()).or_default();
+            p.cookies
+                .insert("sid\u{1}.uncached-engine.test\u{1}/".into(), "f|1".into());
+            p.storage.insert(
+                "https://uncached-engine.test".into(),
+                [("k".into(), "v".into())].into(),
+            );
+        });
+        let engine: Arc<dyn ardia_engine::BrowserEngine> = mock;
+        let dir = app.profile_dir_of(&profile).expect("the profile's folder");
+        let mut clear = app.clear_one_site(
+            engine,
+            dir,
+            profile.clone(),
+            "https://sub.uncached-engine.test".into(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let outcome = loop {
+            if let Some(answer) = (&mut clear).now_or_never() {
+                break answer.expect("the clear answers");
+            }
+            assert!(Instant::now() < deadline, "the clear never finished");
+            app.pump();
+            app.poll_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let value = outcome.expect("the clear succeeds");
+        assert_eq!(value["storage"], json!(true));
+        assert!(value.get("domain").is_none());
+        with_ledger(None, |ledger| {
+            let p = &ledger[&profile];
+            assert!(
+                !p.cookies
+                    .contains_key("sid\u{1}.uncached-engine.test\u{1}/")
+            );
+            assert!(!p.storage.contains_key("https://uncached-engine.test"));
+        });
+    }
+
+    #[test]
+    fn clearing_an_uncached_subdomain_reports_failure_when_domain_unresolved() {
+        let (app, mock, profile, _page) = carry_app("uncached-unresolved-clear");
+        mock.set_service_handler("ac_site_data_clear", |_, _| {
+            Ok(json!({ "cookies": 1, "storage": true }))
+        });
+        mock.set_service_handler("ac_registrable_domains", |_, _| {
+            Err(ardia_engine::EngineError::failed("lookup failed"))
+        });
+        let engine: Arc<dyn ardia_engine::BrowserEngine> = mock;
+        let dir = app.profile_dir_of(&profile).expect("the profile's folder");
+        let mut clear = app.clear_one_site(
+            engine,
+            dir,
+            profile,
+            "https://sub.unresolved-clear.test".into(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let outcome = loop {
+            if let Some(answer) = (&mut clear).now_or_never() {
+                break answer.expect("the clear answers");
+            }
+            assert!(Instant::now() < deadline, "the clear never finished");
+            app.pump();
+            app.poll_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let value = outcome.expect("the clear answers");
+        assert_eq!(value["storage"], json!(false));
+    }
+
+    #[test]
+    fn clearing_a_site_preserves_chromium_storage_failure() {
+        let (app, mock, profile, _page) = carry_app("chromium-storage-false");
+        mock.set_service_handler("ac_site_data_clear", |_, _| {
+            Ok(json!({ "cookies": 0, "storage": false, "domain": "failed-clear.test" }))
+        });
+        with_ledger(None, |ledger| {
+            let p = ledger.entry(profile.clone()).or_default();
+            p.cookies
+                .insert("sid\u{1}.failed-clear.test\u{1}/".into(), "f|1".into());
+            p.storage.insert(
+                "https://failed-clear.test".into(),
+                [("k".into(), "v".into())].into(),
+            );
+        });
+        let engine: Arc<dyn ardia_engine::BrowserEngine> = mock;
+        let dir = app.profile_dir_of(&profile).expect("the profile's folder");
+        let mut clear = app.clear_one_site(
+            engine,
+            dir,
+            profile.clone(),
+            "https://failed-clear.test".into(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let outcome = loop {
+            if let Some(answer) = (&mut clear).now_or_never() {
+                break answer.expect("the clear answers");
+            }
+            assert!(Instant::now() < deadline, "the clear never finished");
+            app.pump();
+            app.poll_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let value = outcome.expect("the clear answers");
+        assert_eq!(value["storage"], json!(false));
+        with_ledger(None, |ledger| {
+            let p = &ledger[&profile];
+            assert!(
+                !p.cookies.contains_key("sid\u{1}.failed-clear.test\u{1}/"),
+                "cookie baseline is cleared when cookies succeeded"
+            );
+            assert!(
+                p.storage.contains_key("https://failed-clear.test"),
+                "storage baseline must stay intact when Chromium reported storage: false"
+            );
+        });
+    }
+
+    #[test]
+    fn clearing_a_private_tab_routes_off_the_record() {
+        let (app, mock, profile, _page) = carry_app("private-clear-otr");
+        let saw_otr = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&saw_otr);
+        mock.set_service_handler("ac_site_data_clear", move |_, args| {
+            flag.store(
+                args.get("offTheRecord").and_then(Value::as_bool) == Some(true),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            Ok(json!({ "cookies": 1, "storage": true, "domain": "private-clear.test" }))
+        });
+        with_ledger(None, |ledger| {
+            let p = ledger.entry(profile.clone()).or_default();
+            p.cookies
+                .insert("regular\u{1}.private-clear.test\u{1}/".into(), "f|1".into());
+        });
+        let engine: Arc<dyn ardia_engine::BrowserEngine> = mock;
+        let dir = app.profile_dir_of(&profile).expect("the profile's folder");
+        let private_profile = format!("incognito@{profile}");
+        let mut clear = app.clear_one_site(
+            engine,
+            dir,
+            private_profile,
+            "https://private-clear.test".into(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let outcome = loop {
+            if let Some(answer) = (&mut clear).now_or_never() {
+                break answer.expect("the clear answers");
+            }
+            assert!(Instant::now() < deadline, "the clear never finished");
+            app.pump();
+            app.poll_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let value = outcome.expect("the clear succeeds");
+        assert_eq!(value["storage"], json!(true));
+        assert!(
+            saw_otr.load(std::sync::atomic::Ordering::SeqCst),
+            "private site clear must send offTheRecord: true to Chromium"
+        );
+        with_ledger(None, |ledger| {
+            assert!(
+                ledger[&profile]
+                    .cookies
+                    .contains_key("regular\u{1}.private-clear.test\u{1}/"),
+                "clearing a private tab must not remove regular-profile ledger data"
+            );
+        });
+    }
+
+    #[test]
+    fn a_write_the_engine_stopped_for_a_clear_ends_the_carry() {
+        let (app, mock, profile, page) = carry_app("engine-stopped-write");
+        chromium_accepts(&mock, &[]);
+        mock.set_service_handler("ac_local_storage_write", |_, _| {
+            Ok(json!({ "written": 0, "stoppedByClear": true }))
+        });
+        let carried = futures::executor::block_on(write_plan_with(
+            &app,
+            &profile,
+            page,
+            "example.com",
+            Vec::new(),
+            Vec::new(),
+            None,
+            two_origins_of_one_site(),
+            None,
+        ));
+        assert_eq!(
+            (storage_writes(&mock), carried.storage),
+            (1, 0),
+            "the second origin isn't written after the engine said a clear stopped the first"
+        );
+    }
+
     #[test]
     fn a_carry_that_writes_records_its_commit() {
         let (app, mock, profile, page) = carry_app("lane-records");
@@ -3346,22 +4138,185 @@ mod tests {
         let source: BTreeMap<String, PageCookie> =
             [(cookie_key(&a), a.clone()), (cookie_key(&b), b.clone())].into();
         let dest: BTreeMap<String, PageCookie> = [(cookie_key(&b), b.clone())].into();
-        let merged = merge_into(&source, &dest, &Base::new(), cookie_fingerprint, true, true);
+        let merged = merge_into(
+            &source,
+            &dest,
+            &Base::new(),
+            cookie_fingerprint,
+            |_, _| true,
+            |_| true,
+            |_| true,
+        );
         assert_eq!(merged.put.len(), 1);
         assert_eq!(merged.put[0].1.name, "a");
         assert_eq!(merged.base.len(), 2);
         let base: Base = [(cookie_key(&a), cookie_fingerprint(&a))].into();
-        let gone = merge_into(&dest, &source, &base, cookie_fingerprint, true, false);
+        let gone = merge_into(
+            &dest,
+            &source,
+            &base,
+            cookie_fingerprint,
+            |_, _| true,
+            |_| false,
+            |_| true,
+        );
         assert_eq!(gone.held, 1);
         assert!(gone.drop.is_empty());
-        let gone = merge_into(&dest, &source, &base, cookie_fingerprint, true, true);
+        let gone = merge_into(
+            &dest,
+            &source,
+            &base,
+            cookie_fingerprint,
+            |_, _| true,
+            |_| true,
+            |_| true,
+        );
         assert_eq!(gone.drop.len(), 1);
         let changed = cookie("a", "9");
         let mine: BTreeMap<String, PageCookie> = [(cookie_key(&changed), changed)].into();
         let theirs: BTreeMap<String, PageCookie> = [(cookie_key(&a), cookie("a", "7"))].into();
-        let conflict = merge_into(&mine, &theirs, &base, cookie_fingerprint, false, true);
+        let conflict = merge_into(
+            &mine,
+            &theirs,
+            &base,
+            cookie_fingerprint,
+            |_, _| false,
+            |_| true,
+            |_| true,
+        );
         assert_eq!(conflict.conflicts, 1);
         assert!(conflict.put.is_empty());
+    }
+
+    #[test]
+    fn a_webkit_purge_of_a_closed_sign_in_hop_cannot_delete_its_chromium_cookie() {
+        let mut account = cookie("__Secure-3PSIDTS", "signed-in");
+        account.domain = ".google.com".into();
+        let app = cookie("app-session", "signed-in");
+        let cookies = [account.clone(), app.clone()];
+        let base = cookies
+            .iter()
+            .map(|cookie| (cookie_key(cookie), cookie_fingerprint(cookie)))
+            .collect();
+
+        let is_open_in_webkit = |key: &str| cookie_reaches_host(domain_of_key(key), "auth.a.com");
+        let gone = merge_site_cookies(
+            &[],
+            &cookies,
+            &base,
+            1.0,
+            true,
+            PageEngine::Chromium,
+            is_open_in_webkit,
+        );
+
+        let app_key = cookie_key(&app);
+        assert_eq!(gone.drop, vec![(app_key.clone(), app)]);
+        assert!(!gone.base.contains_key(&app_key));
+        assert_eq!(
+            gone.base[&cookie_key(&account)],
+            cookie_fingerprint(&account)
+        );
+        assert_eq!(gone.held, 1);
+    }
+
+    #[test]
+    fn a_sibling_webkit_host_cannot_delete_a_host_only_cookie() {
+        assert!(cookie_reaches_host(".google.com", "mail.google.com"));
+        assert!(cookie_reaches_host(
+            "accounts.google.com",
+            "accounts.google.com"
+        ));
+        assert!(!cookie_reaches_host(
+            "accounts.google.com",
+            "mail.google.com"
+        ));
+        assert!(!cookie_reaches_host(".google.com", "notgoogle.com"));
+        assert!(!cookie_reaches_host(".google.com", "google.com.example"));
+    }
+
+    #[test]
+    fn a_first_copy_into_webkit_does_not_count_as_a_repaired_deletion() {
+        let first = cookie("account", "new");
+        let merged = merge_site_cookies(
+            std::slice::from_ref(&first),
+            &[],
+            &Base::new(),
+            1.0,
+            false,
+            PageEngine::Webkit,
+            |_| false,
+        );
+        assert_eq!(merged.put, vec![(cookie_key(&first), first)]);
+        assert_eq!(merged.held, 0);
+        assert_eq!(merged.conflicts, 0);
+    }
+
+    #[test]
+    fn a_carry_into_inactive_webkit_restores_a_purged_cookie_from_chromium() {
+        let kept = cookie("account", "seed");
+        let refreshed = cookie("account", "refreshed");
+        let key = cookie_key(&kept);
+        let base = Base::from([(key.clone(), cookie_fingerprint(&kept))]);
+        for latest in [kept, refreshed] {
+            let chromium = std::slice::from_ref(&latest);
+            let restore =
+                merge_site_cookies(chromium, &[], &base, 1.0, false, PageEngine::Webkit, |_| {
+                    false
+                });
+            assert_eq!(restore.put, vec![(key.clone(), latest)]);
+            assert_eq!(restore.held, 1);
+        }
+    }
+
+    #[test]
+    fn a_more_recent_visit_cannot_roll_back_a_cookie_both_engines_rotated() {
+        let original = cookie("__Secure-3PSIDTS", "shared");
+        let chromium = cookie("__Secure-3PSIDTS", "fresh-in-chromium");
+        let webkit = cookie("__Secure-3PSIDTS", "older-in-webkit");
+        let key = cookie_key(&original);
+        let base = Base::from([(key, cookie_fingerprint(&original))]);
+        let cases = [&base, &Base::new()];
+        for base in cases {
+            for (source, dest, to) in [
+                (&webkit, &chromium, PageEngine::Chromium),
+                (&chromium, &webkit, PageEngine::Webkit),
+            ] {
+                let merged = merge_site_cookies(
+                    std::slice::from_ref(source),
+                    std::slice::from_ref(dest),
+                    base,
+                    1.0,
+                    true,
+                    to,
+                    |_| false,
+                );
+                assert!(merged.put.is_empty());
+                assert!(merged.drop.is_empty());
+                assert_eq!(merged.base, *base);
+                assert_eq!(merged.conflicts, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn a_cookie_only_one_engine_rotated_still_carries() {
+        let original = cookie("LOGIN_INFO", "shared");
+        let refreshed = cookie("LOGIN_INFO", "refreshed");
+        let key = cookie_key(&original);
+        let base = Base::from([(key.clone(), cookie_fingerprint(&original))]);
+        let merged = merge_site_cookies(
+            std::slice::from_ref(&refreshed),
+            &[original],
+            &base,
+            1.0,
+            false,
+            PageEngine::Chromium,
+            |_| false,
+        );
+        assert_eq!(merged.put, vec![(key.clone(), refreshed.clone())]);
+        assert_eq!(merged.base[&key], cookie_fingerprint(&refreshed));
+        assert_eq!(merged.conflicts, 0);
     }
 
     #[test]
@@ -3411,12 +4366,6 @@ mod tests {
             PageEngine::Chromium,
             false,
             false
-        ));
-        assert!(trusts_drops_from(PageEngine::Chromium, None, 0.0));
-        assert!(!trusts_drops_from(
-            PageEngine::Webkit,
-            None,
-            WEBKIT_PURGE_WINDOW_MS + 1.0
         ));
     }
 

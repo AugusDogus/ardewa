@@ -667,7 +667,7 @@ impl SessionFiles {
         }
     }
 
-    pub fn save(&mut self, json: &str, now: Millis) -> Result<(), PersistError> {
+    pub fn write_session(&mut self, json: &str, now: Millis) -> Result<(), PersistError> {
         if self.keep_aside {
             self.dir.keep_aside(&self.target, now)?;
             self.keep_aside = false;
@@ -677,7 +677,10 @@ impl SessionFiles {
             self.premigration = None;
             self.prune(MIGRATION_BACKUP, MIGRATION_BACKUPS_KEPT, &name, now);
         }
-        self.dir.write_atomic(&self.target, json.as_bytes())?;
+        self.dir.write_atomic(&self.target, json.as_bytes())
+    }
+
+    pub fn write_daily_backup(&mut self, json: &str, now: Millis) -> Result<(), PersistError> {
         if self.target == SESSION && now >= self.next_daily_check {
             let recent = backups(&self.dir, &[DAILY_BACKUP], now)
                 .iter()
@@ -692,6 +695,11 @@ impl SessionFiles {
             self.next_daily_check = now + BACKUP_EVERY_MS;
         }
         Ok(())
+    }
+
+    pub fn save(&mut self, json: &str, now: Millis) -> Result<(), PersistError> {
+        self.write_session(json, now)?;
+        self.write_daily_backup(json, now)
     }
 }
 

@@ -607,37 +607,45 @@ impl AppCoordinator {
                 let Some(c) = me.upgrade() else {
                     return;
                 };
-                if with_book(|book| book.landings.get(&tab) != Some(&turn)) {
-                    return;
-                }
-                let shown = shown
-                    .as_ref()
-                    .and_then(Value::as_f64)
-                    .is_some_and(|v| v != 0.0);
-                if !shown {
-                    with_book(|book| book.landings.remove(&tab));
-                    c.webkit_service_count(if pending.update {
-                        "autofillUpdateOffer"
-                    } else {
-                        "autofillSaveOffer"
-                    });
-                    c.webkit_raise_password_prompt(&tab, &pending);
-                    return;
-                }
-                if !last {
-                    let tab = tab.clone();
-                    later(&c, LANDING_CHECK, move |c| {
-                        c.webkit_land_save(&tab, turn, deadline)
-                    });
-                    return;
-                }
-                with_book(|book| {
-                    book.landings.remove(&tab);
-                    book.pending.remove(&tab);
-                });
-                c.webkit_service_count("autofillSaveSuppressed");
+                c.webkit_finish_land_save(&tab, turn, deadline, last, &pending, shown.as_ref());
             })),
         );
+    }
+
+    fn webkit_finish_land_save(
+        &self,
+        tab: &TabId,
+        turn: u64,
+        deadline: Instant,
+        last: bool,
+        pending: &Pending,
+        shown: Option<&Value>,
+    ) {
+        if with_book(|book| book.landings.get(tab) != Some(&turn)) {
+            return;
+        }
+        if !form_shown_answer(shown) {
+            with_book(|book| book.landings.remove(tab));
+            self.webkit_service_count(if pending.update {
+                "autofillUpdateOffer"
+            } else {
+                "autofillSaveOffer"
+            });
+            self.webkit_raise_password_prompt(tab, pending);
+            return;
+        }
+        if !last {
+            let tab = tab.clone();
+            later(self, LANDING_CHECK, move |c| {
+                c.webkit_land_save(&tab, turn, deadline)
+            });
+            return;
+        }
+        with_book(|book| {
+            book.landings.remove(tab);
+            book.pending.remove(tab);
+        });
+        self.webkit_service_count("autofillSaveSuppressed");
     }
 
     fn webkit_raise_password_prompt(&self, tab: &TabId, pending: &Pending) {
@@ -757,6 +765,14 @@ impl AppCoordinator {
     }
 }
 
+fn form_shown_answer(shown: Option<&Value>) -> bool {
+    shown.is_some_and(|value| {
+        value
+            .as_bool()
+            .unwrap_or_else(|| value.as_f64().is_some_and(|v| v != 0.0))
+    })
+}
+
 fn sync_logins_page(tab: &TabId) {
     #[cfg(target_os = "macos")]
     let (open, picking) = (
@@ -806,5 +822,70 @@ mod tests {
         let field = submitted_field(Some(&json!({ "name": "p", "id": 3 })));
         assert_eq!(field, json!({ "name": "p", "id": "", "autocomplete": "" }));
         assert!(lacks_call(&json!({ "error": "the engine has no ac_x" })));
+    }
+
+    #[test]
+    fn visible_submitted_password_form_reads_boolean_and_suppresses_save_offer() {
+        assert!(form_shown_answer(Some(&Value::Bool(true))));
+        assert!(!form_shown_answer(Some(&Value::Bool(false))));
+        assert!(!form_shown_answer(None));
+
+        let store = std::sync::Arc::new(ardia_state::BrowserStore::in_memory(
+            ardia_state::BrowserState::default(),
+            ardia_state::ids::IdGen::new(1),
+        ));
+        let engine = std::sync::Arc::new(ardia_engine::MockBrowserEngine::new());
+        let app = AppCoordinator::new(store, engine, crate::CoordinatorConfig::default());
+        let tab = TabId::new("login-form-visible-tab");
+        let pending = Pending {
+            url: "https://example.test/login".into(),
+            origin: "https://example.test".into(),
+            username: "ann".into(),
+            password: Zeroizing::new("secret".into()),
+            usernames: vec!["ann".into()],
+            update: false,
+            field: json!({ "name": "password", "id": "", "autocomplete": "" }),
+        };
+        with_book(|book| {
+            book.pending.insert(tab.clone(), pending.clone());
+            book.landings.insert(tab.clone(), 7);
+        });
+        app.webkit_finish_land_save(
+            &tab,
+            7,
+            Instant::now(),
+            true,
+            &pending,
+            Some(&Value::Bool(true)),
+        );
+        assert!(app.bridge.lock().prompts.shown_password(&tab).is_none());
+        assert!(with_book(
+            |book| !book.pending.contains_key(&tab) && !book.landings.contains_key(&tab)
+        ));
+
+        with_book(|book| {
+            book.pending.insert(tab.clone(), pending.clone());
+            book.landings.insert(tab.clone(), 8);
+        });
+        app.webkit_finish_land_save(
+            &tab,
+            8,
+            Instant::now(),
+            true,
+            &pending,
+            Some(&Value::Bool(false)),
+        );
+        assert_eq!(
+            app.bridge
+                .lock()
+                .prompts
+                .shown_password(&tab)
+                .map(|p| p.state),
+            Some("save".to_owned())
+        );
+        with_book(|book| {
+            book.pending.remove(&tab);
+            book.landings.remove(&tab);
+        });
     }
 }

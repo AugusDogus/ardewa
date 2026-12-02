@@ -2,7 +2,7 @@
 const KEY = Symbol.for("ardia.elementPicker");
 if (!window[KEY]) {
   const LOOK = {"outline":"rgb(52, 120, 246)","fill":"rgba(52, 120, 246, 0.14)","label":"rgb(52, 120, 246)","labelText":"#FFFFFF","hint":"rgba(28, 28, 30, 0.88)","hintText":"#FFFFFF","hintShadow":"0 4px 18px rgba(0, 0, 0, 0.25)","motionMs":60};
-  const MAX_DEPTH = 12;
+  const MAX_DEPTH = 32;
   const ATTRIBUTES = ["data-testid", "data-test-id", "data-test", "data-qa", "data-component", "data-module"];
   const STATE_CLASS = /^(?:is-|has-)?(?:active|hover|hovered|focus|focused|open|opened|selected|visible|show|shown|hidden|current|loaded|loading)$/i;
   const GENERATED = /^(?:css|sc|jsx|emotion|styled|svelte|tw|ember|ng-tns|_)[-_]?[a-z0-9]*\d/i;
@@ -69,7 +69,7 @@ if (!window[KEY]) {
       if (anchored(parts.slice(i)) && matchesOnly(shorter, el)) best = shorter;
       else break;
     }
-    return best;
+    return matchesOnly(best, el) ? best : null;
   };
   const adopt = (sheet, on) => {
     const others = document.adoptedStyleSheets.filter((s) => s !== sheet);
@@ -178,7 +178,7 @@ if (!window[KEY]) {
           block(e);
           if (e.button !== 0) return;
           const el = current || target(e.clientX, e.clientY);
-          if (el) pick(el);
+          if (el) pick(el, "click", e);
         };
         const onKey = (e) => {
           if (e.key === "Escape") {
@@ -201,7 +201,7 @@ if (!window[KEY]) {
             }
           } else if (e.key === "Enter" && current) {
             block(e);
-            pick(current);
+            pick(current, "return", e);
           }
         };
         const onKeyUp = (e) => e.key === "Escape" && block(e);
@@ -227,12 +227,14 @@ if (!window[KEY]) {
           adopt(cursor, false);
           resolve(result);
         };
-        const pick = (el) => {
+        const pick = (el, input, event) => {
+          const inputAtMs = window.__ardiaPickerInputTime?.(event);
           const selector = selectorFor(el);
+          if (!selector) return finish({ refused: true, notUnique: true });
           el.style.setProperty("display", "none", "important");
           rules.add(selector);
           writeRules();
-          finish({ selector });
+          finish({ selector, input, inputAtMs });
         };
         const session = { finish };
         p.session = session;

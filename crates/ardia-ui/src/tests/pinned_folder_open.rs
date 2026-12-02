@@ -300,6 +300,7 @@ fn a_folder_opens_in_a_second_profile_and_closes_when_the_window_switches_profil
             profile: work.clone(),
         },
     );
+    browser.settle_rows(cx);
     let outside = browser.new_tab(cx, "https://work-row.test/");
     let members = pinned_folder(
         &browser,

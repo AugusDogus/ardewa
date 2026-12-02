@@ -6,12 +6,9 @@ import { fileURLToPath } from "node:url";
 
 const USAGE = `usage: generate.mjs [--check|--write]
 Reads the host API schema in packages/hostapi/schema and writes, or checks, what it generates:
-each domain's TypeScript call and event types and the manifest in packages/ardiacore/src/engine/generated,
-the Swift module of every domain the Mac serves straight from the engine, and the call table of every domain
-whose Mac module serves some calls itself, which that hand-written module builds with its own handlers.
-For each module domain (positional Expo functions) it writes the package's TypeScript *Native types in
-<package>/src/generated/native.ts, the Swift protocols its Mac modules conform to in <package>/ios/<Domain>Native.swift,
-and the domain's entry under the manifest's modules.
+each domain's TypeScript call and event types and the manifest in packages/ardiacore/src/engine/generated.
+For each module domain (positional functions) it writes the package's TypeScript *Native types in
+<package>/src/generated/native.ts and the domain's entry under the manifest's modules.
 For the desktop host Linux and Windows share it writes the engine routes in
 engine/ardiacore-desktop/src/ardia/desktop/generated/ac_desktop_routes.h and the request deadline maps
 of engine/ardiacore-linux/src/ardia/linux/bootstrap.js, from each call's and function's deadline and the
@@ -20,7 +17,6 @@ desktop host's own methods in schema/desktop.ts.`;
 export const ROOT = fileURLToPath(new URL("../../", import.meta.url));
 export const GENERATED_TS = "packages/ardiacore/src/engine/generated/";
 export const MANIFEST = `${GENERATED_TS}manifest.json`;
-export const SWIFT = "packages/ardiacore/ios/";
 export const HOSTS = ["mac", "desktop", "windows"];
 export const DESKTOP_ROUTES = "engine/ardiacore-desktop/src/ardia/desktop/generated/ac_desktop_routes.h";
 export const BOOTSTRAP = "engine/ardiacore-linux/src/ardia/linux/bootstrap.js";
@@ -56,12 +52,6 @@ const RESERVED = new Set([
   "typealias", "typeof", "var", "void", "where", "while", "with", "yield",
 ]);
 
-const SWIFT_KEYWORDS = new Set([
-  "Any", "Self", "as", "associatedtype", "await", "break", "case", "catch", "class", "continue", "default", "defer", "deinit", "do", "else", "enum", "extension", "fallthrough", "false",
-  "fileprivate", "for", "func", "guard", "if", "import", "in", "init", "inout", "internal", "is", "let", "nil", "open", "operator", "precedencegroup", "private", "protocol", "public",
-  "repeat", "rethrows", "return", "self", "some", "static", "struct", "subscript", "super", "switch", "throw", "throws", "true", "try", "typealias", "var", "where", "while",
-]);
-export const swiftName = (name) => (SWIFT_KEYWORDS.has(name) ? `\`${name}\`` : name);
 const digest = (text) => createHash("sha256").update(text).digest("hex");
 
 const TS_GLOBAL_TYPES = new Set(["Array", "Boolean", "Date", "Error", "Function", "Map", "Number", "Object", "Omit", "Partial", "Pick", "Promise", "PromiseLike", "Readonly", "ReadonlyArray", "Record", "Required", "Set", "String", "Symbol"]);
@@ -114,7 +104,7 @@ export async function loadModuleDomains() {
 }
 
 export const nativeTypeOf = (module) => `${module.slice("Ardia".length)}Native`;
-export const modulePaths = (name, pkg) => ({ types: `${pkg}/src/generated/native.ts`, swift: `${pkg}/ios/${capitalized(name)}Native.swift` });
+export const modulePaths = (name, pkg) => ({ types: `${pkg}/src/generated/native.ts` });
 const packageDependencies = (pkg) => {
   const at = `${ROOT}${pkg}/package.json`;
   if (!existsSync(at)) return null;
@@ -335,56 +325,6 @@ function typescript(name, domain) {
   return `${lines.join("\n")}\n`;
 }
 
-const servedByEngine = (domain) => Object.values(domain.calls ?? {}).every((call) => bindingOf(call, "mac") === "service");
-
-export const swiftPath = (name, domain) => `${SWIFT}${capitalized(name)}${servedByEngine(domain) ? "Module" : "Calls"}.swift`;
-
-const swiftRow = (verb, call) => {
-  const binding = bindingOf(call, "mac");
-  if (binding === "service") return `    "${verb}": EngineCall.passing("${call.service}"),`;
-  if (binding === "custom") return `    "${verb}": ${verb}Handler,`;
-  return null;
-};
-
-function swiftModule(name, domain) {
-  const hasEvents = Object.keys(domain.events ?? {}).length > 0;
-  const lines = [
-    "import ExpoModulesCore",
-    "",
-    `public class ${capitalized(name)}Module: Module {`,
-    "  public func definition() -> ModuleDefinition {",
-    "    Name(Self.calls.moduleName)",
-    ...(hasEvents ? ["    Events(Self.calls.domain)", "    Self.calls.forwardEvents(to: self)"] : []),
-    "",
-    "    Self.calls.function",
-    "  }",
-    "",
-    ...swiftHandlers("  static let calls = ", name, Object.entries(domain.calls ?? {}).map(([verb, call]) => `    "${verb}": EngineCall.passing("${call.service}"),`)),
-    "}",
-  ];
-  return `${lines.join("\n")}\n`;
-}
-
-const SWIFT_UNLABELABLE = new Set(["inout", "var", "let"]);
-const swiftLabel = (verb) => (SWIFT_UNLABELABLE.has(verb) ? `\`${verb}\`` : verb);
-
-function swiftHandlers(prefix, name, rows) {
-  if (rows.length === 0) return [`${prefix}CallTable(domain: "${name}", handlers: [:])`];
-  return [`${prefix}CallTable(domain: "${name}", handlers: [`, ...rows, "  ])"];
-}
-
-function swiftCalls(name, domain) {
-  const custom = Object.entries(domain.calls ?? {}).filter(([, call]) => bindingOf(call, "mac") === "custom").map(([verb]) => verb);
-  const lines = [
-    "import ExpoModulesCore",
-    "",
-    `func ${name}CallTable(${custom.map((verb) => `${swiftLabel(verb)} ${verb}Handler: @escaping CallHandler`).join(", ")}) -> CallTable {`,
-    ...swiftHandlers("  ", name, Object.entries(domain.calls ?? {}).map(([verb, call]) => swiftRow(verb, call)).filter((row) => row !== null)),
-    "}",
-  ];
-  return `${lines.join("\n")}\n`;
-}
-
 const moduleSignature = (fn, row) => {
   const result = row.async ? `Promise<${row.result}>` : row.result;
   return `${fn}${row.optional ? "?" : ""}(${row.args.map(parameterOf).map(({ written, type }) => `${written}: ${type}`).join(", ")}): ${result};`;
@@ -410,95 +350,6 @@ function moduleTypescript(name, domain) {
   return `${lines.slice(0, -1).join("\n")}\n`;
 }
 
-const onMac = (row) => row.mac === "custom";
-const macModules = (domain) => Object.entries(domain.modules).filter(([, entry]) => [entry.functions, constantsOf(entry), entry.events].some((rows) => Object.values(rows).some(onMac)));
-
-const swiftEffects = (row) => `${row.swiftAsync ? " async" : ""}${row.throws ? " throws" : ""}`;
-const swiftResultOf = (row) => (row.promise ? "Void" : swiftTypeOf(row.result, row.swiftResult));
-
-function swiftRequirement(fn, row) {
-  const params = [...row.args.map(parameterOf).map(({ name, type, swift }) => `_ ${name}: ${swiftTypeOf(type, swift)}`), ...(row.promise ? ["_ promise: Promise"] : [])];
-  const result = swiftResultOf(row);
-  return `  ${row.instance ? "" : "static "}func ${swiftName(fn)}(${params.join(", ")})${swiftEffects(row)}${result === "Void" ? "" : ` -> ${result}`}`;
-}
-
-function swiftDefinition(fn, row) {
-  const params = [...row.args.map(parameterOf).map(({ name, type, swift }) => `${name}: ${swiftTypeOf(type, swift)}`), ...(row.promise ? ["promise: Promise"] : [])];
-  const result = swiftResultOf(row);
-  const forwarded = [...row.args.map((arg) => parameterOf(arg).name), ...(row.promise ? ["promise"] : [])].join(", ");
-  const owner = row.instance === "weak" ? "self?" : row.instance === "strong" ? "self" : "Self";
-  const effects = `${row.throws ? "try " : ""}${row.swiftAsync ? "await " : ""}`;
-  const call = row.instance === "weak" && row.promise
-    ? `if let self { ${effects}self.${swiftName(fn)}(${forwarded}) } else { promise.resolve(nil) }`
-    : row.fallback !== undefined
-      ? `guard let self else { return ${row.fallback} }; return ${effects}self.${swiftName(fn)}(${forwarded})`
-      : `${effects}${owner}.${swiftName(fn)}(${forwarded})`;
-  const closure = `{ ${row.instance === "weak" ? "[weak self] " : ""}(${params.join(", ")})${swiftEffects(row)}${result === "Void" ? "" : ` -> ${result}`} in ${call} }`;
-  return [
-    `  ${row.instance ? "" : "static "}var ${fn}Function: AnyDefinition {`,
-    `    ${row.async ? "AsyncFunction" : "Function"}("${fn}") ${closure}${row.queue === undefined ? "" : `.runOnQueue(${MODULE_QUEUES[row.queue]})`}`,
-    "  }",
-  ];
-}
-
-function debugGuarded(rows, render, separate) {
-  const lines = [];
-  let open = false;
-  for (const row of rows) {
-    const debug = row[1].debug === true;
-    if (debug !== open) {
-      if (open) lines.push("  #endif");
-      if (separate) lines.push("");
-      if (debug) lines.push("  #if DEBUG");
-      open = debug;
-    } else if (separate) lines.push("");
-    lines.push(...render(row));
-  }
-  if (open) lines.push("  #endif");
-  return lines;
-}
-
-function moduleSwift(domain) {
-  const lines = ["import ExpoModulesCore"];
-  for (const [module, entry] of macModules(domain)) {
-    const protocol = nativeTypeOf(module);
-    const functions = Object.entries(entry.functions).filter(([, row]) => onMac(row));
-    const constants = Object.entries(constantsOf(entry)).filter(([, row]) => onMac(row));
-    const events = Object.keys(entry.events).filter((event) => onMac(entry.events[event]));
-    const moduleQueued = functions.filter(([, row]) => row.queue === "module");
-    const queueRequirement = moduleQueued.length === 0
-      ? []
-      : moduleQueued.some(([, row]) => row.debug !== true)
-        ? ["  static var queue: DispatchQueue { get }"]
-        : ["  #if DEBUG", "  static var queue: DispatchQueue { get }", "  #endif"];
-    const requirements = [
-      ...queueRequirement,
-      ...constants.map(([constant, row]) => `  static var ${swiftName(constant)}: ${swiftTypeOf(row.type, row.swift)} { get }`),
-      ...debugGuarded(functions, ([fn, row]) => [swiftRequirement(fn, row)], false),
-    ];
-    lines.push("", requirements.length ? `protocol ${protocol} {` : `protocol ${protocol} {}`);
-    if (requirements.length) lines.push(...requirements, "}");
-    lines.push("", `extension ${protocol} {`, `  static var moduleName: String { "${module}" }`);
-    if (events.length) lines.push("", "  static var eventsDefinition: AnyDefinition {", `    Events(${events.map((event) => `"${event}"`).join(", ")})`, "  }");
-    for (const [constant, row] of constants) {
-      const type = swiftTypeOf(row.type, row.swift);
-      lines.push("", `  static var ${constant}Constant: AnyDefinition {`, `    Constant("${constant}") { () -> ${type} in Self.${swiftName(constant)} }`, "  }");
-    }
-    lines.push(...debugGuarded(functions.filter(([, row]) => !row.instance), ([fn, row]) => swiftDefinition(fn, row), true));
-    lines.push("}");
-    const instanceFunctions = functions.filter(([, row]) => row.instance);
-    if (events.length || instanceFunctions.length) {
-      lines.push("", `extension ${protocol} where Self: Module {`);
-      lines.push(...events.map((event) => `  func ${eventSender(event)}(_ payload: [String: Any?]) { sendEvent("${event}", payload) }`));
-      lines.push(...debugGuarded(instanceFunctions, ([fn, row]) => swiftDefinition(fn, row), true).slice(events.length ? 0 : 1));
-      lines.push("}");
-    }
-  }
-  return `${lines.join("\n")}\n`;
-}
-
-const moduleSwiftPath = (name, domain) => (macModules(domain).length ? modulePaths(name, domain.package).swift : null);
-
 const moduleBindings = (row) => Object.fromEntries(HOSTS.map((host) => [host, row[host]]));
 
 function moduleManifest(name, domain) {
@@ -511,9 +362,8 @@ function moduleManifest(name, domain) {
       events: Object.fromEntries(Object.entries(entry.events).map(([event, row]) => [event, moduleBindings(row)])),
     };
   }
-  const swift = moduleSwiftPath(name, domain);
-  const sha256 = { types: digest(moduleTypescript(name, domain)), ...(swift === null ? {} : { swift: digest(moduleSwift(domain)) }) };
-  return { kind: domain.kind, package: domain.package, types: modulePaths(name, domain.package).types, swift, sha256, modules };
+  const sha256 = { types: digest(moduleTypescript(name, domain)) };
+  return { kind: domain.kind, package: domain.package, types: modulePaths(name, domain.package).types, sha256, modules };
 }
 
 function manifest(domains, moduleDomains) {
@@ -536,7 +386,6 @@ function manifest(domains, moduleDomains) {
     out.domains[name] = {
       kind: domain.kind,
       types: `${GENERATED_TS}${name}.ts`,
-      swift: swiftPath(name, domain),
       calls,
       events,
     };
@@ -620,13 +469,10 @@ export function outputs(domains, moduleDomains = {}, desktopHost = null) {
   for (const name of Object.keys(domains)) {
     const domain = domains[name];
     files.set(`${GENERATED_TS}${name}.ts`, typescript(name, domain));
-    files.set(swiftPath(name, domain), servedByEngine(domain) ? swiftModule(name, domain) : swiftCalls(name, domain));
   }
   for (const name of Object.keys(moduleDomains)) {
     const domain = moduleDomains[name];
     files.set(modulePaths(name, domain.package).types, moduleTypescript(name, domain));
-    const swift = moduleSwiftPath(name, domain);
-    if (swift !== null) files.set(swift, moduleSwift(domain));
   }
   files.set(DESKTOP_ROUTES, routesHeader(domains, desktopHost?.routeOrder ?? []));
   if (desktopHost !== null) files.set(BOOTSTRAP, spliceDeadlines(readFileSync(ROOT + BOOTSTRAP, "utf8"), desktopDeadlines(domains, moduleDomains, desktopHost)));
@@ -668,7 +514,7 @@ function previouslyGenerated() {
   for (const [name, entry] of Object.entries(previous.modules ?? {})) {
     if (!NAME.test(name) || !isRecord(entry) || entry.kind !== "module" || typeof entry.package !== "string" || !PACKAGE.test(entry.package)) continue;
     const paths = modulePaths(name, entry.package);
-    for (const key of ["types", "swift"]) {
+    for (const key of ["types"]) {
       if (entry[key] !== paths[key] || !existsSync(ROOT + paths[key])) continue;
       if (isRecord(entry.sha256) && entry.sha256[key] === digest(readFileSync(ROOT + paths[key], "utf8"))) owned.push(paths[key]);
     }
@@ -678,11 +524,6 @@ function previouslyGenerated() {
     if (domain === null) continue;
     const types = `${GENERATED_TS}${name}.ts`;
     if (entry.types === types && existsSync(ROOT + types)) owned.push(types);
-    const swift = swiftPath(name, domain);
-    if (entry.swift === swift && existsSync(ROOT + swift)) {
-      const expected = servedByEngine(domain) ? swiftModule(name, domain) : swiftCalls(name, domain);
-      if (readFileSync(ROOT + swift, "utf8") === expected) owned.push(swift);
-    }
   }
   return owned;
 }

@@ -17,6 +17,8 @@ ac_cli_owned_tabs.cc
 ac_cli_owned_tabs.h
 ac_cli_page_signals.cc
 ac_cli_page_signals.h
+ac_cli_token_grants.cc
+ac_cli_token_grants.h
 ac_cli_token_policy.cc
 ac_cli_token_policy.h
 ac_cli_token_policy_events.cc
@@ -31,12 +33,14 @@ ac_extension_actions.cc
 ac_extension_sites.cc
 ac_extension_sites_internal.h
 ac_extensions.cc
+ac_extensions_install_crx.cc
 ac_extensions_load_health.cc
 ac_extensions_sync.cc
 ac_extensions_sync_apply.cc
 ac_extensions_sync_approval.cc
 ac_extensions_sync_installers.cc
 ac_extensions_sync_internal.h
+ac_favicon_touch_throttle.h
 ac_favicons.cc
 ac_history.cc
 ac_memory.cc
@@ -55,7 +59,9 @@ ac_search_engines.cc
 ac_search_suggest.cc
 ac_sensitive_args.cc
 ac_sensitive_args.h
+ac_site_data_clear.cc
 ac_site_settings.cc
+ac_storage_clears.h
 ac_tab_restore.cc
 ac_tab_restore.h
 ac_tab_restore_history.cc

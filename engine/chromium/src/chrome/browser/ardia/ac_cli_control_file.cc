@@ -2,6 +2,11 @@
 
 #include "chrome/browser/ardia/ac_cli_control_file.h"
 
+#include "content/public/browser/devtools_socket_factory.h"
+#include "net/base/net_errors.h"
+#include "net/log/net_log_source.h"
+#include "net/socket/tcp_server_socket.h"
+
 #include <errno.h>
 #include <fcntl.h>
 #include <string.h>
@@ -316,6 +321,34 @@ void DeleteControlFile(const base::FilePath& path) {
       errno != ENOENT && errno != EISDIR && errno != EPERM) {
     PLOG(ERROR) << "[ardia] can't delete " << path;
   }
+}
+
+namespace {
+
+constexpr int kLoopbackBacklog = 10;
+
+class LoopbackSocketFactory : public content::DevToolsSocketFactory {
+ public:
+  std::unique_ptr<net::ServerSocket> CreateForHttpServer() override {
+    auto socket =
+        std::make_unique<net::TCPServerSocket>(nullptr, net::NetLogSource());
+    if (socket->ListenWithAddressAndPort("127.0.0.1", 0, kLoopbackBacklog) !=
+        net::OK) {
+      return nullptr;
+    }
+    return socket;
+  }
+
+  std::unique_ptr<net::ServerSocket> CreateForTethering(
+      std::string* name) override {
+    return nullptr;
+  }
+};
+
+}
+
+std::unique_ptr<content::DevToolsSocketFactory> MakeLoopbackSocketFactory() {
+  return std::make_unique<LoopbackSocketFactory>();
 }
 
 }

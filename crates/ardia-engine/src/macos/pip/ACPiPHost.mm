@@ -50,6 +50,16 @@ void WatchSight();
 
 extern "C" bool ardia_pip_user_in_another_app(void) { return !NSApp.isActive || ardia_pip::ActiveOnlyForPictureInPicture(); }
 
+extern "C" bool ardia_pip_is_video_window(void *_Nullable window) {
+  return window && [ArdiaPiPController forWindow:(__bridge NSWindow *)window] != nil;
+}
+
+extern "C" bool ardia_pip_window_is_key(void) {
+  return NSApp.isActive && ardia_pip_is_video_window((__bridge void *)NSApp.keyWindow);
+}
+
+extern "C" bool ardia_pip_consume_activation(void) { return ardia_pip::ConsumeBackToTabActivation(); }
+
 extern "C" void ardia_bridge_set_consent_epoch(const char *epoch) {
   NSString *copied = epoch ? [NSString stringWithUTF8String:epoch] ?: @"" : @"";
   os_unfair_lock_lock(&gConsentEpochLock);

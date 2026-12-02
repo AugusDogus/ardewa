@@ -3,11 +3,13 @@
 #include <algorithm>
 #include <utility>
 
+#include "ardia/core/ac_engine_counts.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
 #include "base/memory/weak_ptr.h"
 #include "base/no_destructor.h"
 #include "base/timer/timer.h"
+#include "chrome/browser/ardia/ac_cli_visible_tabs.h"
 #include "components/download/public/common/download_item.h"
 #include "components/performance_manager/public/graph/page_node.h"
 #include "content/public/browser/browser_context.h"
@@ -19,10 +21,10 @@
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/web_contents_user_data.h"
 #include "third_party/blink/public/mojom/frame/sudden_termination_disabler_type.mojom-shared.h"
-#include "ui/gfx/geometry/size.h"
 
 namespace performance_manager::policies {
 extern bool (*g_ardia_keeps_page)(const PageNode* page_node);
+extern bool (*g_ardia_memory_saver_keeps_page)(const PageNode* page_node);
 }
 
 namespace ardiacore {
@@ -41,10 +43,6 @@ class PostedDocument : public content::DocumentUserData<PostedDocument> {
 
 DOCUMENT_USER_DATA_KEY_IMPL(PostedDocument);
 
-constexpr bool kLiveStaysHidden = false;
-constexpr bool kLiveStaysAwake = false;
-constexpr bool kLiveIsActivity = false;
-
 class CliHeldTab : public content::WebContentsUserData<CliHeldTab> {
  public:
   base::TimeTicks until;
@@ -56,8 +54,7 @@ class CliHeldTab : public content::WebContentsUserData<CliHeldTab> {
       return;
     }
     if (!capture_) {
-      capture_ = GetWebContents().IncrementCapturerCount(
-          gfx::Size(), kLiveStaysHidden, kLiveStaysAwake, kLiveIsActivity);
+      capture_ = ardia::KeepTabVisible(&GetWebContents());
     }
     expiry_.Start(FROM_HERE, lasts,
                   base::BindOnce(&CliHeldTab::EndLive, base::Unretained(this)));
@@ -142,6 +139,14 @@ bool PageVetoed(const performance_manager::PageNode* page) {
   return !DiscardVetoesFor(contents.get()).empty();
 }
 
+bool MemorySaverKeepsPage(const performance_manager::PageNode* page) {
+  if (!PageVetoed(page)) {
+    return false;
+  }
+  CountForApp(EngineCount::kMemorySaverKeptPageRearm);
+  return true;
+}
+
 }
 
 std::vector<DiscardVeto> DiscardVetoesFor(content::WebContents* contents) {
@@ -220,6 +225,8 @@ void NotePostedDocument(content::NavigationHandle* handle) {
 
 void InstallDiscardVeto() {
   performance_manager::policies::g_ardia_keeps_page = &PageVetoed;
+  performance_manager::policies::g_ardia_memory_saver_keeps_page =
+      &MemorySaverKeepsPage;
 }
 
 ScopedDiscardVetoBypass::ScopedDiscardVetoBypass() : was_bypassed_(g_bypassed) {

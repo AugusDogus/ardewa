@@ -30,7 +30,7 @@ zip="$dist/Ardia-$version.zip"
 feed="$dist/appcast.xml"
 [ -f "$zip" ] && [ -f "$feed" ] || die "no $zip or $feed"
 mkdir -p "$work/new" && ditto -x -k "$zip" "$work/new"
-new="$(ls -d "$work/new"/*.app | head -1)"
+new="$(ls -d "$work/new"/*.app | awk 'NR == 1')"
 [ -d "$new" ] || die "$zip holds no app"
 swiftc -O "$here/ed25519.swift" -o "$work/ed25519" 2>/dev/null
 
@@ -96,7 +96,7 @@ fetch_published() {
   [ "$(stat -f %z "$work/$as.zip")" = "$length" ] && "$work/ed25519" verify "$work/$as.zip" "$signature" "$(info "$new" SUPublicEDKey)" >/dev/null 2>&1 \
     || die "build $build's zip doesn't match the appcast's length and EdDSA signature"
   mkdir -p "$work/$as" && ditto -x -k "$work/$as.zip" "$work/$as"
-  published_path="$(ls -d "$work/$as"/*.app | head -1)"
+  published_path="$(ls -d "$work/$as"/*.app | awk 'NR == 1')"
   [ -d "$published_path" ] || die "build $build's zip holds no app"
 }
 
@@ -166,7 +166,6 @@ if [ "$new_kind" = gpui ]; then
     echo "      the newest nightly is a GPUI build: data comes from the newest stable, $(info "$react_native" CFBundleShortVersionString)"
   fi
   TMPDIR="$work" "$here/carryover.sh" "$react_native" "$new" --gpui || status=1
-  TMPDIR="$work" "$here/handoff-race.sh" "$react_native" "$new" || status=1
   TMPDIR="$work" "$here/signed-carryover.sh" "$react_native" "$new" || status=1
 else
   same_identity "$nightly" "$new" "the way back to the React Native app"

@@ -1,3 +1,4 @@
+import { withSidebarMove } from "./sidebarOrderEdits";
 import type { BrowserState } from "../browser/store";
 import { autoGroupName } from "../groups/groupNames";
 import { ancestorIds, canNest, commonGroup, innermostGroupOf, insertAll, leaveGroups, nestGroups, orderSections, placeBlock, placeGroups, reparent, syncGroupOrder, withParent } from "../groups/groups";
@@ -163,5 +164,5 @@ export function movingGroupHere(s: BrowserState, groupId: string, p: GroupPlacem
   } else at = rest.length;
   insertAll(rest, at, g.tabIds);
   const window = { ...w, tabIds: orderSections(placeGroups(rest, groups, w.id), s.tabs, groups) };
-  return { groups: syncGroupOrder(groups, window), windows: { ...s.windows, [w.id]: window }, pinChoices };
+  return { ...withSidebarMove(s, w.tabIds, window.tabIds, g.tabIds), groups: syncGroupOrder(groups, window), windows: { ...s.windows, [w.id]: window }, pinChoices };
 }

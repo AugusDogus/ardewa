@@ -1,7 +1,9 @@
-use super::pin_mirror::{GroupSpec, Item, Section, section_of, union};
+use super::pin_mirror::{
+    GroupSpec, Item, Section, TileReentry, is_top_app_item, section_of, tiles_sig, top_app_items,
+    union, with_tile_changes,
+};
 use super::*;
 use crate::closed::{ParkedPins, ParkedTab};
-use crate::pin_share::is_top_app;
 
 #[derive(Clone)]
 struct Member {
@@ -44,22 +46,6 @@ pub(crate) fn circles_key(s: &BrowserState) -> String {
     let mut keys: Vec<String> = top_app_circles(s).iter().map(|c| circle_key(c)).collect();
     keys.sort();
     keys.join("|")
-}
-
-fn top_app_items(x: &Section) -> Vec<Item> {
-    x.items
-        .iter()
-        .filter(|i| i.group.is_none() && is_top_app(&i.tab))
-        .cloned()
-        .collect()
-}
-
-fn tiles_sig(items: &[Item]) -> String {
-    items
-        .iter()
-        .map(|i| super::pin_mirror::tile_sig(&i.tab))
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 fn top_app_sig(x: &Section) -> String {
@@ -135,138 +121,6 @@ fn shown_anywhere(s: &BrowserState, profile: &ProfileId) -> bool {
     s.windows
         .values()
         .any(|w| w.kind == WindowKind::Main && profiles_of(s, w).contains(profile))
-}
-
-const EDITABLE: usize = 6;
-
-fn editable(t: &Tab) -> [String; EDITABLE] {
-    [
-        t.pinned_url.clone().unwrap_or_default(),
-        t.custom_title.clone().unwrap_or_default(),
-        t.custom_icon.clone().unwrap_or_default(),
-        t.tile_letters.clone().unwrap_or_default(),
-        format!("{:?}", t.pin),
-        format!("{:?}", t.reopen_at_pinned_url),
-    ]
-}
-
-fn with_edits(target: &Tab, was: &Tab, now: &Tab) -> Option<Tab> {
-    let before = editable(was);
-    let after = editable(now);
-    if before == after {
-        return None;
-    }
-    let mut out = target.clone();
-    if before[0] != after[0] {
-        out.pinned_url = now.pinned_url.clone();
-    }
-    if before[1] != after[1] {
-        out.custom_title = now.custom_title.clone();
-    }
-    if before[2] != after[2] {
-        out.custom_icon = now.custom_icon.clone();
-    }
-    if before[3] != after[3] {
-        out.tile_letters = now.tile_letters.clone();
-    }
-    if before[4] != after[4] {
-        out.pin = now.pin.clone();
-    }
-    if before[5] != after[5] {
-        out.reopen_at_pinned_url = now.reopen_at_pinned_url;
-    }
-    Some(out)
-}
-
-pub(crate) fn with_change(
-    target: &[Item],
-    before: &[Item],
-    after: &[Item],
-    blocked: &HashSet<String>,
-) -> Vec<Item> {
-    let key = |i: &Item| i.tab.pin_key().to_owned();
-    let before_of: IndexMap<String, &Item> = before.iter().map(|i| (key(i), i)).collect();
-    let after_keys: HashSet<String> = after.iter().map(key).collect();
-    let held: HashSet<String> = target.iter().map(key).collect();
-    let reentering: HashSet<String> = after
-        .iter()
-        .map(key)
-        .filter(|k| !before_of.contains_key(k) && held.contains(k) && !blocked.contains(k))
-        .collect();
-    let mut out: Vec<Item> = target
-        .iter()
-        .filter(|i| after_keys.contains(&key(i)) || !before_of.contains_key(&key(i)))
-        .map(|i| {
-            let k = key(i);
-            let Some(now) = after.iter().find(|a| key(a) == k) else {
-                return i.clone();
-            };
-            if blocked.contains(&k) {
-                return i.clone();
-            }
-            if reentering.contains(&k) {
-                let mut tab = (*i.tab).clone();
-                tab.pin = now.tab.pin.clone();
-                return Item {
-                    tab: Arc::new(tab),
-                    group: i.group.clone(),
-                };
-            }
-            let Some(was) = before_of.get(&k) else {
-                return i.clone();
-            };
-            match with_edits(&i.tab, &was.tab, &now.tab) {
-                Some(tab) => Item {
-                    tab: Arc::new(tab),
-                    group: i.group.clone(),
-                },
-                None => i.clone(),
-            }
-        })
-        .collect();
-    let shared = |keys: Vec<String>| -> Vec<String> {
-        keys.into_iter()
-            .filter(|k| {
-                (before_of.contains_key(k) && after_keys.contains(k)) || reentering.contains(k)
-            })
-            .collect()
-    };
-    let source_order = shared(after.iter().map(key).collect());
-    if !reentering.is_empty() || shared(before.iter().map(key).collect()) != source_order {
-        let in_out: HashSet<String> = out.iter().map(key).collect();
-        let order: Vec<String> = source_order
-            .into_iter()
-            .filter(|k| in_out.contains(k))
-            .collect();
-        let by_key: IndexMap<String, Item> = out.iter().map(|i| (key(i), i.clone())).collect();
-        let mut n = 0;
-        for slot in out.iter_mut() {
-            if !order.contains(&key(slot)) {
-                continue;
-            }
-            if let Some(item) = order.get(n).and_then(|k| by_key.get(k)) {
-                *slot = item.clone();
-            }
-            n += 1;
-        }
-    }
-    for (n, item) in after.iter().enumerate() {
-        let k = key(item);
-        if before_of.contains_key(&k) || blocked.contains(&k) || out.iter().any(|i| key(i) == k) {
-            continue;
-        }
-        let mut anchor: Option<usize> = None;
-        for m in (0..n).rev() {
-            let earlier = key(&after[m]);
-            if let Some(at) = out.iter().position(|i| key(i) == earlier) {
-                anchor = Some(at);
-                break;
-            }
-        }
-        let place = anchor.map_or(0, |a| a + 1);
-        out.insert(place, item.clone());
-    }
-    out
 }
 
 fn parked_entries(old: &[ParkedTab], tiles: &[Item], profile: &ProfileId) -> Vec<ParkedTab> {
@@ -350,7 +204,7 @@ impl Tx<'_> {
         }
     }
 
-    pub(crate) fn mirror_top_apps(&mut self, prev: &BrowserState) {
+    pub(crate) fn mirror_top_apps(&mut self, prev: &BrowserState, authored: &BrowserState) {
         let key = circles_key(self.s);
         let merged_before = self.s.persisted.top_apps_merged.clone();
         let recorded = key != merged_before;
@@ -387,8 +241,10 @@ impl Tx<'_> {
         }
         let mut tally = MirrorTally::default();
         let mut order: Vec<WindowId> = Vec::new();
+        let mut seen_windows: std::collections::HashSet<&WindowId> =
+            std::collections::HashSet::new();
         for id in self.s.focus_order.iter().chain(self.s.window_order.iter()) {
-            if !order.contains(id) && regular(self.s.windows.get(id)).is_some() {
+            if regular(self.s.windows.get(id)).is_some() && seen_windows.insert(id) {
                 order.push(id.clone());
             }
         }
@@ -440,45 +296,47 @@ impl Tx<'_> {
             if sigs.iter().all(|s| *s == sigs[0]) {
                 continue;
             }
-            let section_before = |m: &Member| -> Section {
-                match m.window.as_ref().and_then(|w| regular(prev.windows.get(w))) {
-                    Some(before) if profiles_of(prev, before).contains(&m.profile) => {
-                        section_of(prev, before, &m.profile)
+            let previous: Vec<Option<Section>> = members
+                .iter()
+                .map(|member| {
+                    if let Some(win) = member
+                        .window
+                        .as_ref()
+                        .and_then(|w| regular(prev.windows.get(w)))
+                        .filter(|w| profiles_of(prev, w).contains(&member.profile))
+                    {
+                        return Some(section_of(prev, win, &member.profile));
                     }
-                    _ => parked_section(prev, &m.profile),
-                }
-            };
-            let was_parked = |p: &ProfileId| -> Option<String> {
-                (!had_place(p) && prev.persisted.parked_pins.contains_key(p))
-                    .then(|| top_app_sig(&parked_section(prev, p)))
-            };
-            let was = |m: &Member| -> Option<String> {
-                match &m.window {
-                    None => (!had_place(&m.profile)
-                        && prev.persisted.parked_pins.contains_key(&m.profile))
-                    .then(|| top_app_sig(&parked_section(prev, &m.profile))),
-                    Some(w) => match regular(prev.windows.get(w)) {
-                        Some(before) if profiles_of(prev, before).contains(&m.profile) => {
-                            Some(top_app_sig(&section_of(prev, before, &m.profile)))
-                        }
-                        _ => was_parked(&m.profile),
-                    },
-                }
-            };
-            let source: Option<usize> = if turned_on {
-                None
-            } else {
-                members
-                    .iter()
-                    .enumerate()
-                    .position(|(i, m)| was(m).is_some_and(|b| b != sigs[i]))
-            };
-            let old: Vec<usize> = members
+                    (!had_place(&member.profile)
+                        && prev.persisted.parked_pins.contains_key(&member.profile))
+                    .then(|| parked_section(prev, &member.profile))
+                })
+                .collect();
+            let old: Vec<_> = previous
                 .iter()
                 .enumerate()
-                .filter(|(_, m)| was(m).is_some())
-                .map(|(i, _)| i)
+                .filter_map(|(i, section)| section.as_ref().map(|_| i))
                 .collect();
+            let mut edits = old.iter().copied().filter_map(|i| {
+                let before = top_app_items(previous[i].as_ref()?);
+                let after = top_app_items(&section_now(authored, &members[i]));
+                (tiles_sig(&before) != tiles_sig(&after)).then_some((i, before, after))
+            });
+            let edit = if turned_on {
+                None
+            } else {
+                edits
+                    .clone()
+                    .find(|(_, before, after)| {
+                        let present: HashSet<_> =
+                            after.iter().map(|item| item.tab.pin_key()).collect();
+                        before
+                            .iter()
+                            .any(|item| !present.contains(item.tab.pin_key()))
+                    })
+                    .or_else(|| edits.next())
+            };
+            let source = edit.as_ref().map(|(i, _, _)| *i);
             let receives =
                 |i: usize| source.is_some() || turned_on || (!old.is_empty() && !old.contains(&i));
             let merged_items: Vec<Item> = if source.is_some() {
@@ -501,13 +359,6 @@ impl Tx<'_> {
                     .collect();
                 top_app_items(&union(&parts, true))
             };
-            let (before_items, after_items) = match source {
-                Some(src) => (
-                    top_app_items(&section_before(&members[src])),
-                    top_app_items(&sections[src]),
-                ),
-                None => (Vec::new(), Vec::new()),
-            };
             for (i, member) in members.iter().enumerate() {
                 if Some(i) == source || !receives(i) {
                     continue;
@@ -515,7 +366,7 @@ impl Tx<'_> {
                 let mut blocked: HashSet<String> = sections[i]
                     .items
                     .iter()
-                    .filter(|x| x.group.is_some() || !is_top_app(&x.tab))
+                    .filter(|x| !is_top_app_item(x))
                     .map(|x| x.tab.pin_key().to_owned())
                     .collect();
                 if member.window.is_none()
@@ -526,8 +377,8 @@ impl Tx<'_> {
                     }
                 }
                 let own = top_app_items(&sections[i]);
-                let tiles: Vec<Item> = if source.is_some() {
-                    with_change(&own, &before_items, &after_items, &blocked)
+                let tiles: Vec<Item> = if let Some((_, before, after)) = &edit {
+                    with_tile_changes(&own, before, after, &blocked, TileReentry::KeepDetails)
                 } else {
                     merged_items
                         .iter()
@@ -551,7 +402,7 @@ impl Tx<'_> {
                 let items: Vec<Item> = section
                     .items
                     .iter()
-                    .filter(|x| x.group.is_some() || !is_top_app(&x.tab))
+                    .filter(|x| !is_top_app_item(x))
                     .cloned()
                     .chain(tiles.into_iter().map(|t| Item {
                         tab: Arc::new(Tab {

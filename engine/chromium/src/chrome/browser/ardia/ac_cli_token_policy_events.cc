@@ -8,11 +8,20 @@
 
 #include "base/json/json_reader.h"
 #include "base/json/json_writer.h"
+#include "base/no_destructor.h"
+#include "base/scoped_multi_source_observation.h"
+#include "base/scoped_observation.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/string_util.h"
 #include "base/values.h"
 #include "chrome/browser/ardia/ac_cli_owned_tabs.h"
+#include "chrome/browser/ardia/ac_cli_token_policy.h"
 #include "chrome/browser/ardia/ac_cli_token_policy_internal.h"
+#include "chrome/browser/browser_process.h"
+#include "chrome/browser/profiles/profile.h"
+#include "chrome/browser/profiles/profile_manager.h"
+#include "chrome/browser/profiles/profile_manager_observer.h"
+#include "chrome/browser/profiles/profile_observer.h"
 
 namespace ardia {
 namespace cli_token_policy_internal {
@@ -63,9 +72,115 @@ std::optional<base::DictValue> ParseObject(const std::string& message) {
   return std::move(parsed->GetDict());
 }
 
+void CloseTracingClients() {
+  std::vector<TokenClient*> closing;
+  for (const auto& [client, token_client] : Registry()) {
+    if (token_client->tracing_active() && !token_client->closed()) {
+      closing.push_back(token_client);
+    }
+  }
+  for (TokenClient* token_client : closing) {
+    token_client->Close();
+  }
+}
+
+class PrivateProfileWatcher : public ProfileManagerObserver,
+                              public ProfileObserver {
+ public:
+  static PrivateProfileWatcher& Get() {
+    static base::NoDestructor<PrivateProfileWatcher> watcher;
+    return *watcher;
+  }
+
+  PrivateProfileWatcher() {
+    ProfileManager* manager =
+        g_browser_process ? g_browser_process->profile_manager() : nullptr;
+    if (!manager) {
+      return;
+    }
+    manager_observation_.Observe(manager);
+    for (Profile* profile : manager->GetLoadedProfiles()) {
+      Watch(profile);
+    }
+  }
+
+  uint64_t epoch() const { return epoch_; }
+
+  void OnProfileAdded(Profile* profile) override {
+    Watch(profile);
+    if (profile && profile->IsOffTheRecord()) {
+      NotePrivateProfile();
+    }
+  }
+
+  void OnProfileManagerDestroying() override {
+    profile_observations_.RemoveAllObservations();
+    manager_observation_.Reset();
+  }
+
+  void OnOffTheRecordProfileCreated(Profile* off_the_record) override {
+    NotePrivateProfile();
+  }
+
+  void OnProfileWillBeDestroyed(Profile* profile) override {
+    if (profile_observations_.IsObservingSource(profile)) {
+      profile_observations_.RemoveObservation(profile);
+    }
+  }
+
+ private:
+  void Watch(Profile* profile) {
+    if (!profile || profile->IsOffTheRecord() ||
+        profile_observations_.IsObservingSource(profile)) {
+      return;
+    }
+    profile_observations_.AddObservation(profile);
+    if (profile->HasAnyOffTheRecordProfile()) {
+      NotePrivateProfile();
+    }
+  }
+
+  void NotePrivateProfile() {
+    ++epoch_;
+    CloseTracingClients();
+  }
+
+  base::ScopedObservation<ProfileManager, ProfileManagerObserver>
+      manager_observation_{this};
+  base::ScopedMultiSourceObservation<Profile, ProfileObserver>
+      profile_observations_{this};
+  uint64_t epoch_ = 0;
+};
+
+}
+
+bool AnyPrivateProfile() {
+  ProfileManager* profiles =
+      g_browser_process ? g_browser_process->profile_manager() : nullptr;
+  if (!profiles) {
+    return true;
+  }
+  for (Profile* profile : profiles->GetLoadedProfiles()) {
+    if (profile->HasAnyOffTheRecordProfile()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+uint64_t PrivateProfileEpoch() {
+  return PrivateProfileWatcher::Get().epoch();
 }
 
 bool TokenClient::FilterEvent(std::string& message) {
+  if (!CheckLive()) {
+    return false;
+  }
+  if (tracing_active() &&
+      (AnyPrivateProfile() || PrivateProfileEpoch() != trace_start_epoch_)) {
+    Close();
+    return false;
+  }
   std::string_view view(message);
   constexpr std::string_view kEvent = R"({"method":")";
   if (view.starts_with(kEvent)) {
@@ -73,8 +188,24 @@ bool TokenClient::FilterEvent(std::string& message) {
     if (end == std::string_view::npos) {
       return true;
     }
-    const std::string_view method =
-        view.substr(kEvent.size(), end - kEvent.size());
+    const std::string method(view.substr(kEvent.size(), end - kEvent.size()));
+    if (method == "Target.receivedMessageFromTarget") {
+      ++RefusedTotal();
+      return false;
+    }
+    if ((method == "Browser.downloadWillBegin" ||
+         method == "Browser.downloadProgress" ||
+         method.starts_with("Tracing.")) &&
+        AnyPrivateProfile()) {
+      ++RefusedTotal();
+      return false;
+    }
+    if (method == "Tracing.tracingComplete") {
+      tracing_confirmed_ = false;
+    }
+    if (!FilterTargetEvent(method, message)) {
+      return false;
+    }
     if (method == "Target.attachedToTarget" ||
         method == "Target.detachedFromTarget" ||
         method == "Target.targetDestroyed") {
@@ -114,12 +245,118 @@ bool TokenClient::FilterEvent(std::string& message) {
   return FilterResponse(*id, method, message);
 }
 
+bool TokenClient::Withhold(const std::string& session,
+                           const std::string& target_id) {
+  auto key = std::make_pair(session, target_id);
+  if (withheld_.contains(key)) {
+    return true;
+  }
+  if (withheld_.size() >= kMaxWithheld) {
+    wedged_ = true;
+    Close();
+    return false;
+  }
+  withheld_.insert(std::move(key));
+  return true;
+}
+
+bool TokenClient::FilterTargetEvent(std::string_view method,
+                                    std::string& message) {
+  const bool described = method == "Target.targetCreated" ||
+                         method == "Target.targetInfoChanged" ||
+                         method == "Target.attachedToTarget";
+  const bool ending = method == "Target.targetDestroyed" ||
+                      method == "Target.targetCrashed";
+  if (!described && !ending) {
+    return true;
+  }
+  std::optional<base::DictValue> event = ParseObject(message);
+  base::DictValue* params = event ? event->FindDict("params") : nullptr;
+  if (!params) {
+    return !described;
+  }
+  const std::string* event_session = event->FindString("sessionId");
+  const std::string session = event_session ? *event_session : std::string();
+  if (ending) {
+    const std::string* target_id = params->FindString("targetId");
+    if (!target_id) {
+      return true;
+    }
+    const auto key = std::make_pair(session, *target_id);
+    const bool was_withheld = withheld_.contains(key);
+    if (was_withheld && method == "Target.targetDestroyed") {
+      withheld_.erase(key);
+    }
+    return !was_withheld;
+  }
+  const base::DictValue* info = params->FindDict("targetInfo");
+  const std::string* found = info ? info->FindString("targetId") : nullptr;
+  if (!found) {
+    ++RefusedTotal();
+    return false;
+  }
+  const std::string target_id = *found;
+  const bool refused = TargetIdRefused(&target_id);
+  const auto key = std::make_pair(session, target_id);
+  const bool was_withheld = withheld_.contains(key);
+  if (method == "Target.attachedToTarget") {
+    if (refused) {
+      ++RefusedTotal();
+    }
+    return !refused;
+  }
+  if (refused) {
+    ++RefusedTotal();
+    if (!Withhold(session, target_id)) {
+      return false;
+    }
+    if (method != "Target.targetInfoChanged" || was_withheld) {
+      return false;
+    }
+    base::DictValue gone;
+    gone.Set("targetId", target_id);
+    base::DictValue rewritten;
+    rewritten.Set("method", "Target.targetDestroyed");
+    rewritten.Set("params", std::move(gone));
+    if (event_session) {
+      rewritten.Set("sessionId", *event_session);
+    }
+    std::optional<std::string> text = base::WriteJson(rewritten);
+    if (!text) {
+      return false;
+    }
+    message = std::move(*text);
+    return true;
+  }
+  if (was_withheld) {
+    withheld_.erase(key);
+    if (method == "Target.targetInfoChanged") {
+      event->Set("method", "Target.targetCreated");
+      std::optional<std::string> text = base::WriteJson(*event);
+      if (!text) {
+        return false;
+      }
+      message = std::move(*text);
+    }
+  }
+  return true;
+}
+
 void TokenClient::ForgetSession(const std::string& session) {
   std::erase_if(outstanding_, [&](const auto& entry) {
-    return entry.first.first == session;
+    if (entry.first.first != session) {
+      return false;
+    }
+    if (entry.second == "Tracing.start" && tracing_starts_pending_ > 0) {
+      --tracing_starts_pending_;
+    }
+    return true;
   });
   std::erase_if(running_, [&](const auto& entry) {
     return entry.first.first == session;
+  });
+  std::erase_if(withheld_, [&](const auto& entry) {
+    return entry.first == session;
   });
 }
 
@@ -176,6 +413,15 @@ bool TokenClient::FilterResponse(int id,
                                  const std::string& method,
                                  std::string& message) {
   std::optional<base::DictValue> response = ParseObject(message);
+  if (method == "Tracing.start") {
+    if (tracing_starts_pending_ > 0) {
+      --tracing_starts_pending_;
+    }
+    if (response && response->FindDict("result") && !response->Find("error")) {
+      tracing_confirmed_ = true;
+    }
+    return true;
+  }
   if (!response) {
     return true;
   }
@@ -192,9 +438,18 @@ bool TokenClient::FilterResponse(int id,
   bool annotated = false;
   if (method == "Target.getTargets") {
     if (base::ListValue* infos = result->FindList("targetInfos")) {
+      const size_t listed = infos->size();
+      infos->EraseIf([&](const base::Value& info) {
+        const std::string* target_id =
+            info.is_dict() ? info.GetDict().FindString("targetId") : nullptr;
+        return TargetIdRefused(target_id);
+      });
+      if (infos->size() != listed) {
+        RefusedTotal() += listed - infos->size();
+        annotated = true;
+      }
       for (base::Value& info : *infos) {
-        if (info.is_dict() &&
-            IsOffscreenTarget(info.GetDict().FindString("targetId"))) {
+        if (IsOffscreenTarget(info.GetDict().FindString("targetId"))) {
           info.GetDict().Set("ardiaOffscreen", true);
           annotated = true;
         }
@@ -202,7 +457,16 @@ bool TokenClient::FilterResponse(int id,
     }
   } else if (method == "Target.getTargetInfo") {
     base::DictValue* info = result->FindDict("targetInfo");
-    if (info && IsOffscreenTarget(info->FindString("targetId"))) {
+    const std::string* target_id = info ? info->FindString("targetId") : nullptr;
+    if (TargetIdRefused(target_id)) {
+      ++RefusedTotal();
+      const std::string* session = response->FindString("sessionId");
+      message = ErrorReply(id, session ? *session : std::string(), kRefused,
+                           "ardia: Target.getTargetInfo on that target isn't "
+                           "allowed for the ardia command");
+      return true;
+    }
+    if (IsOffscreenTarget(target_id)) {
       info->Set("ardiaOffscreen", true);
       annotated = true;
     }

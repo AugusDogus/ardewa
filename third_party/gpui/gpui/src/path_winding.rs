@@ -96,6 +96,68 @@ impl PathTiles {
                 && tile.bottom_right.y > mask.origin.y.0
         });
     }
+
+    pub(crate) fn transformed(
+        &self,
+        scale: Point<f32>,
+        translation: Point<ScaledPixels>,
+        mask: Bounds<ScaledPixels>,
+    ) -> Self {
+        let map_point = |p: Point<f32>| {
+            point(
+                p.x * scale.x + translation.x.0,
+                p.y * scale.y + translation.y.0,
+            )
+        };
+        let scale_vec = |v: Point<f32>| point(v.x * scale.x, v.y * scale.y);
+        let bounds = Bounds {
+            origin: point(
+                ScaledPixels(self.bounds.origin.x.0 * scale.x + translation.x.0),
+                ScaledPixels(self.bounds.origin.y.0 * scale.y + translation.y.0),
+            ),
+            size: crate::size(
+                ScaledPixels(self.bounds.size.width.0 * scale.x),
+                ScaledPixels(self.bounds.size.height.0 * scale.y),
+            ),
+        };
+        let mut tiles = self
+            .tiles
+            .iter()
+            .map(|tile| PathTile {
+                top_left: map_point(tile.top_left),
+                bottom_right: map_point(tile.bottom_right),
+                reference: map_point(tile.reference),
+                curves_top_left: map_point(tile.curves_top_left),
+                curves_bottom_right: map_point(tile.curves_bottom_right),
+                ..*tile
+            })
+            .collect::<Vec<_>>();
+        tiles.retain(|tile| {
+            tile.top_left.x < mask.right().0
+                && tile.top_left.y < mask.bottom().0
+                && tile.bottom_right.x > mask.origin.x.0
+                && tile.bottom_right.y > mask.origin.y.0
+        });
+        let curves = if tiles.is_empty() {
+            Vec::new()
+        } else {
+            self.curves
+                .iter()
+                .map(|curve| PathCurve {
+                    p0: map_point(curve.p0),
+                    p1: map_point(curve.p1),
+                    a: scale_vec(curve.a),
+                    b: scale_vec(curve.b),
+                    ..*curve
+                })
+                .collect()
+        };
+        Self {
+            bounds,
+            tiles,
+            curves,
+        }
+    }
 }
 
 pub(crate) fn bin(curves: &[PathCurve], even_odd: bool, scale: f32) -> PathTiles {

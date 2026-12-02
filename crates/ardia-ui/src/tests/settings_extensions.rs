@@ -178,6 +178,87 @@ fn add_site_validates_then_grants_the_site(cx: &mut TestAppContext) {
     assert_eq!(sheet(cx, handle), None);
 }
 
+fn grants(host: &MockUiHost) -> Vec<serde_json::Value> {
+    host.settings_calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            SettingsCall::ConfigureExtension { options, .. } => options.get("grantSite").cloned(),
+            _ => None,
+        })
+        .collect()
+}
+
+#[gpui::test]
+fn a_site_the_extension_asks_for_only_under_subdomains_is_offered_with_them(
+    cx: &mut TestAppContext,
+) {
+    let sharing = super::usage_sharing::sharing_on("site-subdomain-offer");
+    let (host, handle) = settings(cx);
+    extension(&host, "ON_SPECIFIC_SITES", &[]);
+    click(cx, handle.into(), "settings-pane:Profiles");
+    send(cx, handle, "settings:sub:open:extension:abc");
+    let _ = sharing.taken();
+    host.refuse_settings(
+        "ConfigureExtension",
+        "This extension doesn't ask for that site",
+    );
+    send(cx, handle, "settings:sub:ext:addSite");
+    type_into_first_field(cx, handle, "facebook.com");
+    send(cx, handle, "settings:sub:sheetSave");
+    assert!(matches!(
+        sheet(cx, handle),
+        Some(Sheet::AddSite { offer: Some(ref wide), saving: false, .. }) if wide == "*://*.facebook.com/*"
+    ));
+    assert!(shown(cx, handle.into(), "add-site-subdomains"));
+    send(cx, handle, "settings:sub:sheetSave");
+    assert_eq!(grants(&host), [json!("*://facebook.com/*")]);
+    click(cx, handle.into(), "add-site-subdomains");
+    assert_eq!(
+        grants(&host),
+        [json!("*://facebook.com/*"), json!("*://*.facebook.com/*")]
+    );
+    assert_eq!(sheet(cx, handle), None);
+    let counted = sharing.taken();
+    let count = |field| super::usage_sharing::Sharing::count_of(&counted, field);
+    assert_eq!(count("extension_site_subdomain_offers"), 1);
+    assert_eq!(count("extension_sites_added_with_subdomains"), 1);
+    assert_eq!(count("extension_sites_added"), 1);
+    assert_eq!(count("extension_site_change_failures"), 0);
+}
+
+#[gpui::test]
+fn editing_the_site_takes_the_subdomain_offer_away(cx: &mut TestAppContext) {
+    let (host, handle) = settings(cx);
+    extension(&host, "ON_SPECIFIC_SITES", &[]);
+    click(cx, handle.into(), "settings-pane:Profiles");
+    send(cx, handle, "settings:sub:open:extension:abc");
+    host.refuse_settings(
+        "ConfigureExtension",
+        "This extension doesn't ask for that site.",
+    );
+    send(cx, handle, "settings:sub:ext:addSite");
+    type_into_first_field(cx, handle, "facebook.com");
+    send(cx, handle, "settings:sub:sheetSave");
+    assert!(shown(cx, handle.into(), "add-site-subdomains"));
+    click(cx, handle.into(), "add-site-field");
+    cx.simulate_input(handle.into(), "x");
+    assert!(!shown(cx, handle.into(), "add-site-subdomains"));
+    assert!(matches!(
+        sheet(cx, handle),
+        Some(Sheet::AddSite {
+            offer: None,
+            error: None,
+            ..
+        })
+    ));
+    send(cx, handle, "settings:sub:sheetSave");
+    assert_eq!(
+        grants(&host),
+        [json!("*://facebook.com/*"), json!("*://facebook.comx/*")]
+    );
+    assert_eq!(sheet(cx, handle), None);
+}
+
 #[gpui::test]
 fn cancelling_the_add_site_sheet_counts_a_picker_cancel(cx: &mut TestAppContext) {
     let sharing = super::usage_sharing::sharing_on("site-picker-cancel");

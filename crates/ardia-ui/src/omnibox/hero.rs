@@ -67,6 +67,11 @@ pub fn panel_variant(
 ) -> Variant {
     if new_tab || *placement == CommandBarPlacementState::Centred {
         Variant::Floating
+    } else if state
+        .window(window)
+        .is_some_and(|w| w.kind == WindowKind::LittleArdia)
+    {
+        Variant::Dropdown
     } else if state.effective_layout(window) == EffectiveLayout::ArcSidebar {
         if state.minimalism_in(window) {
             Variant::Floating
@@ -192,8 +197,12 @@ impl BrowserWindowView {
                 Outcome::Stay
             }
             InputEvent::Tab => {
+                let before = (self.panel.scope.clone(), self.panel.typed.clone());
                 self.panel
                     .tab_key(&state, &self.window_id, false, Self::now(), cx);
+                if self.panel.scope != before.0 || self.panel.typed != before.1 {
+                    self.request_providers(window, cx);
+                }
                 Outcome::Stay
             }
         };
@@ -226,8 +235,12 @@ impl BrowserWindowView {
                 Outcome::Stay
             }
             PanelMsg::Key(PanelKey::Tab) => {
+                let before = (self.panel.scope.clone(), self.panel.typed.clone());
                 self.panel
                     .tab_key(&state, &self.window_id, false, Self::now(), cx);
+                if self.panel.scope != before.0 || self.panel.typed != before.1 {
+                    self.request_providers(window, cx);
+                }
                 Outcome::Stay
             }
             PanelMsg::Key(PanelKey::LeaveScope) => {

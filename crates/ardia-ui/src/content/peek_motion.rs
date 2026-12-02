@@ -180,10 +180,9 @@ fn clamp_low_first(v: f32, lo: f32, hi: f32) -> f32 {
 }
 
 pub fn concentric_with_card(radius: f32, inset: f32) -> f32 {
-    if radius <= 0.0 {
-        return radius;
-    }
-    radius.max(crate::little_ardia::small_chrome::SMALL_WINDOW_RADIUS - inset.max(0.0))
+    radius
+        .max(0.0)
+        .max(crate::little_ardia::small_chrome::SMALL_WINDOW_RADIUS - inset.max(0.0))
 }
 
 pub fn stage_geometry(o: StageInput) -> StageGeometry {

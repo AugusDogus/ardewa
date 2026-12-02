@@ -12,7 +12,6 @@ using namespace ardia_pip;
 
 static __weak NSWindow *gZoomGesture;
 static ardia_pip_zoom::PinchLock gPinchLock;
-static NSTimeInterval gLastPinchAt;
 static NSTimer *gPinchStall;
 static NSInteger gSeenEventWindow, gSeenRoutedTo, gSeenPinches;
 static BOOL gSeenFromOtherApp, gSeenConsumed;
@@ -31,8 +30,6 @@ static NSTimeInterval gLoggedWheelZoomAt;
 
 + (BOOL)handle:(NSEvent *)event fromOtherApp:(BOOL)fromOtherApp {
   const BOOL pinch = event.type == NSEventTypeMagnify;
-  if (pinch && event.timestamp > 0 && event.timestamp == gLastPinchAt) return YES;
-  if (pinch) gLastPinchAt = event.timestamp;
   const NSInteger seenBefore = gSeenPinches;
   BOOL handled = pinch ? [self routePinch:event fromOtherApp:fromOtherApp] : [self route:event];
   if (pinch) [self logPinch:event handled:handled routedTo:gSeenPinches != seenBefore ? gSeenRoutedTo : 0 fromOtherApp:fromOtherApp];
@@ -189,38 +186,51 @@ static long StandInCoverAt(long own, long standIn, long topmost) {
   return YES;
 }
 
++ (long)pinchWindowAt:(NSPoint)pointer eventWindow:(NSWindow *)window {
+  if (window && [self zooms:window]) {
+    ArdiaPiPZoom *zoom = objc_getAssociatedObject(window, kZoomKey);
+    const NSRect frame = window.frame, shown = zoom ? [zoom shownFrame] : frame;
+    const long number = window.windowNumber;
+    return ardia_pip_zoom::WindowUnder(
+        {{number, (long)[zoom standInNumber], {NSMinX(frame), NSMinY(frame), NSWidth(frame), NSHeight(frame)},
+          {NSMinX(shown), NSMinY(shown), NSWidth(shown), NSHeight(shown)}}},
+        {pointer.x, pointer.y}, 0, number);
+  }
+  return (long)[self windowUnder:pointer].windowNumber;
+}
+
 + (BOOL)routePinch:(NSEvent *)event fromOtherApp:(BOOL)fromOtherApp {
-  if (![self enabled]) return NO;
-  const NSPoint pointer = PointerOf(event);
-  if (!ardia_pip_zoom::UsablePointer({pointer.x, pointer.y})) return gPinchLock.owned;
+  using ardia_pip_zoom::Phase;
   const NSEventPhase phase = event.phase;
-  const ardia_pip_zoom::Phase step = (phase & (NSEventPhaseBegan | NSEventPhaseMayBegin)) ? ardia_pip_zoom::Phase::Began
-                                     : (phase & (NSEventPhaseEnded | NSEventPhaseCancelled)) ? ardia_pip_zoom::Phase::Ended
-                                     : phase == NSEventPhaseNone ? ardia_pip_zoom::Phase::None
-                                                                 : ardia_pip_zoom::Phase::Changed;
+  if (phase == NSEventPhaseMayBegin) return NO;
+  const Phase step = (phase & NSEventPhaseCancelled) ? Phase::Cancelled
+                     : (phase & NSEventPhaseEnded) ? Phase::Ended
+                     : (phase & NSEventPhaseBegan) ? Phase::Began
+                     : phase == NSEventPhaseNone ? Phase::None
+                                                 : Phase::Changed;
+  if (![self enabled]) {
+    const ardia_pip_zoom::PinchStep pending = ardia_pip_zoom::FinishPending(gPinchLock);
+    gPinchLock = {};
+    [self apply:pending magnification:0 at:NSZeroPoint fromOtherApp:fromOtherApp];
+    [self watchForStall];
+    return NO;
+  }
+  NSWindow *eventWindow = fromOtherApp ? nil : event.window;
+  const CGEventRef backing = event.CGEvent;
+  const NSPoint pointer = backing ? NSPointFromCGPoint(CGEventGetUnflippedLocation(backing))
+                         : eventWindow ? [eventWindow convertPointToScreen:event.locationInWindow]
+                                       : NSEvent.mouseLocation;
+  const BOOL usable = ardia_pip_zoom::UsablePointer({pointer.x, pointer.y});
+  ardia_pip_zoom::PinchStep next;
   if ([self edgeResizing]) {
-    const ardia_pip_zoom::PinchStep held = ardia_pip_zoom::HoldPinch(gPinchLock, step);
-    [self apply:held magnification:0 at:pointer fromOtherApp:fromOtherApp];
-    [self watchForStall];
-    [self noteSeen:event routedTo:0 consumed:held.consume fromOtherApp:fromOtherApp];
-    return held.consume;
+    next = ardia_pip_zoom::HoldPinch(gPinchLock, step);
+  } else {
+    const BOOL looks = step == Phase::Began || (!gPinchLock.owned && !gPinchLock.elsewhere && !ardia_pip_zoom::IsTerminal(step));
+    const long under = usable && looks ? [self pinchWindowAt:pointer eventWindow:eventWindow] : 0;
+    NSWindow *locked = gPinchLock.window ? [NSApp windowWithWindowNumber:gPinchLock.window] : nil;
+    next = ardia_pip_zoom::StepPinch(gPinchLock, step, under, locked && [self zooms:locked]);
+    if (!usable) next.apply = false;
   }
-  if (step == ardia_pip_zoom::Phase::Began) {
-    const long topmost = [self topmostAt:pointer];
-    const std::vector<ardia_pip_zoom::Window> windows =
-        topmost ? [self zoomableWindowsAt:pointer topmost:topmost] : std::vector<ardia_pip_zoom::Window>{};
-    const ardia_pip_zoom::PinchStart start = ardia_pip_zoom::StartPinch(gPinchLock, windows, {pointer.x, pointer.y}, topmost);
-    [self apply:start.finish magnification:0 at:pointer fromOtherApp:fromOtherApp];
-    [self apply:start.step magnification:event.magnification at:pointer fromOtherApp:fromOtherApp];
-    [self watchForStall];
-    [self noteSeen:event routedTo:start.step.window consumed:start.step.consume fromOtherApp:fromOtherApp];
-    return start.step.consume;
-  }
-  const BOOL looks = !gPinchLock.owned && !gPinchLock.elsewhere;
-  NSWindow *under = looks ? [self windowUnder:pointer] : nil;
-  NSWindow *locked = gPinchLock.window ? [NSApp windowWithWindowNumber:gPinchLock.window] : nil;
-  const ardia_pip_zoom::PinchStep next =
-      ardia_pip_zoom::StepPinch(gPinchLock, step, under ? (long)under.windowNumber : 0, locked && [self zooms:locked]);
   [self apply:next magnification:event.magnification at:pointer fromOtherApp:fromOtherApp];
   [self watchForStall];
   [self noteSeen:event routedTo:next.window consumed:next.consume fromOtherApp:fromOtherApp];
@@ -276,7 +286,7 @@ static long StandInCoverAt(long own, long standIn, long topmost) {
 }
 
 + (void)watchForStall {
-  if (!gPinchLock.owned || !gPinchLock.window || gPinchLock.stalled) {
+  if ((!gPinchLock.owned && !gPinchLock.elsewhere) || gPinchLock.stalled) {
     [gPinchStall invalidate];
     gPinchStall = nil;
     return;

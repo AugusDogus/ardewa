@@ -330,7 +330,8 @@ impl Tx<'_> {
         if entry.small && !entry.tab.profile_id.is_incognito() {
             let profile =
                 Some(entry.tab.profile_id.clone()).filter(|p| self.s.profiles.contains_key(p));
-            let window = self.open_window(WindowKind::LittleArdia, profile, None, None)?;
+            let initial_url = (!entry.tab.url.is_empty()).then(|| entry.tab.url.clone());
+            let window = self.open_window(WindowKind::LittleArdia, profile, initial_url, None)?;
             let first = self.s.windows[&window]
                 .tab_ids
                 .first()
@@ -449,8 +450,18 @@ impl Tx<'_> {
                 .map(|g| g.id.clone());
             match existing {
                 Some(group) => {
-                    if let Some(g) = self.group_mut(&group) {
-                        g.tab_ids.push(id.clone());
+                    let mut holders = groups::ancestors(&self.s.groups, group.as_str());
+                    holders.insert(0, group);
+                    for holder in holders {
+                        if let Some(g) = self.group_mut(&holder) {
+                            g.tab_ids.push(id.clone());
+                        }
+                    }
+                    if let Some(at) = index
+                        && let Some(w) = self.window_mut(&window)
+                    {
+                        w.tab_ids.retain(|t| *t != id);
+                        w.tab_ids.insert(at.min(w.tab_ids.len()), id.clone());
                     }
                 }
                 None => {

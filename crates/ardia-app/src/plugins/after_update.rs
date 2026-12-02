@@ -183,7 +183,8 @@ impl Runs {
             }
             book.launching += 1;
         }
-        let spawned = Command::new(program)
+        let mut command = Command::new(program);
+        command
             .args(arguments)
             .env_clear()
             .envs(environment.iter().map(|(k, v)| (k.as_str(), v.as_str())))
@@ -191,8 +192,8 @@ impl Runs {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .process_group(0)
-            .spawn();
+            .process_group(0);
+        let spawned = crate::spawn::spawn(&mut command);
         let mut book = self.book.lock();
         let Ok(mut child) = spawned else {
             book.launching -= 1;
@@ -383,14 +384,16 @@ fn started_at(pid: i32) -> Option<u64> {
 }
 
 fn claim_is_live(claim: &Path) -> bool {
-    let Ok(meta) = std::fs::symlink_metadata(claim) else {
+    let crate::opened_file::Opened::File(file, meta) =
+        crate::opened_file::open(claim, crate::opened_file::Links::Refuse)
+    else {
         return false;
     };
-    if !meta.file_type().is_file() {
+    if !meta.is_file() {
         return false;
     }
-    let Some(pid) = std::fs::read_to_string(claim)
-        .ok()
+    let Some(pid) = crate::opened_file::read_limited(file, 64)
+        .and_then(|bytes| String::from_utf8(bytes).ok())
         .and_then(|text| text.trim().parse::<i32>().ok())
         .filter(|pid| *pid > 0)
     else {

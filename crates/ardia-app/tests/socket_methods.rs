@@ -1,14 +1,19 @@
-#![cfg(unix)]
+#![cfg(target_os = "macos")]
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use ardia_app::control_ops::offscreen::CLOSE_AFTER;
+use ardia_app::control_scope::{ControlScope, Entered};
+use ardia_app::hidden_windows::State as HiddenState;
 use ardia_app::{AppCoordinator, CoordinatorConfig};
 use ardia_engine::mock::MockCall;
-use ardia_engine::{BrowserEngine, EngineEvent, MockBrowserEngine, ServiceEvent};
+use ardia_engine::{
+    BrowserEngine, EngineError, EngineEvent, EventBus, MockBrowserEngine, ServiceEvent,
+};
 use ardia_state::actions::{Action, NewTab};
 use ardia_state::ids::IdGen;
 use ardia_state::persistence::session::{LoadOptions, SessionData};
@@ -21,8 +26,35 @@ struct Running {
     engine: Arc<MockBrowserEngine>,
     app: Arc<AppCoordinator>,
     path: std::path::PathBuf,
-    _server: ardia_app::ipc::socket::ControlServer,
+    clock: Arc<std::sync::Mutex<Instant>>,
+    paused: Pause,
+    server: Option<ardia_app::ipc::socket::ControlServer>,
     _dir: tempfile::TempDir,
+    _scope: Entered,
+}
+
+#[derive(Clone, Default)]
+struct Pause {
+    asked: Arc<AtomicBool>,
+    holding: Arc<AtomicBool>,
+}
+
+impl Pause {
+    fn during<R>(&self, run: impl FnOnce() -> R) -> R {
+        self.asked.store(true, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !self.holding.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "the pump never paused");
+            std::thread::yield_now();
+        }
+        let out = run();
+        self.asked.store(false, Ordering::SeqCst);
+        while self.holding.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "the pump never resumed");
+            std::thread::yield_now();
+        }
+        out
+    }
 }
 
 fn pump(app: &AppCoordinator) {
@@ -34,6 +66,11 @@ fn pump(app: &AppCoordinator) {
 }
 
 fn running() -> Running {
+    running_on(MockBrowserEngine::started())
+}
+
+fn running_on(engine: MockBrowserEngine) -> Running {
+    let scope = ControlScope::isolated();
     let store = Arc::new(BrowserStore::in_memory(
         BrowserState::from_session(
             SessionData::fresh(LoadOptions::default()),
@@ -41,9 +78,13 @@ fn running() -> Running {
         ),
         IdGen::with_launch("sm"),
     ));
-    let engine = Arc::new(MockBrowserEngine::started());
+    let engine = Arc::new(engine);
     let shared: Arc<dyn BrowserEngine> = engine.clone();
     let app = AppCoordinator::new(store, shared, CoordinatorConfig::default());
+    let clock = Arc::new(std::sync::Mutex::new(Instant::now()));
+    let reading = clock.clone();
+    app.set_clock(move || *reading.lock().unwrap());
+    app.set_hidden_timers(false);
     app.start();
     pump(&app);
     app.dispatch_action(Action::UpdateSettings {
@@ -59,12 +100,33 @@ fn running() -> Running {
         engine,
         app,
         path,
-        _server: server,
+        clock,
+        paused: Pause::default(),
+        server: Some(server),
         _dir: dir,
+        _scope: scope,
     }
 }
 
 impl Running {
+    fn advance(&self, by: Duration) -> Instant {
+        let mut at = self.clock.lock().unwrap();
+        *at += by;
+        *at
+    }
+
+    fn later(&self) -> Instant {
+        self.advance(ardia_app::hidden_windows::LONGEST_RETRY * 2)
+    }
+
+    fn idle_tick(&self, by: Duration) {
+        let now = self.advance(by);
+        self.app.tick_hidden_windows_at(now);
+        pump(&self.app);
+        self.app.poll_parked();
+        pump(&self.app);
+    }
+
     fn main_window(&self) -> WindowId {
         let state = self.app.store().snapshot();
         state
@@ -96,22 +158,15 @@ impl Running {
 
     fn talk<R: Send + 'static>(&self, script: impl FnOnce(&mut Client) -> R + Send + 'static) -> R {
         let path = self.path.clone();
-        let client = std::thread::spawn(move || {
-            let stream = UnixStream::connect(&path).unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(20)))
-                .unwrap();
-            let writer = stream.try_clone().unwrap();
-            let mut client = Client {
-                writer,
-                reader: BufReader::new(stream),
-                id: 0,
-                events: Vec::new(),
-            };
-            script(&mut client)
-        });
+        let client = std::thread::spawn(move || script(&mut Client::connect(&path)));
         let deadline = Instant::now() + Duration::from_secs(30);
         while !client.is_finished() && Instant::now() < deadline {
+            let hold = self.paused.asked.load(Ordering::SeqCst);
+            self.paused.holding.store(hold, Ordering::SeqCst);
+            if hold {
+                std::thread::yield_now();
+                continue;
+            }
             pump(&self.app);
             self.app.poll_parked();
             std::thread::sleep(Duration::from_millis(2));
@@ -128,6 +183,20 @@ struct Client {
 }
 
 impl Client {
+    fn connect(path: &std::path::Path) -> Self {
+        let stream = UnixStream::connect(path).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let writer = stream.try_clone().unwrap();
+        Client {
+            writer,
+            reader: BufReader::new(stream),
+            id: 0,
+            events: Vec::new(),
+        }
+    }
+
     fn call(&mut self, method: &str, params: Value) -> Value {
         self.id += 1;
         let line = json!({ "id": self.id, "method": method, "params": params }).to_string();
@@ -141,6 +210,27 @@ impl Client {
                 continue;
             }
             assert_eq!(parsed["id"], self.id, "{parsed}");
+            return parsed;
+        }
+    }
+
+    fn send(&mut self, method: &str, params: Value) -> u64 {
+        self.id += 1;
+        let line = json!({ "id": self.id, "method": method, "params": params }).to_string();
+        writeln!(self.writer, "{line}").unwrap();
+        self.id
+    }
+
+    fn reply_to(&mut self, id: u64) -> Value {
+        loop {
+            let mut reply = String::new();
+            self.reader.read_line(&mut reply).unwrap();
+            let parsed: Value = serde_json::from_str(&reply).unwrap();
+            if parsed.get("event").is_some() {
+                self.events.push(parsed);
+                continue;
+            }
+            assert_eq!(parsed["id"], id, "{parsed}");
             return parsed;
         }
     }
@@ -530,6 +620,435 @@ fn devtools_sessions_belong_to_their_connection_and_carry_events() {
     assert_eq!(replies[6]["data"]["session"], 31);
     assert_eq!(replies[7]["result"]["closed"], true);
     assert_eq!(replies[8]["result"], json!([]));
+}
+
+fn small_queue() -> MockBrowserEngine {
+    let engine = MockBrowserEngine::with_bus(EventBus::with_capacity(32));
+    engine.run_with_args(&[]).expect("the mock starts");
+    engine
+}
+
+fn service(topic: &str, payload: Value) -> EngineEvent {
+    EngineEvent::Service(ServiceEvent {
+        topic: topic.into(),
+        profile: None,
+        off_the_record: false,
+        payload,
+    })
+}
+
+fn engine_said(problem: &str) -> EngineError {
+    EngineError::Service {
+        service: "ac_cli_devtools_send".into(),
+        message: problem.into(),
+    }
+}
+
+fn bury_behind_a_hard_overflow(engine: &MockBrowserEngine, page: ardia_engine::EngineTabId) {
+    for _ in 0..160 {
+        engine.emit(EngineEvent::Unresponsive { tab: page });
+    }
+    for n in 0..320 {
+        engine.emit(EngineEvent::PageMessage {
+            tab: page,
+            message: ardia_engine::PageMessage {
+                kind: "notification".into(),
+                json: json!({ "id": format!("n{n}") }).to_string(),
+                frame_id: "1:1".into(),
+                main_frame: true,
+                origin: Some("https://inspect.example".into()),
+            },
+        });
+    }
+}
+
+fn numbered_sessions(engine: &MockBrowserEngine, first: i64) {
+    let next = Arc::new(std::sync::atomic::AtomicI64::new(first));
+    engine.set_service_handler("ac_cli_devtools_open", move |_, _| {
+        Ok(json!({ "session": next.fetch_add(1, Ordering::SeqCst), "targetId": "TARGET" }))
+    });
+    engine.set_service_handler("ac_cli_cancel", |_, _| Ok(json!({})));
+}
+
+#[test]
+fn a_devtools_session_the_engine_closes_while_its_event_queue_is_full_still_ends() {
+    let r = running_on(small_queue());
+    let window = r.main_window();
+    let tab = r.open(&window, "https://inspect.example");
+    numbered_sessions(&r.engine, 31);
+    let tab_id = tab.to_string();
+    let engine = r.engine.clone();
+    let paused = r.paused.clone();
+    let (attached, detached, listed) = r.talk(move |c| {
+        let attached = c.call("devtools.attach", json!({ "tab": tab_id }));
+        paused.during(|| {
+            for n in 0..64 {
+                engine.emit(service("page.noise", json!({ "n": n })));
+            }
+            engine.emit(service(
+                "cliDevTools",
+                json!({ "session": 31, "closed": "tab-closed" }),
+            ));
+        });
+        let detached = c.next_event();
+        (attached, detached, c.call("devtools.sessions", json!({})))
+    });
+    assert_eq!(attached["result"]["session"], 31, "{attached}");
+    assert_eq!(detached["event"], "devtools.detached", "{detached}");
+    assert_eq!(
+        detached["data"],
+        json!({ "session": 31, "reason": "tab-closed" })
+    );
+    assert_eq!(listed["result"], json!([]), "{listed}");
+}
+
+#[test]
+fn a_devtools_session_whose_close_was_lost_ends_once_the_engine_says_it_is_gone() {
+    let r = running_on(small_queue());
+    let window = r.main_window();
+    let tab = r.open(&window, "https://inspect.example");
+    let page = r.app.engine_tab(&tab).expect("a page");
+    numbered_sessions(&r.engine, 41);
+    r.engine
+        .set_service_handler("ac_cli_devtools_send", |_, args| {
+            match (args["session"].as_i64(), args["method"].as_str()) {
+                (Some(41), _) => Err(engine_said("no such DevTools session")),
+                (_, Some("")) => Err(engine_said("bad method")),
+                _ => Ok(json!({ "result": {} })),
+            }
+        });
+    let tab_id = tab.to_string();
+    let engine = r.engine.clone();
+    let paused = r.paused.clone();
+    let (detached, listed, sent) = r.talk(move |c| {
+        c.call("devtools.attach", json!({ "tab": tab_id }));
+        c.call("devtools.attach", json!({ "tab": tab_id }));
+        paused.during(|| {
+            engine.emit(service(
+                "cliDevTools",
+                json!({ "session": 41, "closed": "tab-closed" }),
+            ));
+            bury_behind_a_hard_overflow(&engine, page);
+        });
+        let detached = c.next_event();
+        let listed = c.call("devtools.sessions", json!({}));
+        let sent = c.call(
+            "devtools.send",
+            json!({ "session": 42, "method": "Page.enable" }),
+        );
+        (detached, listed, sent)
+    });
+    assert_eq!(detached["event"], "devtools.detached", "{detached}");
+    assert_eq!(detached["data"], json!({ "session": 41, "reason": "lost" }));
+    assert_eq!(
+        listed["result"],
+        json!([{ "session": 42, "tab": tab.as_str(), "targetId": "TARGET" }]),
+        "a session the engine still has stays: {listed}"
+    );
+    assert!(sent.get("error").is_none(), "{sent}");
+}
+
+#[test]
+fn a_control_server_ending_elsewhere_leaves_this_ones_devtools_owner_alone() {
+    let r = running();
+    let window = r.main_window();
+    let tab = r.open(&window, "https://inspect.example");
+    numbered_sessions(&r.engine, 31);
+    r.engine
+        .set_service_handler("ac_cli_devtools_send", |_, _| Ok(json!({ "result": {} })));
+    let tab_id = tab.to_string();
+    let (attached, sent) = r.talk(move |c| {
+        let attached = c.call("devtools.attach", json!({ "tab": tab_id }));
+        std::thread::spawn(|| drop(running())).join().unwrap();
+        let sent = c.call(
+            "devtools.send",
+            json!({ "session": 31, "method": "Page.enable" }),
+        );
+        (attached, sent)
+    });
+    assert_eq!(attached["result"]["session"], 31, "{attached}");
+    assert!(sent.get("error").is_none(), "{sent}");
+    let owners: Vec<Value> = r
+        .engine
+        .calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            MockCall::Service { name, args, .. }
+                if name == "ac_cli_devtools_open" || name == "ac_cli_devtools_send" =>
+            {
+                Some(args["owner"].clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(owners.len(), 2, "{owners:?}");
+    assert_eq!(
+        owners[0], owners[1],
+        "another server's teardown changed the owner this connection's session was opened under"
+    );
+}
+
+fn wait_for_call(engine: &MockBrowserEngine, wanted: impl Fn(&str, &Value) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !engine
+        .calls()
+        .iter()
+        .any(|call| matches!(call, MockCall::Service { name, args, .. } if wanted(name, args)))
+    {
+        assert!(Instant::now() < deadline, "the engine never got the call");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn service_args(engine: &MockBrowserEngine, wanted: &str) -> Vec<Value> {
+    engine
+        .calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            MockCall::Service { name, args, .. } if name == wanted => Some(args),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_devtools_session_the_engine_closes_before_its_attach_answers_is_never_listed() {
+    let r = running();
+    let window = r.main_window();
+    let tab = r.open(&window, "https://inspect.example");
+    numbered_sessions(&r.engine, 51);
+    r.engine.gate().hold_services(&["ac_cli_devtools_open"]);
+    let tab_id = tab.to_string();
+    let engine = r.engine.clone();
+    let path = r.path.clone();
+    let (attached, listed) = r.talk(move |c| {
+        let attaching = c.send("devtools.attach", json!({ "tab": tab_id }));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while engine.gate().held().is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "the open never reached the engine"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        engine.emit(service(
+            "cliDevTools",
+            json!({ "session": 51, "closed": "tab-closed" }),
+        ));
+        Client::connect(&path).call("devtools.sessions", json!({}));
+        engine.gate().stop_holding();
+        engine.gate().release_all();
+        let attached = c.reply_to(attaching);
+        (attached, c.call("devtools.sessions", json!({})))
+    });
+    assert_eq!(
+        error(&attached),
+        (
+            "failed".into(),
+            format!("The DevTools session on tab {tab} ended as it opened.")
+        ),
+        "{attached}"
+    );
+    assert_eq!(listed["result"], json!([]), "{listed}");
+}
+
+#[test]
+fn a_control_server_stopping_cancels_its_sessions_under_the_owner_they_were_opened_with() {
+    let mut r = running();
+    let window = r.main_window();
+    let tab = r.open(&window, "https://inspect.example");
+    numbered_sessions(&r.engine, 61);
+    let path = r.path.clone();
+    let tab_id = tab.to_string();
+    let (opened, attached) = std::sync::mpsc::channel();
+    let client = std::thread::spawn(move || {
+        let mut client = Client::connect(&path);
+        opened
+            .send(client.call("devtools.attach", json!({ "tab": tab_id })))
+            .unwrap();
+        let mut rest = String::new();
+        while client.reader.read_line(&mut rest).is_ok_and(|n| n > 0) {
+            rest.clear();
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let reply = loop {
+        pump(&r.app);
+        r.app.poll_parked();
+        if let Ok(reply) = attached.try_recv() {
+            break reply;
+        }
+        assert!(Instant::now() < deadline, "the attach never answered");
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    assert_eq!(reply["result"]["session"], 61, "{reply}");
+    drop(r.server.take());
+    client.join().unwrap();
+    assert!(
+        wait_pumping(
+            &r,
+            || !service_args(&r.engine, "ac_cli_cancel").is_empty(),
+            Duration::from_secs(10)
+        ),
+        "the closed connection cancels its engine work"
+    );
+    let opened_as = service_args(&r.engine, "ac_cli_devtools_open")[0]["owner"].clone();
+    let cancelled_as = service_args(&r.engine, "ac_cli_cancel")[0]["owner"].clone();
+    assert_eq!(
+        cancelled_as, opened_as,
+        "the engine is told to end the sessions of the owner that opened them"
+    );
+}
+
+#[test]
+fn the_control_pill_catches_up_when_the_engine_dropped_its_last_status() {
+    let engine = small_queue();
+    engine.set_service_handler("ac_cli_control", |_, _| {
+        Ok(json!({ "state": "on", "connections": 0 }))
+    });
+    let r = running_on(engine);
+    let window = r.main_window();
+    let tab = r.open(&window, "https://inspect.example");
+    let page = r.app.engine_tab(&tab).expect("a page");
+    let host: &dyn ardia_ui::UiHost = r.app.as_ref();
+    control_status(&r, 1);
+    assert_eq!(
+        host.program_control_note().as_deref(),
+        Some("Connected now: 1 session.")
+    );
+    r.engine.emit(service(
+        "cliControl",
+        json!({ "state": "on", "connections": 0 }),
+    ));
+    bury_behind_a_hard_overflow(&r.engine, page);
+    assert!(
+        wait_pumping(
+            &r,
+            || host.program_control_note().as_deref() == Some("On. Nothing is connected."),
+            Duration::from_secs(5)
+        ),
+        "the pill still says {:?}",
+        host.program_control_note()
+    );
+}
+
+fn held_service(engine: &MockBrowserEngine, name: &str) -> Option<u64> {
+    engine
+        .gate()
+        .held()
+        .into_iter()
+        .find(|held| held.kind.service_name() == Some(name))
+        .map(|held| held.id)
+}
+
+#[test]
+fn an_attach_that_outlives_its_control_server_never_lists_its_session() {
+    let mut r = running_on(small_queue());
+    let window = r.main_window();
+    let tab = r.open(&window, "https://inspect.example");
+    let page = r.app.engine_tab(&tab).expect("a page");
+    numbered_sessions(&r.engine, 71);
+    r.engine
+        .set_service_handler("ac_cli_devtools_send", |_, _| {
+            Err(engine_said("bad method"))
+        });
+    r.engine
+        .gate()
+        .hold_services(&["ac_cli_devtools_open", "ac_cli_devtools_send"]);
+    let path = r.path.clone();
+    let tab_id = tab.to_string();
+    let client = std::thread::spawn(move || {
+        let mut client = Client::connect(&path);
+        client.send("devtools.attach", json!({ "tab": tab_id }));
+        let mut rest = String::new();
+        while client.reader.read_line(&mut rest).is_ok_and(|n| n > 0) {
+            rest.clear();
+        }
+    });
+    assert!(wait_pumping(
+        &r,
+        || held_service(&r.engine, "ac_cli_devtools_open").is_some(),
+        Duration::from_secs(10)
+    ));
+    bury_behind_a_hard_overflow(&r.engine, page);
+    pump(&r.app);
+    pump(&r.app);
+    let open = held_service(&r.engine, "ac_cli_devtools_open").expect("the open is held");
+    r.engine.gate().release(open);
+    assert!(
+        wait_pumping(
+            &r,
+            || held_service(&r.engine, "ac_cli_devtools_send").is_some(),
+            Duration::from_secs(10)
+        ),
+        "an attach that spans a lost batch asks the engine whether its session still exists"
+    );
+    drop(r.server.take());
+    client.join().unwrap();
+    r.engine.gate().stop_holding();
+    r.engine.gate().release_all();
+    assert!(wait_pumping(
+        &r,
+        || !service_args(&r.engine, "ac_cli_devtools_close").is_empty(),
+        Duration::from_secs(10)
+    ));
+    assert_eq!(
+        ardia_app::control_ops::devtools::live_sessions(),
+        0,
+        "a session that answered after its server stopped is closed, not listed"
+    );
+}
+
+#[test]
+fn an_inspection_session_whose_close_was_lost_is_opened_again_for_the_next_logpoint() {
+    let r = running_on(small_queue());
+    let window = r.main_window();
+    let tab = r.open(&window, "https://inspect.example");
+    let page = r.app.engine_tab(&tab).expect("a page");
+    r.engine.set_service_handler("ac_cli_owns_tab", |_, _| {
+        Ok(json!({ "owned": true, "shown": false }))
+    });
+    numbered_sessions(&r.engine, 77);
+    r.engine
+        .set_service_handler("ac_cli_devtools_send", |_, args| {
+            match (args["session"].as_i64(), args["method"].as_str()) {
+                (Some(77), Some("")) => Err(engine_said("no such DevTools session")),
+                (_, Some("")) => Err(engine_said("bad method")),
+                (_, Some("Debugger.setBreakpointByUrl")) => {
+                    Ok(json!({ "result": { "breakpointId": "bp" } }))
+                }
+                _ => Ok(json!({ "result": {} })),
+            }
+        });
+    r.engine
+        .set_service_handler("ac_cli_devtools_close", |_, _| {
+            Ok(json!({ "closed": true }))
+        });
+    let tab_id = tab.to_string();
+    let engine = r.engine.clone();
+    let paused = r.paused.clone();
+    let (first, second) = r.talk(move |c| {
+        let logpoint = json!({ "tab": tab_id, "url": "https://inspect.example/app.js", "line": 1, "expression": "1" });
+        let first = c.call("devtools.logpoint", logpoint.clone());
+        paused.during(|| {
+            engine.emit(service(
+                "cliDevTools",
+                json!({ "session": 77, "closed": "tab-closed" }),
+            ));
+            bury_behind_a_hard_overflow(&engine, page);
+        });
+        wait_for_call(&engine, |name, args| {
+            name == "ac_cli_devtools_send" && args["session"] == 77 && args["method"] == ""
+        });
+        (first, c.call("devtools.logpoint", logpoint))
+    });
+    assert!(first.get("error").is_none(), "{first}");
+    assert!(second.get("error").is_none(), "{second}");
+    assert_eq!(
+        service_args(&r.engine, "ac_cli_devtools_open").len(),
+        2,
+        "the logpoint opened a new inspection session instead of reusing the one the engine ended"
+    );
 }
 
 #[test]
@@ -944,6 +1463,14 @@ fn control_status(r: &Running, connections: u64) {
     pump(&r.app);
 }
 
+fn closes_once_idle(r: &Running, page: ardia_engine::EngineTabId) -> bool {
+    pump(&r.app);
+    r.app.poll_parked();
+    pump(&r.app);
+    r.idle_tick(CLOSE_AFTER);
+    closes_of(&r.engine, page) > 0
+}
+
 fn wait_pumping(r: &Running, done: impl Fn() -> bool, limit: Duration) -> bool {
     let deadline = Instant::now() + limit;
     while Instant::now() < deadline {
@@ -978,33 +1505,125 @@ fn off_screen_tabs_close_5_s_after_the_last_devtools_connection_unless_one_comes
     control_status(&r, 1);
     control_status(&r, 0);
     live.store(1, std::sync::atomic::Ordering::SeqCst);
-    let early = wait_pumping(
-        &r,
-        || closes_of(&r.engine, page) > 0,
-        Duration::from_millis(6500),
-    );
-    assert!(
-        !early,
+    r.idle_tick(CLOSE_AFTER);
+    assert_eq!(
+        closes_of(&r.engine, page),
+        0,
         "a connection the engine still counts keeps the off-screen tab"
     );
     live.store(0, std::sync::atomic::Ordering::SeqCst);
     control_status(&r, 1);
     control_status(&r, 0);
+    r.idle_tick(CLOSE_AFTER - Duration::from_millis(100));
+    assert_eq!(closes_of(&r.engine, page), 0, "nothing closes before 5 s");
+    r.idle_tick(Duration::from_millis(100));
     assert!(
-        !wait_pumping(
-            &r,
-            || closes_of(&r.engine, page) > 0,
-            Duration::from_millis(3000)
-        ),
-        "nothing closes before 5 s"
+        closes_of(&r.engine, page) > 0,
+        "with no connection left, the off-screen tab closes"
     );
+}
+
+#[test]
+fn off_screen_tabs_still_close_when_the_last_disconnect_was_lost() {
+    let r = running_on(small_queue());
+    let window = r.main_window();
+    r.open(&window, "https://shown.example");
+    let hidden = open_background(&r, &window, "https://hidden.example");
+    let page = r.app.engine_tab(&hidden).expect("a page");
+    r.engine.set_service_handler("ac_cli_owns_tab", |_, _| {
+        Ok(json!({ "owned": true, "shown": false }))
+    });
+    r.engine.set_service_handler("ac_cli_control", |_, _| {
+        Ok(json!({ "state": "on", "connections": 0 }))
+    });
+    let hidden_id = hidden.to_string();
+    let reply = r.talk(move |c| c.call("offscreen", json!({ "tab": hidden_id })));
+    assert_eq!(reply["result"]["ok"], true, "{reply}");
+    control_status(&r, 1);
+    r.engine.emit(service(
+        "cliControl",
+        json!({ "state": "on", "connections": 0 }),
+    ));
+    bury_behind_a_hard_overflow(&r.engine, page);
+    assert!(
+        closes_once_idle(&r, page),
+        "the off-screen tab closes although the engine's last disconnect never reached the app"
+    );
+}
+
+#[test]
+fn off_screen_tabs_close_when_a_whole_connection_was_lost() {
+    let engine = small_queue();
+    engine.set_service_handler("ac_cli_control", |_, _| {
+        Ok(json!({ "state": "on", "connections": 0 }))
+    });
+    let r = running_on(engine);
+    let window = r.main_window();
+    r.open(&window, "https://shown.example");
+    let hidden = open_background(&r, &window, "https://hidden.example");
+    let page = r.app.engine_tab(&hidden).expect("a page");
+    r.engine.set_service_handler("ac_cli_owns_tab", |_, _| {
+        Ok(json!({ "owned": true, "shown": false }))
+    });
+    let hidden_id = hidden.to_string();
+    let reply = r.talk(move |c| c.call("offscreen", json!({ "tab": hidden_id })));
+    assert_eq!(reply["result"]["ok"], true, "{reply}");
+    r.engine.emit(service(
+        "cliControl",
+        json!({ "state": "on", "connections": 1 }),
+    ));
+    r.engine.emit(service(
+        "cliControl",
+        json!({ "state": "on", "connections": 0 }),
+    ));
+    bury_behind_a_hard_overflow(&r.engine, page);
+    assert!(
+        closes_once_idle(&r, page),
+        "the engine's status looks unchanged, yet the off-screen tab outlived a connection and closes"
+    );
+}
+
+#[test]
+fn off_screen_tabs_close_after_a_lost_connect_and_the_real_disconnect() {
+    let engine = small_queue();
+    let live = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let status = live.clone();
+    engine.set_service_handler("ac_cli_control", move |_, _| {
+        Ok(json!({ "state": "on", "connections": status.load(Ordering::SeqCst) }))
+    });
+    let r = running_on(engine);
+    let window = r.main_window();
+    r.open(&window, "https://shown.example");
+    let hidden = open_background(&r, &window, "https://hidden.example");
+    let page = r.app.engine_tab(&hidden).expect("a page");
+    r.engine.set_service_handler("ac_cli_owns_tab", |_, _| {
+        Ok(json!({ "owned": true, "shown": false }))
+    });
+    let hidden_id = hidden.to_string();
+    let reply = r.talk(move |c| c.call("offscreen", json!({ "tab": hidden_id })));
+    assert_eq!(reply["result"]["ok"], true, "{reply}");
+    live.store(1, Ordering::SeqCst);
+    r.engine.emit(service(
+        "cliControl",
+        json!({ "state": "on", "connections": 2 }),
+    ));
+    bury_behind_a_hard_overflow(&r.engine, page);
+    let host: &dyn ardia_ui::UiHost = r.app.as_ref();
     assert!(
         wait_pumping(
             &r,
-            || closes_of(&r.engine, page) > 0,
-            Duration::from_millis(4500)
+            || host.program_control_note().as_deref() == Some("Connected now: 1 session."),
+            Duration::from_secs(5)
         ),
-        "with no connection left, the off-screen tab closes"
+        "the app takes the count the engine reports after the loss, not the lost 2: {:?}",
+        host.program_control_note()
+    );
+    assert_eq!(closes_of(&r.engine, page), 0);
+    live.store(0, Ordering::SeqCst);
+    control_status(&r, 0);
+    assert!(
+        closes_once_idle(&r, page),
+        "the disconnect after a recovered connect still closes the off-screen tab"
     );
 }
 
@@ -1026,28 +1645,20 @@ fn a_cleanup_armed_before_a_reconnect_never_cancels_the_one_armed_after_it() {
     assert_eq!(reply["result"]["ok"], true, "{reply}");
     control_status(&r, 1);
     control_status(&r, 0);
-    assert!(!wait_pumping(
-        &r,
-        || closes_of(&r.engine, page) > 0,
-        Duration::from_millis(2500)
-    ));
+    r.idle_tick(Duration::from_millis(2_500));
+    assert_eq!(closes_of(&r.engine, page), 0);
     control_status(&r, 1);
     control_status(&r, 0);
-    assert!(
-        !wait_pumping(
-            &r,
-            || closes_of(&r.engine, page) > 0,
-            Duration::from_millis(3500)
-        ),
-        "the first timer, armed before the reconnect, closes nothing"
+    r.idle_tick(Duration::from_millis(3_500));
+    assert_eq!(
+        closes_of(&r.engine, page),
+        0,
+        "the first deadline, set before the reconnect, closes nothing"
     );
+    r.idle_tick(Duration::from_millis(1_500));
     assert!(
-        wait_pumping(
-            &r,
-            || closes_of(&r.engine, page) > 0,
-            Duration::from_millis(3500)
-        ),
-        "the cleanup armed after the reconnect still closes the off-screen tab 5 s after it"
+        closes_of(&r.engine, page) > 0,
+        "the cleanup after the reconnect still closes the off-screen tab 5 s after it"
     );
 }
 
@@ -1060,20 +1671,8 @@ fn queue_control_status(r: &Running, connections: u64) {
     }));
 }
 
-fn wait_without_draining(r: &Running, done: impl Fn() -> bool, limit: Duration) -> bool {
-    let deadline = Instant::now() + limit;
-    while Instant::now() < deadline {
-        r.app.poll_parked();
-        if done() {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    done()
-}
-
 #[test]
-fn an_old_timer_firing_before_a_queued_reconnect_is_drained_waits_out_5_s_of_real_idle() {
+fn an_old_timer_firing_before_a_queued_reconnect_is_drained_waits_out_5_s_of_idle() {
     let r = running();
     let window = r.main_window();
     r.open(&window, "https://shown.example");
@@ -1090,40 +1689,28 @@ fn an_old_timer_firing_before_a_queued_reconnect_is_drained_waits_out_5_s_of_rea
     assert_eq!(reply["result"]["ok"], true, "{reply}");
     control_status(&r, 1);
     control_status(&r, 0);
-    let armed = Instant::now();
-    assert!(!wait_pumping(
-        &r,
-        || closes_of(&r.engine, page) > 0,
-        Duration::from_millis(3000)
-    ));
+    r.idle_tick(Duration::from_millis(3_000));
+    assert_eq!(closes_of(&r.engine, page), 0);
     queue_control_status(&r, 1);
     queue_control_status(&r, 0);
-    let idle_from = Instant::now();
-    let old_timer_done = armed + CLOSE_AFTER + Duration::from_millis(800);
-    assert!(
-        !wait_without_draining(
-            &r,
-            || closes_of(&r.engine, page) > 0,
-            old_timer_done.saturating_duration_since(Instant::now())
-        ),
-        "the timer armed before the reconnect closes nothing while the reconnect is still queued"
+    let past_the_old_deadline = r.advance(Duration::from_millis(2_800));
+    r.app.tick_hidden_windows_at(past_the_old_deadline);
+    r.app.poll_parked();
+    assert_eq!(
+        closes_of(&r.engine, page),
+        0,
+        "the deadline set before the reconnect closes nothing while the reconnect is still queued"
     );
-    assert_eq!(closes_of(&r.engine, page), 0);
-    let quiet_until = idle_from + CLOSE_AFTER - Duration::from_millis(300);
-    assert!(
-        !wait_pumping(
-            &r,
-            || closes_of(&r.engine, page) > 0,
-            quiet_until.saturating_duration_since(Instant::now())
-        ),
+    pump(&r.app);
+    r.idle_tick(Duration::from_millis(1_900));
+    assert_eq!(
+        closes_of(&r.engine, page),
+        0,
         "nothing closes before 5 s of continuous idle"
     );
+    r.idle_tick(Duration::from_millis(300));
     assert!(
-        wait_pumping(
-            &r,
-            || closes_of(&r.engine, page) > 0,
-            Duration::from_millis(6500)
-        ),
+        closes_of(&r.engine, page) > 0,
         "the off-screen tab still closes once the connection count has stayed at zero for 5 s"
     );
 }
@@ -1141,6 +1728,781 @@ fn owns_from_shown_slots(r: &Running) {
             });
             Ok(json!({ "owned": true, "shown": shown }))
         });
+}
+
+fn offscreen_window_of(r: &Running) -> Option<ardia_engine::EngineWindowId> {
+    hidden_windows_made(r).into_iter().next()
+}
+
+fn hidden_windows_made(r: &Running) -> Vec<ardia_engine::EngineWindowId> {
+    r.engine
+        .calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            MockCall::Window(w, ardia_engine::WindowCommand::SetInternal { on: true }) => Some(w),
+            _ => None,
+        })
+        .collect()
+}
+
+fn hidden(r: &Running, window: ardia_engine::EngineWindowId) -> Option<HiddenState> {
+    r.app.hidden_state(window)
+}
+
+fn page_open(r: &Running, page: ardia_engine::EngineTabId) -> bool {
+    r.engine.tab_info(page).is_ok_and(|info| !info.closed)
+}
+
+fn moved_off_screen(r: &Running, url: &str) -> (TabId, ardia_engine::EngineTabId) {
+    let window = r.main_window();
+    let hidden = open_background(r, &window, url);
+    let page = r.app.engine_tab(&hidden).expect("a page");
+    let hidden_id = hidden.to_string();
+    let reply = r.talk(move |c| c.call("offscreen", json!({ "tab": hidden_id })));
+    assert_eq!(reply["result"]["ok"], true, "{reply}");
+    (hidden, page)
+}
+
+fn hold_second_ownership_check(r: &Running, page: ardia_engine::EngineTabId) {
+    let chrome = r.engine.tab_info(page).expect("info").tab_id;
+    let seen = std::sync::atomic::AtomicUsize::new(0);
+    r.engine.gate().hold(move |kind| {
+        let ardia_engine::mock_gate::HeldKind::Service { name, args, .. } = kind else {
+            return false;
+        };
+        name == "ac_cli_owns_tab"
+            && args["tab"].as_i64() == Some(i64::from(chrome))
+            && seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1
+    });
+}
+
+fn asking(path: std::path::PathBuf, tab: String) -> std::thread::JoinHandle<Value> {
+    std::thread::spawn(move || {
+        let stream = UnixStream::connect(&path).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let mut client = Client {
+            writer: stream.try_clone().unwrap(),
+            reader: BufReader::new(stream),
+            id: 0,
+            events: Vec::new(),
+        };
+        client.call("offscreen", json!({ "tab": tab }))
+    })
+}
+
+struct Staying {
+    replies: std::sync::mpsc::Receiver<Value>,
+    leave: std::sync::mpsc::Sender<()>,
+    client: std::thread::JoinHandle<()>,
+}
+
+fn asking_and_staying(path: std::path::PathBuf, tab: String) -> Staying {
+    calling_and_staying(path, "offscreen", json!({ "tab": tab }))
+}
+
+fn calling_and_staying(path: std::path::PathBuf, method: &'static str, params: Value) -> Staying {
+    staying(path, move |client| client.call(method, params))
+}
+
+fn queued_and_staying(r: &Running, method: &'static str, params: Value) -> Staying {
+    let (connected, on_connect) = std::sync::mpsc::channel();
+    let (go, on_go) = std::sync::mpsc::channel::<()>();
+    let staying = staying(r.path.clone(), move |client| {
+        let _ = client.call("profile", json!({}));
+        let _ = connected.send(());
+        let _ = on_go.recv_timeout(Duration::from_secs(20));
+        client.call(method, params)
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while on_connect.try_recv().is_err() {
+        assert!(Instant::now() < deadline, "the client never connected");
+        pump(&r.app);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    pump(&r.app);
+    let before = r.app.queued_jobs();
+    go.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while r.app.queued_jobs() <= before {
+        assert!(
+            Instant::now() < deadline,
+            "the request never reached the queue"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    staying
+}
+
+fn staying(
+    path: std::path::PathBuf,
+    script: impl FnOnce(&mut Client) -> Value + Send + 'static,
+) -> Staying {
+    let (reply, replies) = std::sync::mpsc::channel();
+    let (leave, stay) = std::sync::mpsc::channel::<()>();
+    let client = std::thread::spawn(move || {
+        let stream = UnixStream::connect(&path).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let mut client = Client {
+            writer: stream.try_clone().unwrap(),
+            reader: BufReader::new(stream),
+            id: 0,
+            events: Vec::new(),
+        };
+        let _ = reply.send(script(&mut client));
+        let _ = stay.recv_timeout(Duration::from_secs(30));
+    });
+    Staying {
+        replies,
+        leave,
+        client,
+    }
+}
+
+impl Staying {
+    fn reply_while_pumping(&self, r: &Running) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            pump(&r.app);
+            r.app.poll_parked();
+            if let Ok(reply) = self.replies.try_recv() {
+                return reply;
+            }
+            assert!(Instant::now() < deadline, "no reply");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn leave(self) {
+        let _ = self.leave.send(());
+        self.client.join().unwrap();
+    }
+}
+
+fn flood_past_overflow(engine: &MockBrowserEngine, tab: ardia_engine::EngineTabId) {
+    for _ in 0..160 {
+        engine.emit(EngineEvent::Unresponsive { tab });
+    }
+}
+
+#[test]
+fn a_tab_that_cannot_be_adopted_leaves_no_empty_hidden_window() {
+    let r = running();
+    let window = r.main_window();
+    r.open(&window, "https://shown.example");
+    let hidden_tab = open_background(&r, &window, "https://hidden.example");
+    let page = r.app.engine_tab(&hidden_tab).expect("a page");
+    owns_from_shown_slots(&r);
+    r.engine
+        .force_adoption(page, Some(ardia_engine::Adoption::Refused));
+    let hidden_id = hidden_tab.to_string();
+    let reply = r.talk(move |c| c.call("offscreen", json!({ "tab": hidden_id })));
+    pump(&r.app);
+    assert_eq!(
+        error(&reply),
+        (
+            "refused".into(),
+            "Ardia couldn't take that tab off-screen.".into()
+        ),
+        "{reply}"
+    );
+    let made = offscreen_window_of(&r).expect("an off-screen window was made");
+    assert_eq!(
+        hidden(&r, made),
+        None,
+        "the window made for a tab it couldn't take closed and its WindowClosed ended it"
+    );
+    assert!(page_open(&r, page), "the tab itself stays where it was");
+}
+
+#[test]
+fn a_refused_request_never_closes_the_hidden_window_another_request_is_moving_into() {
+    let r = running();
+    let window = r.main_window();
+    r.open(&window, "https://shown.example");
+    let waiting = open_background(&r, &window, "https://waiting.example");
+    let refused = open_background(&r, &window, "https://refused.example");
+    let waiting_page = r.app.engine_tab(&waiting).expect("a page");
+    let refused_page = r.app.engine_tab(&refused).expect("a page");
+    owns_from_shown_slots(&r);
+    r.engine
+        .force_adoption(refused_page, Some(ardia_engine::Adoption::Refused));
+    hold_second_ownership_check(&r, waiting_page);
+    let first = asking(r.path.clone(), waiting.to_string());
+    assert!(wait_pumping(
+        &r,
+        || !r.engine.gate().held().is_empty(),
+        Duration::from_secs(10)
+    ));
+    let second = asking(r.path.clone(), refused.to_string());
+    assert!(wait_pumping(
+        &r,
+        || second.is_finished(),
+        Duration::from_secs(10)
+    ));
+    let turned_down = second.join().unwrap();
+    assert_eq!(
+        error(&turned_down),
+        (
+            "refused".into(),
+            "Ardia couldn't take that tab off-screen.".into()
+        ),
+        "{turned_down}"
+    );
+    r.engine.gate().stop_holding();
+    r.engine.gate().release_all();
+    assert!(wait_pumping(
+        &r,
+        || first.is_finished(),
+        Duration::from_secs(10)
+    ));
+    let moved = first.join().unwrap();
+    assert_eq!(moved["result"]["ok"], true, "{moved}");
+    let offscreen = offscreen_window_of(&r).expect("the hidden window");
+    assert_eq!(
+        hidden(&r, offscreen),
+        Some(HiddenState::Idle),
+        "the window the first request moved its tab into stays"
+    );
+    assert!(page_open(&r, waiting_page));
+}
+
+#[test]
+fn an_off_screen_tab_whose_close_is_held_back_is_asked_again_until_it_closes() {
+    let r = running();
+    r.open(&r.main_window(), "https://shown.example");
+    owns_from_shown_slots(&r);
+    let (_hidden, page) = moved_off_screen(&r, "https://hidden.example");
+    let offscreen = offscreen_window_of(&r).expect("an off-screen window");
+    r.engine.hold_closes(page, true);
+    r.app.begin_offscreen_cleanup();
+    pump(&r.app);
+    assert_eq!(closes_of(&r.engine, page), 1);
+    for asked in 2..=6 {
+        r.app.tick_hidden_windows_at(r.later());
+        pump(&r.app);
+        assert_eq!(closes_of(&r.engine, page), asked, "there is no last try");
+    }
+    assert_eq!(hidden(&r, offscreen), Some(HiddenState::Closing));
+    r.engine.hold_closes(page, false);
+    r.app.tick_hidden_windows_at(r.later());
+    pump(&r.app);
+    assert!(!page_open(&r, page));
+    assert_eq!(
+        hidden(&r, offscreen),
+        None,
+        "once its tab is gone, the empty window closes and its WindowClosed ends it"
+    );
+}
+
+#[test]
+fn a_hidden_window_whose_close_is_held_back_is_asked_again_until_it_closes() {
+    let r = running();
+    r.open(&r.main_window(), "https://shown.example");
+    owns_from_shown_slots(&r);
+    let (_hidden, page) = moved_off_screen(&r, "https://hidden.example");
+    let offscreen = offscreen_window_of(&r).expect("an off-screen window");
+    r.engine.hold_window_closes(offscreen, true);
+    r.app.begin_offscreen_cleanup();
+    pump(&r.app);
+    assert!(!page_open(&r, page), "the tab closed");
+    r.app.tick_hidden_windows_at(r.later());
+    pump(&r.app);
+    assert_eq!(
+        hidden(&r, offscreen),
+        Some(HiddenState::Closing),
+        "a close request isn't a close"
+    );
+    r.engine.hold_window_closes(offscreen, false);
+    r.app.tick_hidden_windows_at(r.later());
+    pump(&r.app);
+    assert_eq!(hidden(&r, offscreen), None, "asked again, it closed");
+}
+
+#[test]
+fn a_reconnect_while_a_window_is_closing_defers_its_closes_until_devtools_leaves_and_never_reuses_it()
+ {
+    let r = running();
+    r.open(&r.main_window(), "https://shown.example");
+    owns_from_shown_slots(&r);
+    let (_first, page) = moved_off_screen(&r, "https://first.example");
+    let offscreen = offscreen_window_of(&r).expect("an off-screen window");
+    r.engine.hold_closes(page, true);
+    r.app.begin_offscreen_cleanup();
+    pump(&r.app);
+    assert_eq!(closes_of(&r.engine, page), 1);
+    control_status(&r, 1);
+    r.app.tick_hidden_windows_at(r.later());
+    pump(&r.app);
+    control_status(&r, 2);
+    r.app.tick_hidden_windows_at(r.later());
+    pump(&r.app);
+    assert_eq!(
+        closes_of(&r.engine, page),
+        1,
+        "nothing is closed under a DevTools client that came back, however its count changes"
+    );
+    let (_next, next_page) = moved_off_screen(&r, "https://next.example");
+    let made = hidden_windows_made(&r);
+    assert_eq!(
+        made.len(),
+        2,
+        "a closing window isn't handed to a new request"
+    );
+    assert!(page_open(&r, next_page));
+    control_status(&r, 0);
+    r.app.tick_hidden_windows_at(r.later());
+    pump(&r.app);
+    assert_eq!(
+        closes_of(&r.engine, page),
+        2,
+        "once DevTools leaves, the closing window is asked again"
+    );
+    r.engine.hold_closes(page, false);
+    r.app.tick_hidden_windows_at(r.later());
+    pump(&r.app);
+    assert!(!page_open(&r, page));
+    assert_eq!(
+        hidden(&r, offscreen),
+        None,
+        "the first window still finishes closing"
+    );
+}
+
+#[test]
+fn a_request_still_queued_when_the_socket_gives_up_moves_nothing() {
+    let r = running();
+    let window = r.main_window();
+    r.open(&window, "https://shown.example");
+    let waiting = open_background(&r, &window, "https://waiting.example");
+    owns_from_shown_slots(&r);
+    let staying = queued_and_staying(&r, "offscreen", json!({ "tab": waiting.to_string() }));
+    r.advance(Duration::from_secs(60));
+    let reply = staying.reply_while_pumping(&r);
+    assert_eq!(
+        error(&reply),
+        (
+            "failed".into(),
+            ardia_app::control_protocol::NO_ANSWER_IN_TIME.into()
+        ),
+        "{reply}"
+    );
+    assert!(
+        hidden_windows_made(&r).is_empty(),
+        "the request that waited in the queue past its deadline never ran, though its connection is still open"
+    );
+    assert!(
+        r.app.engine_tab(&waiting).is_some(),
+        "the tab stays where it was"
+    );
+    staying.leave();
+}
+
+#[test]
+fn a_request_outside_the_method_table_still_queued_when_the_socket_gives_up_never_reaches_the_engine()
+ {
+    let r = running();
+    let staying = queued_and_staying(&r, ardia_app::control_methods::DEVTOOLS_ENDPOINT, json!({}));
+    r.advance(Duration::from_secs(60));
+    let reply = staying.reply_while_pumping(&r);
+    assert_eq!(error(&reply).0, "failed", "{reply}");
+    let asked = r
+        .engine
+        .calls()
+        .into_iter()
+        .filter(|call| matches!(call, MockCall::Service { name, .. } if name == ardia_app::control_methods::DEVTOOLS_ENDPOINT_CALL))
+        .count();
+    assert_eq!(
+        asked, 0,
+        "the queued request ran under its expired ticket and was refused, though its connection is still open"
+    );
+    staying.leave();
+}
+
+#[test]
+fn a_request_that_runs_out_of_time_moves_nothing_even_when_its_reply_comes_late() {
+    let r = running();
+    let window = r.main_window();
+    r.open(&window, "https://shown.example");
+    let waiting = open_background(&r, &window, "https://waiting.example");
+    let waiting_page = r.app.engine_tab(&waiting).expect("a page");
+    owns_from_shown_slots(&r);
+    hold_second_ownership_check(&r, waiting_page);
+    let staying = asking_and_staying(r.path.clone(), waiting.to_string());
+    assert!(wait_pumping(
+        &r,
+        || !r.engine.gate().held().is_empty(),
+        Duration::from_secs(10)
+    ));
+    r.advance(Duration::from_secs(60));
+    r.engine.gate().stop_holding();
+    r.engine.gate().release_all();
+    let reply = staying.reply_while_pumping(&r);
+    assert!(reply.get("error").is_some(), "{reply}");
+    pump(&r.app);
+    let made = hidden_windows_made(&r);
+    assert_eq!(made.len(), 1);
+    assert!(
+        r.app.engine_tab(&waiting).is_some(),
+        "a reply after the deadline moves nothing, though the connection is still open"
+    );
+    assert!(page_open(&r, waiting_page));
+    assert_eq!(
+        hidden(&r, made[0]),
+        None,
+        "the window made for the request that ran out of time closed"
+    );
+    staying.leave();
+}
+
+#[test]
+fn a_profile_delete_confirmed_after_its_deadline_deletes_nothing() {
+    let r = running();
+    let work = r
+        .app
+        .dispatch_action(Action::CreateProfile {
+            name: "Work".into(),
+            color: None,
+            icon: None,
+        })
+        .unwrap()
+        .profile
+        .expect("a profile");
+    pump(&r.app);
+    r.app.hold_confirmations();
+    let staying = calling_and_staying(
+        r.path.clone(),
+        "profiles.delete",
+        json!({ "profile": work.to_string() }),
+    );
+    assert!(wait_pumping(
+        &r,
+        || r.app.held_confirmations() == 1,
+        Duration::from_secs(10)
+    ));
+    r.advance(Duration::from_secs(600));
+    r.app.answer_held_confirmations(true);
+    let reply = staying.reply_while_pumping(&r);
+    assert_eq!(
+        error(&reply),
+        (
+            "failed".into(),
+            ardia_app::control_protocol::NO_ANSWER_IN_TIME.into()
+        ),
+        "{reply}"
+    );
+    assert!(
+        r.app.store().snapshot().profiles.contains_key(&work),
+        "a yes that comes after the socket gave up deletes nothing"
+    );
+    staying.leave();
+}
+
+#[test]
+fn a_devtools_send_that_finishes_after_its_deadline_still_answers_its_result() {
+    let r = running();
+    let window = r.main_window();
+    let tab = r.open(&window, "https://inspect.example");
+    r.engine
+        .set_service_handler("ac_cli_devtools_open", |_, _| {
+            Ok(json!({ "session": 31, "targetId": "TARGET" }))
+        });
+    r.engine
+        .set_service_handler("ac_cli_devtools_send", |_, args| {
+            Ok(json!({ "result": { "echo": args["method"] } }))
+        });
+    r.engine.gate().hold(|kind| {
+        matches!(kind, ardia_engine::mock_gate::HeldKind::Service { name, .. } if name == "ac_cli_devtools_send")
+    });
+    let tab_id = tab.to_string();
+    let staying = staying(r.path.clone(), move |client| {
+        let attached = client.call("devtools.attach", json!({ "tab": tab_id }));
+        assert_eq!(attached["result"]["session"], 31, "{attached}");
+        client.call(
+            "devtools.send",
+            json!({ "session": 31, "method": "Runtime.evaluate", "params": { "expression": "1" } }),
+        )
+    });
+    assert!(wait_pumping(
+        &r,
+        || !r.engine.gate().held().is_empty(),
+        Duration::from_secs(10)
+    ));
+    r.advance(Duration::from_secs(600));
+    r.engine.gate().stop_holding();
+    r.engine.gate().release_all();
+    let reply = staying.reply_while_pumping(&r);
+    assert_eq!(
+        reply["result"]["result"]["echo"], "Runtime.evaluate",
+        "a command that already ran answers what it did: {reply}"
+    );
+    staying.leave();
+}
+
+#[test]
+fn a_tab_leaving_another_window_stays_in_its_hidden_window() {
+    let r = running();
+    r.open(&r.main_window(), "https://shown.example");
+    owns_from_shown_slots(&r);
+    let (_hidden, page) = moved_off_screen(&r, "https://hidden.example");
+    let offscreen = offscreen_window_of(&r).expect("an off-screen window");
+    r.engine.emit(EngineEvent::TabRemoved {
+        window: ardia_engine::EngineWindowId::from_raw(9_999).expect("an id"),
+        tab: page,
+    });
+    pump(&r.app);
+    r.engine.hold_closes(page, true);
+    r.app.begin_offscreen_cleanup();
+    pump(&r.app);
+    assert_eq!(
+        closes_of(&r.engine, page),
+        1,
+        "the hidden window still knows its tab and asks it to close"
+    );
+    assert_eq!(hidden(&r, offscreen), Some(HiddenState::Closing));
+}
+
+#[test]
+fn a_hidden_window_whose_last_tab_closes_on_its_own_closes_while_devtools_stays_connected() {
+    let r = running();
+    r.open(&r.main_window(), "https://shown.example");
+    owns_from_shown_slots(&r);
+    let (_hidden, page) = moved_off_screen(&r, "https://hidden.example");
+    let offscreen = offscreen_window_of(&r).expect("an off-screen window");
+    assert_eq!(hidden(&r, offscreen), Some(HiddenState::Idle));
+    control_status(&r, 1);
+    r.engine
+        .tab_command(page, ardia_engine::TabCommand::CloseNow)
+        .expect("the page closes");
+    pump(&r.app);
+    assert!(!page_open(&r, page), "the tab closed");
+    assert_eq!(
+        hidden(&r, offscreen),
+        None,
+        "an idle window left empty closes, so it never holds its profile"
+    );
+}
+
+#[test]
+fn a_cleanup_that_skips_a_reserved_window_closes_it_when_the_request_ends() {
+    let r = running();
+    let window = r.main_window();
+    r.open(&window, "https://shown.example");
+    let waiting = open_background(&r, &window, "https://waiting.example");
+    let waiting_page = r.app.engine_tab(&waiting).expect("a page");
+    owns_from_shown_slots(&r);
+    hold_second_ownership_check(&r, waiting_page);
+    let client = asking(r.path.clone(), waiting.to_string());
+    assert!(wait_pumping(
+        &r,
+        || !r.engine.gate().held().is_empty(),
+        Duration::from_secs(10)
+    ));
+    let offscreen = offscreen_window_of(&r).expect("the reserved window");
+    r.app.begin_offscreen_cleanup();
+    pump(&r.app);
+    assert_eq!(
+        hidden(&r, offscreen),
+        Some(HiddenState::Reserved(1)),
+        "cleanup leaves a reserved window alone"
+    );
+    r.engine.gate().stop_holding();
+    r.engine.gate().release_all();
+    assert!(wait_pumping(
+        &r,
+        || client.is_finished(),
+        Duration::from_secs(10)
+    ));
+    let reply = client.join().unwrap();
+    assert_eq!(reply["result"]["ok"], true, "{reply}");
+    pump(&r.app);
+    assert!(
+        !page_open(&r, waiting_page),
+        "the cleanup the reservation held back runs when it ends"
+    );
+    assert_eq!(hidden(&r, offscreen), None);
+}
+
+#[test]
+fn a_hidden_window_whose_close_event_was_lost_is_settled_from_the_engine_after_an_overflow() {
+    let engine = MockBrowserEngine::with_bus(ardia_engine::EventBus::with_capacity(32));
+    engine.run_with_args(&[]).expect("the mock starts");
+    let r = running_on(engine);
+    r.open(&r.main_window(), "https://shown.example");
+    owns_from_shown_slots(&r);
+    let (_hidden, page) = moved_off_screen(&r, "https://hidden.example");
+    let offscreen = offscreen_window_of(&r).expect("an off-screen window");
+    r.engine.hold_window_closes(offscreen, true);
+    r.app.begin_offscreen_cleanup();
+    pump(&r.app);
+    assert!(!page_open(&r, page));
+    assert_eq!(hidden(&r, offscreen), Some(HiddenState::Closing));
+    r.engine.hold_window_closes(offscreen, false);
+    r.app.tick_hidden_windows_at(r.later());
+    flood_past_overflow(&r.engine, page);
+    pump(&r.app);
+    assert_eq!(
+        hidden(&r, offscreen),
+        None,
+        "the engine says the window is gone, so the lost WindowClosed doesn't keep it"
+    );
+}
+
+#[test]
+fn a_quit_pauses_hidden_window_closes_and_a_cancelled_quit_resumes_them() {
+    let r = running();
+    r.open(&r.main_window(), "https://shown.example");
+    owns_from_shown_slots(&r);
+    let (_hidden, page) = moved_off_screen(&r, "https://hidden.example");
+    let offscreen = offscreen_window_of(&r).expect("an off-screen window");
+    r.engine.hold_closes(page, true);
+    r.app.begin_offscreen_cleanup();
+    pump(&r.app);
+    assert_eq!(closes_of(&r.engine, page), 1);
+    r.engine.emit(EngineEvent::WillShutDown);
+    pump(&r.app);
+    r.app.tick_hidden_windows_at(r.later());
+    pump(&r.app);
+    assert_eq!(
+        closes_of(&r.engine, page),
+        1,
+        "nothing is asked while quitting"
+    );
+    r.engine.emit(EngineEvent::QuitCancelled);
+    pump(&r.app);
+    assert_eq!(
+        closes_of(&r.engine, page),
+        2,
+        "a cancelled quit asks again at once"
+    );
+    r.engine.hold_closes(page, false);
+    r.app.tick_hidden_windows_at(r.later());
+    pump(&r.app);
+    assert_eq!(hidden(&r, offscreen), None);
+}
+
+#[test]
+fn a_quit_begun_and_cancelled_within_one_pump_still_resumes_the_closes() {
+    let r = running();
+    r.open(&r.main_window(), "https://shown.example");
+    owns_from_shown_slots(&r);
+    let (_hidden, page) = moved_off_screen(&r, "https://hidden.example");
+    let offscreen = offscreen_window_of(&r).expect("an off-screen window");
+    r.engine.hold_closes(page, true);
+    r.app.begin_offscreen_cleanup();
+    pump(&r.app);
+    assert_eq!(closes_of(&r.engine, page), 1);
+    r.engine.emit(EngineEvent::WillShutDown);
+    r.engine.emit(EngineEvent::QuitCancelled);
+    pump(&r.app);
+    assert!(
+        !r.app.is_shutting_down(),
+        "replaying the quit after its cancellation doesn't quit again"
+    );
+    assert_eq!(closes_of(&r.engine, page), 2, "the cancellation asks again");
+    r.engine.hold_closes(page, false);
+    r.app.tick_hidden_windows_at(r.later());
+    pump(&r.app);
+    assert_eq!(hidden(&r, offscreen), None);
+}
+
+#[test]
+fn a_cancelled_quit_lost_in_an_overflow_still_resumes_the_closes() {
+    let engine = MockBrowserEngine::with_bus(ardia_engine::EventBus::with_capacity(32));
+    engine.run_with_args(&[]).expect("the mock starts");
+    let r = running_on(engine);
+    r.open(&r.main_window(), "https://shown.example");
+    owns_from_shown_slots(&r);
+    let (_hidden, page) = moved_off_screen(&r, "https://hidden.example");
+    let offscreen = offscreen_window_of(&r).expect("an off-screen window");
+    r.engine.hold_closes(page, true);
+    r.app.begin_offscreen_cleanup();
+    pump(&r.app);
+    assert_eq!(closes_of(&r.engine, page), 1);
+    r.engine.emit(EngineEvent::WillShutDown);
+    pump(&r.app);
+    r.app.tick_hidden_windows_at(r.later());
+    pump(&r.app);
+    assert_eq!(
+        closes_of(&r.engine, page),
+        1,
+        "nothing is asked while quitting"
+    );
+    r.engine.emit(EngineEvent::QuitCancelled);
+    flood_past_overflow(&r.engine, page);
+    pump(&r.app);
+    r.app.tick_hidden_windows_at(r.later());
+    pump(&r.app);
+    assert!(
+        closes_of(&r.engine, page) >= 2,
+        "the owner reads the shutdown state itself, so a lost cancellation can't strand it"
+    );
+    r.engine.hold_closes(page, false);
+    r.app.tick_hidden_windows_at(r.later());
+    pump(&r.app);
+    assert_eq!(hidden(&r, offscreen), None);
+}
+
+#[test]
+fn a_tab_whose_removal_was_lost_while_listing_failed_is_settled_once_the_listing_recovers() {
+    let r = running();
+    r.open(&r.main_window(), "https://shown.example");
+    owns_from_shown_slots(&r);
+    let (_hidden, page) = moved_off_screen(&r, "https://hidden.example");
+    let offscreen = offscreen_window_of(&r).expect("an off-screen window");
+    control_status(&r, 1);
+    r.engine.fail_tab_listing(offscreen, true);
+    r.engine.remove_tab_losing_its_events(page);
+    r.engine.emit(EngineEvent::EventsDropped {
+        count: 1,
+        resync: true,
+    });
+    pump(&r.app);
+    r.app.tick_hidden_windows_at(r.later());
+    pump(&r.app);
+    assert_eq!(
+        hidden(&r, offscreen),
+        Some(HiddenState::Idle),
+        "a failed listing leaves an idle window until a retry can confirm it is empty"
+    );
+    r.engine.fail_tab_listing(offscreen, false);
+    r.app.tick_hidden_windows_at(r.later());
+    pump(&r.app);
+    assert_eq!(
+        hidden(&r, offscreen),
+        None,
+        "the next retry lists the window empty, closes it and sees it gone"
+    );
+}
+
+#[test]
+fn cleanup_never_closes_a_moved_tab_when_the_hidden_window_listing_fails() {
+    let r = running();
+    let shown = r.main_window();
+    r.open(&shown, "https://shown.example");
+    owns_from_shown_slots(&r);
+    let (_hidden, page) = moved_off_screen(&r, "https://hidden.example");
+    let offscreen = offscreen_window_of(&r).expect("an off-screen window");
+    let shown = r.app.engine_window(&shown).unwrap();
+    r.engine.fail_tab_listing(offscreen, true);
+    r.engine.adopt_tab(shown, page).unwrap();
+
+    r.app.begin_offscreen_cleanup();
+    assert!(page_open(&r, page));
+    assert_eq!(closes_of(&r.engine, page), 0);
+    assert_eq!(hidden(&r, offscreen), Some(HiddenState::Closing));
+    pump(&r.app);
+    assert!(page_open(&r, page));
+    assert_eq!(hidden(&r, offscreen), Some(HiddenState::Closing));
+
+    r.engine.fail_tab_listing(offscreen, false);
+    r.app.tick_hidden_windows_at(r.later());
+    pump(&r.app);
+    assert!(page_open(&r, page));
+    assert_eq!(hidden(&r, offscreen), None);
 }
 
 #[test]

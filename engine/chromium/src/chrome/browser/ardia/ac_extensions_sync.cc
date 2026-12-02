@@ -119,6 +119,10 @@ ExtensionSync::ExtensionSync(Profile* profile) : ProfileState(profile) {
   observation_.Observe(ExtensionRegistry::Get(profile));
   for (const auto& extension :
        ExtensionRegistry::Get(profile)->GenerateInstalledExtensionsSet()) {
+    if (Prefs()->ReadPrefAsDict(extension->id(), kSyncApproval)) {
+      Prefs()->UpdateExtensionPref(extension->id(), kSyncApproval,
+                                   std::nullopt);
+    }
     if (Prefs()->ReadPrefAsDict(extension->id(), kSyncDesired)) {
       SettleSoon(extension->id());
     }
@@ -223,8 +227,8 @@ void ExtensionSync::OnExtensionInstalled(content::BrowserContext* context,
   if (desired) {
     Prefs()->UpdateExtensionPref(id, kSyncDesired, std::nullopt);
   }
-  if (is_update && Prefs()->ReadPrefAsDict(id, kSyncApproval)) {
-    SettleSoon(id);
+  if (Prefs()->ReadPrefAsDict(id, kSyncApproval)) {
+    Prefs()->UpdateExtensionPref(id, kSyncApproval, std::nullopt);
   }
   if (!is_update && Syncable(profile(), extension)) {
     Intent(id, "installed");
@@ -259,45 +263,19 @@ void ExtensionSync::Settle(const std::string& id) {
           Prefs()->ReadPrefAsDict(id, kSyncDesired)) {
     desired = stored->Clone();
   }
-  const Approval stored_approval =
-      ApprovalFrom(Prefs()->ReadPrefAsDict(id, kSyncApproval));
-  const Approval approval =
-      desired ? ApprovalFrom(desired->FindDict("approval")) : stored_approval;
   const Extension* extension = Installed(profile(), id);
   if (!extension || !Syncable(profile(), extension)) {
     return;
   }
   Prefs()->UpdateExtensionPref(id, kSyncDesired, std::nullopt);
-  if (approval.Matches(extension)) {
-    GrantApproved(extension);
-  }
-  extension = Installed(profile(), id);
-  if (extension && stored_approval.version.IsValid() &&
-      extension->version().CompareTo(stored_approval.version) >= 0) {
+  if (Prefs()->ReadPrefAsDict(id, kSyncApproval)) {
     Prefs()->UpdateExtensionPref(id, kSyncApproval, std::nullopt);
-  }
-  if (!extension) {
-    return;
   }
   const base::DictValue* record =
       desired ? desired->FindDict("record") : nullptr;
   if (std::optional<bool> pin =
           record ? record->FindBool("pin") : std::nullopt) {
     SetPinned(profile(), id, *pin);
-  }
-}
-
-void ExtensionSync::GrantApproved(const Extension* extension) {
-  const std::string id = extension->id();
-  ExtensionPrefs* prefs = Prefs();
-  if (!prefs->HasDisableReason(id, reason::DISABLE_PERMISSIONS_INCREASE)) {
-    return;
-  }
-  extensions::PermissionsUpdater(profile()).GrantActivePermissions(extension);
-  prefs->RemoveDisableReason(id, reason::DISABLE_PERMISSIONS_INCREASE);
-  if (prefs->GetDisableReasons(id).empty() &&
-      !Policy(profile())->MustRemainDisabled(extension, nullptr)) {
-    extensions::ExtensionRegistrar::Get(profile())->EnableExtension(id);
   }
 }
 

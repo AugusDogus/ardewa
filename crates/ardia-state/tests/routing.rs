@@ -223,3 +223,85 @@ fn air_traffic_rules_are_saved_to_their_own_document() {
     let (again, _) = BrowserStore::open(DataDir::new(dir.path()), LoadOptions::default()).unwrap();
     assert_eq!(again.snapshot().air_traffic.rules.len(), 3);
 }
+#[test]
+fn incoming_links_follow_tab_activation_across_profiles_in_the_focused_window() {
+    let mut w = World::new();
+    let window = w.open();
+    let personal = w.default_profile();
+    let personal_tab = w.open_tab(&window, "https://personal.example/");
+    let work = w
+        .act(Action::CreateProfile {
+            name: "Work".into(),
+            color: None,
+            icon: None,
+        })
+        .profile
+        .unwrap();
+    w.act(Action::SwitchProfile {
+        window: window.clone(),
+        profile: work.clone(),
+    });
+    let work_tab = w.open_tab(&window, "https://work.example/");
+    w.act(Action::SetAirTraffic {
+        config: rules(&work, "missing"),
+    });
+    for (tab, profile) in [
+        (personal_tab.clone(), personal.clone()),
+        (work_tab, work.clone()),
+        (personal_tab, personal),
+    ] {
+        w.act(Action::ActivateTab { tab });
+        assert_eq!(w.state.windows[&window].profile_id, profile);
+        let decision = w.state.route_link("https://news.example/", &mail());
+        assert_eq!(decision.profile_id, profile);
+        assert_eq!(decision.by, None);
+        let rule = w
+            .state
+            .route_link("https://github.com/ardia-browser/ardia", &slack());
+        assert_eq!(rule.profile_id, work);
+        assert!(matches!(rule.by, Some(RoutedBy::Rule(_))));
+    }
+    w.act(Action::OpenWindow {
+        kind: WindowKind::LittleArdia,
+        profile: Some(work),
+        url: Some("https://little.example/".into()),
+        frame: None,
+    });
+    assert_eq!(
+        w.state
+            .route_link("https://news.example/", &mail())
+            .profile_id,
+        w.default_profile()
+    );
+}
+
+#[test]
+fn opening_little_ardia_does_not_let_a_background_profile_switch_route_the_next_link() {
+    let mut w = World::new();
+    let background = w.open();
+    let front = w.open();
+    let work = w
+        .act(Action::CreateProfile {
+            name: "Work".into(),
+            color: None,
+            icon: None,
+        })
+        .profile
+        .unwrap();
+    w.act(Action::SwitchProfile {
+        window: background,
+        profile: work,
+    });
+    assert_eq!(w.state.focus_order.first(), Some(&front));
+    for _ in 0..2 {
+        let decision = w.state.route_link("https://news.example/", &mail());
+        assert_eq!(decision.profile_id, w.default_profile());
+        assert_eq!(decision.open, OpenAs::LittleArdia);
+        w.act(Action::OpenWindow {
+            kind: WindowKind::LittleArdia,
+            profile: Some(decision.profile_id),
+            url: Some("https://news.example/".into()),
+            frame: None,
+        });
+    }
+}

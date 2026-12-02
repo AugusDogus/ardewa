@@ -179,7 +179,7 @@ fn a_setting_beside_a_bulk_change_over_the_read_cap_survives_quit_and_relaunch()
 
 #[test]
 fn a_setting_whose_own_step_is_refused_is_never_shown_as_applied() {
-    let _started = crate::telemetry::test_client::start(true);
+    let _started = crate::telemetry::test_client::start_shared(true);
     refused_counted();
     let (data, _folder, fs, on) = set_up(SMALL_CAP);
     fs.lower_to(64);
@@ -200,4 +200,137 @@ fn a_setting_whose_own_step_is_refused_is_never_shown_as_applied() {
     drop(on);
     let relaunched = engine(data.path(), fs);
     assert!(!history_synced(&relaunched));
+}
+
+#[test]
+fn a_background_save_while_a_setting_waits_never_carries_it_past_its_refusal() {
+    let _quiet = crate::telemetry::test_client::quiet_unless_counting();
+    let (data, _folder, fs, on) = set_up(SMALL_CAP);
+    let saver = Arc::downgrade(&on);
+    let lowered = fs.clone();
+    on.hooks.lock().setting_staged = Some(Box::new(move || {
+        if let Some(engine) = saver.upgrade() {
+            assert!(engine.save_doc_now().is_ok());
+        }
+        lowered.lower_to(64);
+    }));
+    on.queue_type_synced("history", false);
+    assert!(on.setting_edits_saved());
+    assert!(history_synced(&on), "a refused setting stayed applied");
+    fs.lower_to(SMALL_CAP);
+    assert!(on.save_doc_now().is_ok());
+    drop(on);
+    let relaunched = engine(data.path(), fs);
+    assert!(
+        history_synced(&relaunched),
+        "a background save wrote the refused setting"
+    );
+}
+
+#[test]
+fn a_setting_saved_while_the_old_sync_files_wait_writes_only_that_setting() {
+    let _quiet = crate::telemetry::test_client::quiet_unless_counting();
+    let data = tempfile::tempdir().unwrap();
+    let from =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/sync_engine/store/fixtures/with-device");
+    for entry in std::fs::read_dir(&from).unwrap() {
+        let entry = entry.unwrap();
+        std::fs::copy(entry.path(), data.path().join(entry.file_name())).unwrap();
+    }
+    let fs = Arc::new(CappedReads {
+        cap: AtomicU64::new(RealFs.read_cap()),
+    });
+    let waiting = engine(data.path(), fs);
+    assert!(waiting.inner.lock().writer.deferred());
+    waiting.doc.lock().folder = Some("/unsaved/elsewhere".into());
+    let history_off: super::commits::DocOp = Arc::new(|doc: &mut ardia_state::sync::SyncDoc| {
+        doc.types.insert("history".to_owned(), false);
+        true
+    });
+    assert!(waiting.save_setting_alone(&history_off).is_ok());
+    let saved = super::store::migrate::legacy_doc(&RealFs, data.path()).unwrap();
+    assert_eq!(saved.types.get("history"), Some(&false));
+    assert_ne!(
+        saved.folder.as_deref(),
+        Some("/unsaved/elsewhere"),
+        "the setting's save carried an unrelated edit"
+    );
+    let live = waiting.doc.lock().clone();
+    assert_eq!(live.types.get("history"), Some(&false));
+    assert_eq!(live.folder.as_deref(), Some("/unsaved/elsewhere"));
+}
+
+#[test]
+fn a_setting_already_in_the_working_doc_still_reaches_the_store() {
+    let _quiet = crate::telemetry::test_client::quiet_unless_counting();
+    let (_data, _folder, _fs, on) = set_up(SMALL_CAP);
+    pend_a_bulk_scope_change(&on);
+    on.doc.lock().types.insert("history".to_owned(), false);
+    on.queue_type_synced("history", false);
+    assert!(on.setting_edits_saved());
+    let saved = on
+        .inner
+        .lock()
+        .writer
+        .head()
+        .and_then(|head| head.doc.types.get("history").copied());
+    assert_eq!(
+        saved,
+        Some(false),
+        "the setting was acknowledged without reaching the store"
+    );
+}
+
+#[test]
+fn a_profile_setting_for_a_link_that_is_gone_is_refused() {
+    let _quiet = crate::telemetry::test_client::quiet_unless_counting();
+    let (_data, _folder, _fs, on) = set_up(SMALL_CAP);
+    let (sent, answered) = std::sync::mpsc::channel();
+    on.queue_profile_synced_then(
+        &ardia_state::ProfileId::new("never-linked"),
+        false,
+        Some(super::ui_bridge::ChoiceAck::new(move |landed| {
+            let _ = sent.send(landed);
+        })),
+    );
+    assert!(on.setting_edits_saved());
+    assert_eq!(answered.try_recv(), Ok(false));
+}
+
+#[test]
+fn a_queued_setting_answers_only_once_its_step_lands_or_is_refused() {
+    let _quiet = crate::telemetry::test_client::quiet_unless_counting();
+    let (_data, _folder, fs, on) = set_up(SMALL_CAP);
+    let (sent, answered) = std::sync::mpsc::channel();
+    let refused = sent.clone();
+    fs.lower_to(64);
+    on.queue_type_synced_then(
+        "history",
+        false,
+        Some(super::ui_bridge::ChoiceAck::new(move |landed| {
+            let _ = refused.send(landed);
+        })),
+    );
+    assert!(on.setting_edits_saved());
+    assert_eq!(answered.try_recv(), Ok(false));
+    fs.lower_to(SMALL_CAP);
+    on.queue_type_synced_then(
+        "history",
+        false,
+        Some(super::ui_bridge::ChoiceAck::new(move |landed| {
+            let _ = sent.send(landed);
+        })),
+    );
+    assert!(on.setting_edits_saved());
+    assert_eq!(answered.try_recv(), Ok(true));
+    assert!(!history_synced(&on));
+}
+
+#[test]
+fn an_acknowledgement_let_go_unanswered_answers_refused() {
+    let (sent, answered) = std::sync::mpsc::channel();
+    drop(super::ui_bridge::ChoiceAck::new(move |landed| {
+        let _ = sent.send(landed);
+    }));
+    assert_eq!(answered.try_recv(), Ok(false));
 }

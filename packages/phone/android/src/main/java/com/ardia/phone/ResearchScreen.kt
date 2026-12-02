@@ -167,7 +167,7 @@ private fun Sources(session: ResearchSession, host: BrowseForMeHost) {
     val chips = if (session.sources.isNotEmpty()) {
         session.sources.map { Chip(it.id, it.url, it.siteName, it.title) }
     } else {
-        session.links.take(ResearchSearch.RESULT_LIMIT).map { Chip(null, it.url, it.host, it.title) }
+        session.links.filter { com.ardia.research.ResearchAddressPolicy.allowsUrl(it.url) }.take(ResearchSearch.RESULT_LIMIT).map { Chip(null, it.url, it.host, it.title) }
     }
     if (chips.isEmpty()) return
     Row(

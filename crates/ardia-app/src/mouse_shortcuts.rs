@@ -195,6 +195,7 @@ pub fn handle(
                     window,
                     window_number,
                     command,
+                    mouse_flags: Some(flags),
                 });
             }
             true

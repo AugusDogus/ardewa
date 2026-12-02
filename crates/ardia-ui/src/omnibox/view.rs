@@ -219,12 +219,27 @@ pub fn sidebar_field_anchor(c: &Chrome) -> Option<UrlAnchor> {
     {
         return None;
     }
-    let shown = c.layout.sidebar?;
+    let shown = c.layout.sidebar.or(c.layout.peek)?;
     Some(UrlAnchor {
         left: shown.x + sidebar::INSET,
-        top: c.layout.first_row_top - ARC_FIELD_GAP - ARC_FIELD_ROW,
+        top: shown.y + c.layout.first_row_top - ARC_FIELD_GAP - ARC_FIELD_ROW,
         width: (shown.w - 2.0 * sidebar::INSET).max(0.0),
     })
+}
+
+pub fn dropdown_anchor(c: &Chrome) -> Option<UrlAnchor> {
+    if c.window.kind == WindowKind::LittleArdia {
+        return Some(crate::little_ardia::field_anchor(c));
+    }
+    sidebar_field_anchor(c)
+}
+
+pub fn dropdown_field_row(c: &Chrome) -> f32 {
+    if c.window.kind == WindowKind::LittleArdia {
+        crate::little_ardia::small_chrome::SMALL_FIELD_HEIGHT
+    } else {
+        ARC_FIELD_ROW
+    }
 }
 
 pub fn hero_rect(c: &Chrome) -> Rect {
@@ -248,7 +263,7 @@ pub fn panel_frame(c: &Chrome, variant: Variant) -> Frame {
             }
         }
         Variant::Floating => centred_frame(c.layout.card, width),
-        Variant::Dropdown => match sidebar_field_anchor(c) {
+        Variant::Dropdown => match dropdown_anchor(c) {
             Some(anchor) => dropdown_frame(anchor, c.layout.trailing, width),
             None => centred_frame(c.layout.card, width),
         },
@@ -948,7 +963,9 @@ fn body(c: &Chrome, variant: Variant, panel: Option<&CommandPanel>) -> gpui::Div
         .when_some(scope, |this, scope| this.child(scope_chip(c, scope, hero)))
         .child(field)
         .when(
-            dropdown && c.active.is_some_and(|t| !t.url.is_empty()),
+            dropdown
+                && c.window.kind != WindowKind::LittleArdia
+                && c.active.is_some_and(|t| !t.url.is_empty()),
             |this| this.child(site_controls_button(c)),
         );
     let label = destination_label(panel.and_then(|p| p.chosen()));

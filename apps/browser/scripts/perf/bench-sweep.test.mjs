@@ -4,42 +4,58 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:f
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { environmentOf, findMarked, insideAny, markedBy, markerProblem, parentOf, stopMarked } from "./bench-sweep.mjs";
+import { environmentOf, exited, findMarked, insideAny, isDeadProcStat, isDeadPsStat, markedBy, markerProblem, parentOf, stopMarked } from "./bench-sweep.mjs";
 
-const exited = (pid) => {
-  if (process.platform === "linux") {
-    try {
-      return readFileSync(`/proc/${pid}/stat`, "utf8").split(") ").pop().startsWith("Z");
-    } catch {
-      return true;
+const alive = (pid) => pid > 0 && !exited(pid);
+
+const waitBuf = new Int32Array(new SharedArrayBuffer(4));
+const pauseMs = (ms) => Atomics.wait(waitBuf, 0, 0, ms);
+
+const waitForPidFile = (file, timeoutMs = 15_000) => {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (existsSync(file)) {
+      const text = readFileSync(file, "utf8").trim();
+      if (text) return +text;
     }
+    pauseMs(20);
   }
-  return spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" }).stdout.trim().startsWith("Z");
+  throw new Error(`timed out waiting for ${file}`);
 };
 
-const alive = (pid) => {
-  if (!(pid > 0)) return false;
-  try {
-    process.kill(pid, 0);
-  } catch {
-    return false;
-  }
-  return !exited(pid);
-};
-
-const APP = `const { writeFileSync, appendFileSync } = require("node:fs");
-const { spawn } = require("node:child_process");
-const [pidfile, log, mode] = process.argv.slice(1);
-for (const sig of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(sig, () => { appendFileSync(log, sig + "\\n"); if (mode === "plain") process.exit(0); });
-if (mode === "parent") spawn(process.execPath, ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)"], { stdio: "ignore" });
-writeFileSync(pidfile, String(process.pid));
+const CHILD = `const { writeFileSync, renameSync } = require("node:fs");
+const [pidfile] = process.argv.slice(1);
+process.on("SIGTERM", () => {});
+writeFileSync(pidfile + ".tmp", String(process.pid));
+renameSync(pidfile + ".tmp", pidfile);
 setInterval(() => {}, 1000);`;
 
-function launchLikeOpen(dir, name, env, mode = "plain") {
-  const pidfile = join(dir, `${name}.pid`), log = join(dir, `${name}.signals`);
-  spawnSync(process.execPath, ["-e", `require("node:child_process").spawn(process.execPath, ["-e", process.argv[1], ...process.argv.slice(2)], { detached: true, stdio: "ignore" }).unref()`, APP, pidfile, log, mode], { env: { PATH: process.env.PATH, ...env }, stdio: "ignore" });
-  for (let i = 0; i < 300 && !(existsSync(pidfile) && readFileSync(pidfile, "utf8")); i++) spawnSync("sleep", ["0.02"]);
-  return { pid: +readFileSync(pidfile, "utf8"), signals: () => (existsSync(log) ? readFileSync(log, "utf8").split("\n").filter(Boolean) : []) };
+const APP = `const { writeFileSync, appendFileSync, renameSync } = require("node:fs");
+const { spawn } = require("node:child_process");
+const [pidfile, log, mode, childPidfile, childCode] = process.argv.slice(1);
+for (const sig of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(sig, () => { appendFileSync(log, sig + "\\n"); if (mode === "plain") process.exit(0); });
+if (mode === "parent") spawn(process.execPath, ["-e", childCode, childPidfile], { stdio: "ignore" });
+writeFileSync(pidfile + ".tmp", String(process.pid));
+renameSync(pidfile + ".tmp", pidfile);
+setInterval(() => {}, 1000);`;
+
+function launchLikeOpen(dir, name, env, mode = "plain", started = null) {
+  const pidfile = join(dir, `${name}.pid`), log = join(dir, `${name}.signals`), childPidfile = join(dir, `${name}.child.pid`);
+  spawnSync(process.execPath, ["-e", `require("node:child_process").spawn(process.execPath, ["-e", process.argv[1], ...process.argv.slice(2)], { detached: true, stdio: "ignore" }).unref()`, APP, pidfile, log, mode, childPidfile, CHILD], { env: { PATH: process.env.PATH, ...env }, stdio: "ignore" });
+  const pid = waitForPidFile(pidfile);
+  if (started) started.push(pid);
+  let childPid = null;
+  if (mode === "parent") {
+    try {
+      childPid = waitForPidFile(childPidfile);
+      if (started) started.push(childPid);
+    } catch (error) {
+      try { process.kill(-pid, "SIGKILL"); } catch {}
+      try { process.kill(pid, "SIGKILL"); } catch {}
+      throw error;
+    }
+  }
+  return { pid, childPid, signals: () => (existsSync(log) ? readFileSync(log, "utf8").split("\n").filter(Boolean) : []) };
 }
 
 const withDir = (fn) => async () => {
@@ -73,19 +89,17 @@ test("a marker folder that could hold someone else's instances is refused", () =
 test("stop signals only marked processes: the owner's Ardia (same executable, its own data dir) never gets a signal", withDir(async (dir, started) => {
   const marked = join(dir, "gate");
   mkdirSync(marked);
-  const owner = launchLikeOpen(dir, "owner", { ARDIA_DATA_DIR: join(dir, "owner-data"), HOME: homedir() });
-  const plain = launchLikeOpen(dir, "plain", { ARDIA_DATA_DIR: join(marked, "launch-1") });
-  const stubborn = launchLikeOpen(dir, "stubborn", { HOME: join(marked, "carryover", "home") }, "parent");
-  started.push(owner.pid, plain.pid, stubborn.pid);
+  const owner = launchLikeOpen(dir, "owner", { ARDIA_DATA_DIR: join(dir, "owner-data"), HOME: homedir() }, "plain", started);
+  const plain = launchLikeOpen(dir, "plain", { ARDIA_DATA_DIR: join(marked, "launch-1") }, "plain", started);
+  const stubborn = launchLikeOpen(dir, "stubborn", { HOME: join(marked, "carryover", "home") }, "parent", started);
   assert.equal(environmentOf(plain.pid)?.ARDIA_DATA_DIR, join(marked, "launch-1"));
   const found = findMarked([marked]);
   assert.ok(found.includes(plain.pid) && found.includes(stubborn.pid));
   assert.ok(!found.includes(owner.pid));
-  const kid = found.find((p) => p !== plain.pid && p !== stubborn.pid);
-  assert.ok(kid, "the stubborn app's child inherits its environment and is found too");
+  const kid = stubborn.childPid;
+  assert.ok(found.includes(kid), "the stubborn app's child inherits its environment and is found too");
   assert.notEqual(parentOf(plain.pid), process.pid);
   assert.ok(parentOf(plain.pid) > 0);
-  started.push(kid);
   const r = await stopMarked([marked], { quitSecs: 1, killSecs: 3 });
   assert.deepEqual(r.left, []);
   const survivors = [plain.pid, stubborn.pid, kid].filter(alive);
@@ -98,6 +112,23 @@ test("stop signals only marked processes: the owner's Ardia (same executable, it
   assert.ok(alive(owner.pid));
   assert.deepEqual(owner.signals(), []);
 }));
+
+test("dead and zombie process states stay exited across Linux reap and macOS ps races", () => {
+  assert.equal(isDeadProcStat("4810 (node) Z 1 4810 4810 0 -1"), true);
+  assert.equal(isDeadProcStat("4810 (node) X 1 4810 4810 0 -1"), true);
+  assert.equal(isDeadProcStat("4810 (node) x 1 4810 4810 0 -1"), true);
+  assert.equal(isDeadProcStat("4810 (Web ) Content) X 1 4810 4810 0 -1"), true);
+  assert.equal(isDeadProcStat("4810 (node) S 1 4810 4810 0 -1"), false);
+  assert.equal(isDeadProcStat("4810 (node) R 1 4810 4810 0 -1"), false);
+  assert.equal(isDeadProcStat(""), false);
+  assert.equal(isDeadPsStat(""), true);
+  assert.equal(isDeadPsStat("   \n"), true);
+  assert.equal(isDeadPsStat("Z"), true);
+  assert.equal(isDeadPsStat("Z+\n"), true);
+  assert.equal(isDeadPsStat("X"), true);
+  assert.equal(isDeadPsStat("S"), false);
+  assert.equal(isDeadPsStat("R+"), false);
+});
 
 test("a data dir spelled through a symlink still matches its marker, and a sibling of the marker never does", withDir(async (dir) => {
   const { symlinkSync } = await import("node:fs");

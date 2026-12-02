@@ -1,13 +1,11 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock};
 
 use ardia_state::tidy::{
     Tidied, TidyScope, can_undo_tidy, tidied_detail, tidied_in, tidied_message, tidy_plan_in,
 };
 use ardia_state::windows::ToastKind;
 use ardia_state::{Action, BrowserState, ProfileId, WindowId};
-use base64::Engine;
 
 use crate::msg::Msg;
 
@@ -22,19 +20,10 @@ thread_local! {
     static RECORDS: RefCell<(u64, HashMap<u64, Tidied>)> = RefCell::new((0, HashMap::new()));
 }
 
-static BROOM: LazyLock<Arc<[u8]>> = LazyLock::new(|| {
-    let data = base64::engine::general_purpose::STANDARD
-        .encode(include_bytes!("../../assets/sidebar/tidy-broom.png"));
-    Arc::from(
-        format!(
-            "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" viewBox=\"0 0 33 33\"><image width=\"33\" height=\"33\" xlink:href=\"data:image/png;base64,{data}\"/></svg>"
-        )
-        .into_bytes(),
-    )
-});
+const BROOM_PNG: &[u8] = include_bytes!("../../assets/sidebar/tidy-broom.png");
 
-pub fn broom_mask() -> Arc<[u8]> {
-    Arc::clone(&BROOM)
+pub fn broom_png() -> &'static [u8] {
+    BROOM_PNG
 }
 
 pub fn offers_tidy(state: &BrowserState, window: &str, profile: &ProfileId) -> bool {
@@ -206,9 +195,14 @@ mod tests {
     }
 
     #[test]
-    fn the_broom_is_an_image_mask() {
-        let svg = String::from_utf8(broom_mask().to_vec()).unwrap_or_default();
-        assert!(svg.contains("data:image/png;base64,"));
+    fn the_broom_renders_as_a_tinted_png_mask() {
+        let image = crate::primitives::symbol_glyphs::tinted_png_image(
+            broom_png(),
+            gpui::hsla(0.0, 0.0, 1.0, 1.0),
+        )
+        .expect("broom PNG decodes");
+        let bytes = image.as_bytes(0).expect("frame bytes");
+        assert!(bytes.as_chunks::<4>().0.iter().any(|pixel| pixel[3] > 0));
     }
 
     fn window_with(store: &BrowserStore, urls: &[&str]) -> (WindowId, Vec<ardia_state::TabId>) {

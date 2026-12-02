@@ -1,13 +1,11 @@
-use std::sync::{Arc, LazyLock};
-
 use crate::primitives::a11y::Accessible;
+use crate::primitives::symbol_glyphs::tinted_png_mask;
 use crate::scale::px;
 use ardia_state::BrowserState;
 use ardia_state::tabs::Tab;
-use base64::Engine;
 use gpui::{
     AnyElement, ElementId, Hsla, IntoElement, MouseButton, ParentElement, SharedString, Styled,
-    div, prelude::*, svg,
+    div, prelude::*,
 };
 
 use crate::content::toolbar::{ToolbarInk, ink_for};
@@ -42,7 +40,7 @@ pub enum DevIcon {
     Split,
 }
 
-fn png(icon: DevIcon) -> &'static [u8] {
+pub fn png(icon: DevIcon) -> &'static [u8] {
     match icon {
         DevIcon::Info => include_bytes!("../../assets/developer-bar/info.png"),
         DevIcon::Link => include_bytes!("../../assets/developer-bar/link.png"),
@@ -54,6 +52,7 @@ fn png(icon: DevIcon) -> &'static [u8] {
     }
 }
 
+#[cfg(test)]
 const ALL: [DevIcon; 7] = [
     DevIcon::Info,
     DevIcon::Link,
@@ -63,25 +62,6 @@ const ALL: [DevIcon; 7] = [
     DevIcon::Extensions,
     DevIcon::Split,
 ];
-
-static MASKS: LazyLock<Vec<Arc<[u8]>>> = LazyLock::new(|| {
-    ALL.iter()
-        .map(|icon| {
-            let data = base64::engine::general_purpose::STANDARD.encode(png(*icon));
-            Arc::from(
-                format!(
-                    "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" viewBox=\"0 0 45 45\"><image width=\"45\" height=\"45\" xlink:href=\"data:image/png;base64,{data}\"/></svg>"
-                )
-                .into_bytes(),
-            )
-        })
-        .collect()
-});
-
-pub fn mask(icon: DevIcon) -> Arc<[u8]> {
-    let at = ALL.iter().position(|i| *i == icon).unwrap_or(0);
-    Arc::clone(&MASKS[at])
-}
 
 pub fn developer_host(url: &str) -> Option<String> {
     let lower = url.to_ascii_lowercase();
@@ -245,13 +225,7 @@ impl DevButton {
                 }
             })
             .tooltip(tooltip(self.tip, &self.p))
-            .child(
-                svg()
-                    .data(&mask(self.icon))
-                    .size(px(self.glyph))
-                    .flex_none()
-                    .text_color(self.ink.icon),
-            )
+            .child(tinted_png_mask(png(self.icon), self.glyph, self.ink.icon))
             .into_any_element()
     }
 }
@@ -665,10 +639,15 @@ mod tests {
     }
 
     #[test]
-    fn every_developer_icon_is_an_image_mask() {
+    fn every_developer_icon_renders_as_a_tinted_png_mask() {
         for icon in ALL {
-            let svg = String::from_utf8(mask(icon).to_vec()).unwrap_or_default();
-            assert!(svg.contains("data:image/png;base64,iVBOR"));
+            let image = crate::primitives::symbol_glyphs::tinted_png_image(
+                png(icon),
+                gpui::hsla(0.0, 0.0, 1.0, 1.0),
+            )
+            .expect("developer icon PNG decodes");
+            let bytes = image.as_bytes(0).expect("frame bytes");
+            assert!(bytes.as_chunks::<4>().0.iter().any(|pixel| pixel[3] > 0));
         }
     }
 }

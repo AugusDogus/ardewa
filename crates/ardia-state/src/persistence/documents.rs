@@ -386,25 +386,35 @@ pub struct PinBackup {
     pub pins: IndexMap<String, ParkedPins>,
 }
 
+fn pin_backups_in_file(dir: &DataDir, name: &str) -> Vec<PinBackup> {
+    usable(read_versioned(dir, name, "version", PINS_BACKUP_VERSION))
+        .and_then(|doc| doc.get("backups").cloned())
+        .and_then(|v| v.as_array().cloned())
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| PinBackup::deserialize(row).ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 pub fn load_pin_backups(dir: &DataDir) -> Vec<PinBackup> {
-    usable(read_versioned(
-        dir,
-        PINS_BACKUP,
-        "version",
-        PINS_BACKUP_VERSION,
-    ))
-    .and_then(|doc| doc.get("backups").cloned())
-    .and_then(|v| v.as_array().cloned())
-    .map(|rows| {
-        rows.iter()
-            .filter_map(|row| PinBackup::deserialize(row).ok())
-            .collect()
-    })
-    .unwrap_or_default()
+    let mut backups = pin_backups_in_file(dir, PINS_BACKUP);
+    let mut beside: Vec<String> = dir
+        .list("pins-backup-")
+        .into_iter()
+        .filter(|name| name.ends_with(".json"))
+        .collect();
+    beside.sort();
+    for name in beside {
+        backups.extend(pin_backups_in_file(dir, &name));
+    }
+    backups.sort_by_key(|backup| backup.at);
+    backups
 }
 
 pub fn append_pin_backup(dir: &DataDir, backup: PinBackup) -> Result<bool, PersistError> {
-    let mut backups = load_pin_backups(dir);
+    let mut backups = pin_backups_in_file(dir, PINS_BACKUP);
     backups.push(backup);
     let over = backups.len().saturating_sub(MAX_PIN_BACKUPS);
     backups.drain(..over);

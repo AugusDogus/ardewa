@@ -7,6 +7,7 @@ import { forgetMovedAnchors } from "../pins/organize";
 import { livePinTables } from "../pins/pinChoices";
 import { settlePeeks } from "../peek/peek";
 import { pinnedTabsLeaveLive, settlePinHomes } from "../pins/pinHomes";
+import { sidebarMoves } from "../pins/sidebarOrderEdits";
 import { mirrorPins } from "../pins/pinMirror";
 import { settleSharedPins } from "../pins/pinShare";
 import { settleTileFolders } from "../pins/tileFolders";
@@ -23,6 +24,11 @@ const patched =
     return patch ? { ...s, ...patch } : null;
   };
 
+const mirrorPinnedSections = (authored: BrowserState, prev: BrowserState, moved?: ReadonlySet<string>) => {
+  const mirrored = mirrorPins(authored, prev, moved) ?? authored;
+  return mirrorTopApps(mirrored, prev, authored) ?? (mirrored === authored ? null : mirrored);
+};
+
 export const SETTLE_STEPS: readonly (readonly [string, SettleStep])[] = [
   ["splitsWhereUnavailable", patched((s) => splitsWhereUnavailable(s))],
   ["forgetClosedWindowMutes", patched(forgetClosedWindowMutes)],
@@ -37,8 +43,7 @@ export const SETTLE_STEPS: readonly (readonly [string, SettleStep])[] = [
   ["pagesIntoSplits", pagesIntoSplits],
   ["settleSharedPins", settleSharedPins],
   ["settleTileFolders", settleTileFolders],
-  ["mirrorPins", mirrorPins],
-  ["mirrorTopApps", mirrorTopApps],
+  ["mirrorPinnedSections", mirrorPinnedSections],
   ["mirrorTabs", mirrorTabs],
   ["pinnedTabsLeaveLive", patched(pinnedTabsLeaveLive)],
 ];
@@ -56,13 +61,20 @@ export class SettleDidNotConverge extends Error {
 }
 
 export function settle(next: BrowserState, prev: BrowserState, steps = SETTLE_STEPS): BrowserState {
+  const moved = next[sidebarMoves];
   let s = next;
+  if (moved) {
+    const { [sidebarMoves]: _, ...clean } = next;
+    s = clean;
+  }
   let base = prev;
+  let pinsBase = prev;
   for (let round = 0; round < SETTLE_ROUNDS; round++) {
     const input = s;
     const changed: string[] = [];
     for (const [name, step] of steps) {
-      const out = step(s, base);
+      const out = step === mirrorPinnedSections ? mirrorPinnedSections(s, pinsBase, round === 0 ? moved : undefined) : step(s, base);
+      if (step === mirrorPinnedSections) pinsBase = out ?? s;
       if (!out || out === s) continue;
       s = out;
       changed.push(name);

@@ -55,9 +55,16 @@ class BlockingSettings(private val store: BlockingStore) {
         ),
     )
 
+    private val mutableRevision = MutableStateFlow(0L)
+
+    val revision: StateFlow<Long> = mutableRevision.asStateFlow()
+
     @Volatile
     internal var snapshot: SettingsSnapshot = makeSnapshot(mutableState.value)
-        private set
+        private set(value) {
+            field = value
+            mutableRevision.value += 1
+        }
 
     val state: StateFlow<BlockingSettingsState> = mutableState.asStateFlow()
 

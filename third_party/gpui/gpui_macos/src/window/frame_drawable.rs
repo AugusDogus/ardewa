@@ -32,22 +32,37 @@ pub(super) fn with_unlocked<S, L, R>(
     Some(acquire(prepared))
 }
 
-/// Takes the layer's next drawable unless a display link supplies one.
+const MAX_DEFERRED_DRAWABLES: usize = 3;
+
+enum DrawableNeed {
+    Supplied,
+    Unavailable,
+    Acquire(Retained<objc2_quartz_core::CAMetalLayer>),
+}
+
 pub(super) fn next_drawable(window_state: &Mutex<MacWindowState>) -> FrameDrawable {
-    let acquired = with_unlocked(
-        window_state,
-        |state| {
-            if state.renderer.is_display_link_attached() {
-                return None;
+    let need = {
+        let state = window_state.lock();
+        if state.renderer.is_display_link_attached() {
+            DrawableNeed::Supplied
+        } else if state.deferred_presents.len() >= MAX_DEFERRED_DRAWABLES
+            || (state.in_frame_callback && !state.deferred_presents.is_empty())
+        {
+            DrawableNeed::Unavailable
+        } else {
+            match state.renderer.layer() {
+                Some(layer) => DrawableNeed::Acquire(layer.retain()),
+                None => DrawableNeed::Supplied,
             }
-            state.renderer.layer().map(|layer| layer.retain())
+        }
+    };
+    match need {
+        DrawableNeed::Supplied => FrameDrawable::Supplied,
+        DrawableNeed::Unavailable => FrameDrawable::Unavailable,
+        DrawableNeed::Acquire(layer) => match layer.nextDrawable() {
+            Some(drawable) => FrameDrawable::Acquired(drawable),
+            None => FrameDrawable::Unavailable,
         },
-        |layer| layer.nextDrawable(),
-    );
-    match acquired {
-        None => FrameDrawable::Supplied,
-        Some(Some(drawable)) => FrameDrawable::Acquired(drawable),
-        Some(None) => FrameDrawable::Unavailable,
     }
 }
 
@@ -74,6 +89,12 @@ pub(super) fn in_transaction<R>(f: impl FnOnce() -> R) -> R {
         let _: () = msg_send![class!(CATransaction), commit];
     }
     result
+}
+
+pub(super) fn flush_transaction() {
+    unsafe {
+        let _: () = msg_send![class!(CATransaction), flush];
+    }
 }
 
 #[cfg(test)]

@@ -131,10 +131,14 @@ import SwiftUI
     }
   }
 
-  struct MonogramTile: View {
-    var pageURL: String?
+  public struct MonogramTile: View {
+    public var pageURL: String?
 
-    var body: some View {
+    public init(pageURL: String?) {
+      self.pageURL = pageURL
+    }
+
+    public var body: some View {
       GeometryReader { proxy in
         ZStack {
           Rectangle().fill(tint.gradient)

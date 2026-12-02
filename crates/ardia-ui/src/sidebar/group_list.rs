@@ -752,8 +752,9 @@ fn group_panel_card(
     let state = c.state.clone();
     let host = Arc::clone(c.host);
     let emit = c.emit.clone();
-    let p = *c.p;
-    let glass = c.look.glass.then(|| c.look.clone());
+    let surface = c.surface();
+    let p = *surface.p;
+    let glass = surface.look.glass.then(|| surface.look.clone());
     let group_id = group.id.clone();
     let build_key = key.clone();
     let build_window = c.window.id.as_str().to_owned();
@@ -802,7 +803,7 @@ pub fn entry(c: &Chrome, entry: &Entry) -> AnyElement {
         Entry::Tab { tab, .. } => {
             let live = crate::sidebar::tab_row::row_in_motion(c, &tab.id);
             let tab = Arc::clone(tab);
-            crate::window::parts::part(
+            crate::window::parts::sidebar_part(
                 c,
                 SharedString::from(format!("row:{}", tab.id.as_str())),
                 0,
@@ -817,7 +818,7 @@ pub fn entry(c: &Chrome, entry: &Entry) -> AnyElement {
             );
             let split = Arc::clone(split);
             let tabs = tabs.clone();
-            crate::window::parts::part(
+            crate::window::parts::sidebar_part(
                 c,
                 SharedString::from(format!("split:{}", split.id)),
                 0,
@@ -927,7 +928,7 @@ pub fn group_block(c: &Chrome, group: &Arc<TabGroup>, children: &[Entry]) -> Any
                 let live = crate::sidebar::tab_row::list_in_motion(c);
                 let group = Arc::clone(group);
                 let children = children.to_vec();
-                crate::window::parts::part(
+                crate::window::parts::sidebar_part(
                     c,
                     SharedString::from(format!("group-header:{}", group.id)),
                     0,

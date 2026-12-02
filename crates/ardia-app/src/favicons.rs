@@ -10,7 +10,6 @@ use gpui::{Image, ImageFormat};
 
 pub const MAX_ICON_BYTES: usize = 512 * 1024;
 pub const MAX_ICON_SIDE: u32 = 1024;
-const MAX_DECODE_ALLOC: u64 = 32 * 1024 * 1024;
 pub const MAX_ICON_URL: usize = 2048;
 pub const MAX_CACHED_ICONS: usize = 512;
 pub const MAX_FAILED_ICONS: usize = 1024;
@@ -55,15 +54,7 @@ pub fn decode(bytes: &[u8]) -> Option<DecodedIcon> {
     if bytes.is_empty() || bytes.len() > MAX_ICON_BYTES || looks_like_svg(bytes) {
         return None;
     }
-    let mut reader = image::ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .ok()?;
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_ICON_SIDE);
-    limits.max_image_height = Some(MAX_ICON_SIDE);
-    limits.max_alloc = Some(MAX_DECODE_ALLOC);
-    reader.limits(limits);
-    let image = reader.decode().ok()?.to_rgba8();
+    let image = ardia_ui::primitives::web_image::thumbnail(bytes, MAX_ICON_SIDE)?;
     let (width, height) = image.dimensions();
     (width > 0 && height > 0).then(|| DecodedIcon {
         width: width as usize,
@@ -240,6 +231,7 @@ pub struct IconEntry {
     pub image: Arc<Image>,
     pub theme: IconTheme,
     pub template: Option<Arc<image::RgbaImage>>,
+    pub dark_contrast: Option<Arc<Image>>,
 }
 
 pub const MAX_INKED_ICONS: usize = 256;
@@ -281,9 +273,22 @@ pub fn prepare(bytes: &[u8]) -> Option<IconEntry> {
     });
     let mut png = Cursor::new(Vec::new());
     raster.write_to(&mut png, image::ImageFormat::Png).ok()?;
+    let dark_contrast = match theme {
+        IconTheme::Template { mean, .. }
+            if mean.luminance() < ardia_theme::icon_theme::NEAR_BLACK_LUMINANCE
+                && raster.pixels().any(|pixel| pixel[3] == 0) =>
+        {
+            ink_image(&raster, [240, 240, 240, 255])
+        }
+        _ => None,
+    };
+    if dark_contrast.is_some() {
+        ardia_telemetry::counts::count("favicon_dark_contrast_assets");
+    }
     Some(IconEntry {
         image: Arc::new(Image::from_bytes(ImageFormat::Png, png.into_inner())),
         theme,
+        dark_contrast,
         template: is_white_template(theme).then(|| Arc::new(raster)),
     })
 }
@@ -403,6 +408,15 @@ impl IconCache {
         }
     }
 
+    pub(crate) fn remove_ready(&mut self, url: &str) -> bool {
+        if self.ready.remove(url).is_none() {
+            return false;
+        }
+        self.order.retain(|cached| cached != url);
+        self.inked.retain(|(cached, _), _| cached != url);
+        true
+    }
+
     pub fn len(&self) -> usize {
         self.ready.len()
     }
@@ -425,17 +439,22 @@ pub fn disk_name(url: &str) -> String {
 pub fn read_cached(dir: &Path, url: &str, now: SystemTime) -> Option<Vec<u8>> {
     ardia_profile::strict::blocking(ardia_profile::strict::Blocking::File);
     let path = dir.join(disk_name(url));
-    let meta = std::fs::metadata(&path).ok()?;
+    let crate::opened_file::Opened::File(file, meta) =
+        crate::opened_file::open(&path, crate::opened_file::Links::Refuse)
+    else {
+        return None;
+    };
     let fresh = meta
         .modified()
         .ok()
         .map(|at| now.duration_since(at).unwrap_or(Duration::ZERO))
         .is_some_and(|age| age < DISK_ICON_TTL);
-    if !fresh || meta.len() > (MAX_ICON_BYTES + MAX_ICON_URL + 1) as u64 {
-        let _ = std::fs::remove_file(&path);
+    let limit = (MAX_ICON_BYTES + MAX_ICON_URL + 1) as u64;
+    if !fresh || !meta.is_file() || meta.len() > limit {
+        crate::opened_file::remove_if_unchanged(&path, &meta);
         return None;
     }
-    let stored = std::fs::read(&path).ok()?;
+    let stored = crate::opened_file::read_limited(file, limit)?;
     let body = stored.strip_prefix(url.as_bytes())?.strip_prefix(b"\n")?;
     (!body.is_empty()).then(|| body.to_vec())
 }
@@ -591,6 +610,42 @@ pub(crate) mod tests {
         )
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_cached_icon_that_is_not_a_regular_file_is_dropped_without_waiting_on_it() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let url = "https://site.example/favicon.ico";
+        let entry = dir.path().join(disk_name(url));
+        let c_entry = std::ffi::CString::new(entry.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_entry.as_ptr(), 0o600) }, 0);
+        let (done, read) = mpsc::channel();
+        let folder = dir.path().to_path_buf();
+        std::thread::spawn(move || {
+            let _ = done.send(read_cached(&folder, url, SystemTime::now()));
+        });
+        let got = read
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the read returns without waiting for a writer");
+        assert_eq!(got, None);
+        assert!(
+            std::fs::symlink_metadata(&entry).is_err(),
+            "the entry that isn't an icon is removed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cached_icon_is_never_read_through_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = "https://site.example/favicon.ico";
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::write(&elsewhere, format!("{url}\nnot an icon of ours")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, dir.path().join(disk_name(url))).unwrap();
+        assert_eq!(read_cached(dir.path(), url, SystemTime::now()), None);
+        assert!(elsewhere.exists(), "the file behind the link is left alone");
+    }
+
     #[test]
     fn a_flat_glyph_becomes_a_template_and_a_colorful_one_blurs() {
         let flat = png(16, 16, |_, _| [200, 30, 30, 255]);
@@ -618,10 +673,13 @@ pub(crate) mod tests {
         let image = RgbaImage::from_fn(16, 16, |_, _| Rgba([10, 120, 240, 255]));
         let mut ico = Cursor::new(Vec::new());
         image.write_to(&mut ico, ImageFormat::Ico).unwrap();
+        #[cfg(target_os = "macos")]
         assert!(matches!(
             theme_for_bytes(ico.get_ref()),
             IconTheme::Template { .. }
         ));
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(theme_for_bytes(ico.get_ref()), IconTheme::Default);
         let mut bmp = Cursor::new(Vec::new());
         image.write_to(&mut bmp, ImageFormat::Bmp).unwrap();
         assert_eq!(
@@ -645,8 +703,18 @@ pub(crate) mod tests {
             IconTheme::Default
         );
         assert_eq!(theme_for_bytes(&[]), IconTheme::Default);
-        let huge = png(MAX_ICON_SIDE + 1, 1, |_, _| [1, 1, 1, 255]);
-        assert!(decode(&huge).is_none(), "oversized icons aren't decoded");
+        let large = png(MAX_ICON_SIDE * 2, 4, |_, _| [1, 1, 1, 255]);
+        let fitted = decode(&large).expect("a large icon is decoded at the icon size");
+        assert_eq!(fitted.width, MAX_ICON_SIDE as usize);
+        let huge = png(
+            ardia_ui::primitives::web_image::MAX_SOURCE_SIDE + 1,
+            1,
+            |_, _| [1, 1, 1, 255],
+        );
+        assert!(
+            decode(&huge).is_none(),
+            "icons past the source budget aren't decoded"
+        );
         assert!(decode(&vec![0u8; MAX_ICON_BYTES + 1]).is_none());
     }
 
@@ -944,6 +1012,18 @@ pub(crate) mod tests {
         }))
         .unwrap();
         assert!(colorful.template.is_none(), "colourful icons blur instead");
+    }
+
+    #[test]
+    fn near_black_glyphs_with_transparent_backgrounds_get_a_contrast_asset() {
+        let outline = prepare(&png(8, 8, |x, _| {
+            if x < 4 { [8, 8, 8, 255] } else { [0, 0, 0, 0] }
+        }))
+        .unwrap();
+        assert!(outline.dark_contrast.is_some());
+        assert!(outline.template.is_none());
+        let solid = prepare(&png(8, 8, |_, _| [8, 8, 8, 255])).unwrap();
+        assert!(solid.dark_contrast.is_none());
     }
 
     #[test]

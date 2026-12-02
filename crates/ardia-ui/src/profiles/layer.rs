@@ -71,6 +71,7 @@ pub struct PeopleLayer {
     create: Option<CreateSheet>,
     rename: Option<RenameSheet>,
     picker: Option<Picker>,
+    opener: Option<gpui::FocusHandle>,
 }
 
 pub fn picker_actions(place: ProfilePlace, current: Option<&str>) -> Vec<PickerAction> {
@@ -94,6 +95,15 @@ impl PeopleLayer {
             create: None,
             rename: None,
             picker: None,
+            opener: None,
+        }
+    }
+
+    fn remember_opener(&mut self, window: &Window, cx: &gpui::App) {
+        if self.opener.is_none() {
+            self.opener = window
+                .focused(cx)
+                .filter(|focused| focused.is_rendered(window));
         }
     }
 
@@ -160,6 +170,7 @@ impl PeopleLayer {
                 InputEvent::Cancel => layer.close(cx),
                 _ => {}
             });
+        self.remember_opener(window, cx);
         focus_input(&input, window, cx);
         let current = state
             .window(self.window_id.as_str())
@@ -249,6 +260,7 @@ impl PeopleLayer {
             InputEvent::Cancel => layer.close(cx),
             _ => {}
         });
+        self.remember_opener(window, cx);
         focus_input(&input, window, cx);
         self.rename = Some(RenameSheet {
             profile,
@@ -358,6 +370,7 @@ impl PeopleLayer {
             InputEvent::Cancel => layer.close(cx),
             _ => {}
         });
+        self.remember_opener(window, cx);
         focus_input(&input, window, cx);
         self.rename = Some(RenameSheet {
             profile: ProfileId::default_profile(),
@@ -685,18 +698,27 @@ fn sheet_frame(
         .occlude()
         .on_click(cx.listener(|layer, _, _, cx| layer.close(cx)))
         .child(
-            crate::primitives::sheets::panel_surface(
-                p,
-                radius::sheet(),
-                crate::primitives::tokens::shadow::DIALOG,
+            crate::primitives::sheets::SheetFocus::new(
+                SharedString::from(format!("{id}-sheet")),
+                crate::primitives::sheets::panel_surface(
+                    p,
+                    radius::sheet(),
+                    crate::primitives::tokens::shadow::DIALOG,
+                )
+                .id(SharedString::from(format!("{id}-sheet")))
+                .debug_selector(move || id.into())
+                .w(px(SHEET_WIDTH))
+                .max_h(gpui::relative(0.9))
+                .p(px(space::XXL))
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .children(body),
             )
-            .id(SharedString::from(format!("{id}-sheet")))
-            .debug_selector(move || id.into())
-            .w(px(SHEET_WIDTH))
-            .max_h(gpui::relative(0.9))
-            .p(px(space::XXL))
-            .on_click(|_, _, cx| cx.stop_propagation())
-            .children(body),
+            .on_dismiss({
+                let layer = cx.entity().downgrade();
+                move |_, cx| {
+                    let _ = layer.update(cx, |layer, cx| layer.close(cx));
+                }
+            }),
         )
         .into_any_element()
 }
@@ -704,6 +726,16 @@ fn sheet_frame(
 impl Render for PeopleLayer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.is_open() {
+            if let Some(opener) = self.opener.take() {
+                window.defer(cx, move |window, cx| {
+                    let lost = window
+                        .focused(cx)
+                        .is_none_or(|focused| !focused.is_rendered(window));
+                    if lost && opener.is_rendered(window) {
+                        window.focus(&opener, cx);
+                    }
+                });
+            }
             return div().into_any_element();
         }
         let state = self.host.store().snapshot();

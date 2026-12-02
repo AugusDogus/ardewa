@@ -80,6 +80,31 @@ impl SyncDoc {
         doc
     }
 
+    pub fn from_legacy_value(value: &Value) -> Self {
+        let mut doc = Self::from_value(value);
+        if let Some(types) = value.get("types").and_then(Value::as_object) {
+            for (name, value) in types {
+                if let Some(on) = value.as_bool() {
+                    doc.types.insert(name.clone(), on);
+                }
+            }
+        }
+        if let Some(profiles) = value.get("profiles").and_then(Value::as_object) {
+            doc.profiles = profiles
+                .iter()
+                .filter_map(|(name, value)| {
+                    if value.get("enabled").is_some_and(|on| !on.is_boolean()) {
+                        return None;
+                    }
+                    ProfileLink::deserialize(value)
+                        .ok()
+                        .map(|link| (name.clone(), link))
+                })
+                .collect();
+        }
+        doc
+    }
+
     pub fn to_value(&self) -> Value {
         let mut out = Fields::new();
         out.insert("v".into(), DOCUMENT_VERSION.into());

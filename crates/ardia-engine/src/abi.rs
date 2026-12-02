@@ -113,6 +113,10 @@ pub(crate) fn abandon_host_calls(owner: u64) -> usize {
     HOST_REPLIES.abandon(owner)
 }
 
+pub fn cancel_host_replies() -> usize {
+    HOST_REPLIES.cancel_all()
+}
+
 pub(crate) unsafe extern "C" fn ignore_reply(_: *mut c_void, _: *const c_char) {}
 
 #[cfg(test)]
@@ -158,7 +162,18 @@ pub(crate) fn call_owned(
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn call_service(
+    route: ServiceRoute,
+    name: &ServiceName,
+    profile_dir: &str,
+    args: ServiceArgs,
+) -> Reply<Value> {
+    call_service_for(0, route, name, profile_dir, args)
+}
+
+pub(crate) fn call_service_for(
+    owner: u64,
     route: ServiceRoute,
     name: &ServiceName,
     profile_dir: &str,
@@ -170,19 +185,31 @@ pub(crate) fn call_service(
             name.as_str()
         )));
     }
-    invoke_service(route, name, profile_dir, args, |value| value)
+    invoke_service(owner, route, name, profile_dir, args, |value| value)
 }
 
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn call_service_secret(
     route: ServiceRoute,
     name: &ServiceName,
     profile_dir: &str,
     args: ServiceArgs,
 ) -> Reply<SecretValue> {
-    invoke_service(route, name, profile_dir, args, SecretValue::new)
+    call_service_secret_for(0, route, name, profile_dir, args)
+}
+
+pub(crate) fn call_service_secret_for(
+    owner: u64,
+    route: ServiceRoute,
+    name: &ServiceName,
+    profile_dir: &str,
+    args: ServiceArgs,
+) -> Reply<SecretValue> {
+    invoke_service(owner, route, name, profile_dir, args, SecretValue::new)
 }
 
 fn invoke_service<T: Send + 'static>(
+    owner: u64,
     route: ServiceRoute,
     name: &ServiceName,
     profile_dir: &str,
@@ -199,7 +226,7 @@ fn invoke_service<T: Send + 'static>(
         Err(error) => return Reply::err(error),
     };
     let service = name.as_str().to_owned();
-    let (request, reply) = SERVICE_REPLIES.register_reply(move |mut completion| {
+    let (request, reply) = SERVICE_REPLIES.register_owned_reply(owner, move |mut completion| {
         let answer = service_answer(&service, &completion, secret).map(wrap);
         if secret && let Some(text) = completion.json.as_mut() {
             text.zeroize();
@@ -244,6 +271,15 @@ fn invoke_service<T: Send + 'static>(
 
 pub fn cancel_service_replies() -> usize {
     SERVICE_REPLIES.cancel_all()
+}
+
+pub(crate) fn cancel_service_calls(owner: u64) -> usize {
+    SERVICE_REPLIES.cancel_owned(owner)
+}
+
+#[cfg(test)]
+pub(crate) fn pending_service_calls(owner: u64) -> usize {
+    SERVICE_REPLIES.count(owner, false)
 }
 
 #[cfg(any(target_os = "macos", test))]

@@ -4,6 +4,16 @@ pub const REACH: f64 = 24.0;
 pub const CROSSING_REACH: f64 = 96.0;
 pub const RETURN_WITHIN: f64 = 0.7;
 
+pub fn window_needs_global(
+    active: bool,
+    visible: bool,
+    over: bool,
+    hold: f32,
+    beside_edge: bool,
+) -> bool {
+    visible && (active || over || hold > 0.0 || beside_edge)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Frame {
     pub min_x: f64,
@@ -844,6 +854,27 @@ mod mac {
                 }
                 let frame = window_frame(&window);
                 let Some(screen) = screen_frame(&window).filter(|_| shown(&window)) else {
+                    let was_over = self.over.remove(&id);
+                    self.held_by_menu.remove(&id);
+                    self.pressed_inside.remove(&id);
+                    self.crossings.remove(&id);
+                    self.overlaid.remove(&id);
+                    if self.returned_to.as_ref() == Some(&id) {
+                        self.returned_to = None;
+                        self.returned_through_overlay = false;
+                    }
+                    if was_over {
+                        out.push((
+                            sink,
+                            SidebarEdgeEvent {
+                                over: false,
+                                point: root_point(x, y, frame),
+                                screen_edge: None,
+                                overlay: false,
+                                held_by_menu: None,
+                            },
+                        ));
+                    }
                     continue;
                 };
                 let at = Placement {
@@ -935,17 +966,21 @@ mod mac {
             if self.background || self.watched.is_empty() {
                 return false;
             }
-            if app_active() || !self.over.is_empty() {
-                return true;
-            }
-            self.watched.values().any(|entry| {
-                if entry.watch.hold > 0.0 {
-                    return true;
-                }
+            let active = app_active();
+            self.watched.iter().any(|(id, entry)| {
                 window_with_number(entry.number).is_some_and(|window| {
-                    screen_frame(&window).is_some_and(|screen| {
-                        beside_screen_edge(window_frame(&window), screen, entry.watch.trailing)
-                    })
+                    let visible = shown(&window);
+                    let beside_edge = visible
+                        && screen_frame(&window).is_some_and(|screen| {
+                            beside_screen_edge(window_frame(&window), screen, entry.watch.trailing)
+                        });
+                    window_needs_global(
+                        active,
+                        visible,
+                        self.over.contains(id),
+                        entry.watch.hold,
+                        beside_edge,
+                    )
                 })
             })
         }
@@ -1470,5 +1505,15 @@ mod tests {
     fn points_go_to_the_ui_from_the_window_top_left() {
         let frame = placed(200.0, 3.0).frame;
         assert_eq!(root_point(190.0, 700.0, frame), [-10.0, 100.0]);
+    }
+
+    #[test]
+    fn hidden_windows_never_need_a_global_pointer_monitor() {
+        assert!(!window_needs_global(true, false, true, 240.0, true));
+        assert!(!window_needs_global(false, true, false, 0.0, false));
+        assert!(window_needs_global(true, true, false, 0.0, false));
+        assert!(window_needs_global(false, true, true, 0.0, false));
+        assert!(window_needs_global(false, true, false, 240.0, false));
+        assert!(window_needs_global(false, true, false, 0.0, true));
     }
 }

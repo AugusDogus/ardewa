@@ -5,6 +5,9 @@ const folders = await import("../pins/tileFolders.ts");
 const { Clock, emptyScope, startRebase, syncScope } = await import("@ardia/sync");
 const { useEditClock } = await import("./editClock.ts");
 const pinnedArea = await import("./pinned.ts");
+const { applyPinned } = await import("./pinnedApply.ts");
+const { PIN_TAB } = await import("./pinRecords.ts");
+const { pinKeyOf } = await import("../browser/model.ts");
 const previous = await import("./fixtures/pinned-v0.2.40.ts");
 
 const S = () => useBrowser.getState();
@@ -104,6 +107,27 @@ test("a row and tiles in a folder pinned on one Mac arrive on the other as a row
   assert.deepEqual(area(b), area(a));
   assert.equal((await a.sync()).published, 0, "settled");
   assert.equal((await b.sync()).published, 0, "settled");
+});
+
+for (const homePin of ["missing", "stale row"]) test(`a remote unpin removes all tile copies when the home pin is ${homePin}`, () => {
+  S().hydrate({});
+  const other = S().createWindow({ url: "https://other.example/" });
+  S().createWindow({ url: "https://second.example/" });
+  const home = S().createWindow({ url: "https://home.example/" });
+  const pin = S().newTab(other, { url: "https://mail.example/", background: true });
+  S().pinTabs([pin], true);
+  S().setFocusedWindow(home);
+  const key = pinKeyOf(S().tabs[pin]);
+  const missing = S().windows[home].tabIds.find((id) => pinKeyOf(S().tabs[id]) === key);
+  assert.ok(missing);
+  if (homePin === "missing") {
+    S().windows[home].tabIds = S().windows[home].tabIds.filter((id) => id !== missing);
+    delete S().tabs[missing];
+  } else {
+    S().tabs[missing] = { ...S().tabs[missing], pin: { as: "row" } };
+  }
+  applyPinned("default", new Map(), new Set([`${PIN_TAB}${key}`]), () => undefined, { now: 1, horizon: 1, known: () => true });
+  assert.ok(Object.values(S().tabs).every((tab) => !tab.pin || pinKeyOf(tab) !== key));
 });
 
 test("unpinning a row and a tile in a folder deletes their marks in the same batch as their pins", async () => {

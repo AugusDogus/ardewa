@@ -4,9 +4,14 @@
 #define CHROME_BROWSER_ARDIA_AC_CLI_CONTROL_FILE_H_
 
 #include <cstdint>
+#include <memory>
 #include <string>
 
 #include "base/files/file_path.h"
+
+namespace content {
+class DevToolsSocketFactory;
+}
 
 namespace ardia {
 
@@ -17,6 +22,7 @@ std::string WriteControlFile(const base::FilePath& path,
                              uint64_t generation);
 void DeleteStaleControlFile(const base::FilePath& path);
 void DeleteControlFile(const base::FilePath& path);
+std::unique_ptr<content::DevToolsSocketFactory> MakeLoopbackSocketFactory();
 
 }
 

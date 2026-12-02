@@ -2,7 +2,7 @@ use ardia_state::air_traffic::{LinkSource, OpenAs};
 use ardia_state::omnibox::url::{AppRoute, app_url_route, to_app_url};
 use ardia_state::windows::WindowKind;
 use ardia_state::{BrowserState, GroupId, ProfileId, WindowId};
-use ardia_ui::settings::rows::Pane;
+use ardia_ui::settings::SettingsDestination;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LinkPlan {
@@ -232,28 +232,10 @@ const UNSAFE_RANGES: [(u32, u32); 10] = [
 
 const ENGINE_PAGES_OPENED_FROM_APPS: [&str; 2] = ["game", "version"];
 
-const SETTINGS_PANE_ALIASES: [(&str, Pane); 15] = [
-    ("people", Pane::Profiles),
-    ("manageprofile", Pane::Profiles),
-    ("syncsetup", Pane::General),
-    ("sync", Pane::General),
-    ("privacy", Pane::General),
-    ("addresses", Pane::Profiles),
-    ("payments", Pane::Profiles),
-    ("autofill", Pane::Profiles),
-    ("passwords", Pane::Profiles),
-    ("extensions", Pane::Profiles),
-    ("search", Pane::Profiles),
-    ("searchengines", Pane::Profiles),
-    ("airtraffic", Pane::Automations),
-    ("livefolders", Pane::Automations),
-    ("calendar", Pane::Automations),
-];
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AppLinkAction {
     NewTab,
-    Settings(Option<Pane>),
+    Settings(Option<SettingsDestination>),
 }
 
 fn has_unsafe_character(url: &str) -> bool {
@@ -280,26 +262,12 @@ fn is_web_url(url: &str) -> bool {
     })
 }
 
-fn settings_pane(section: &str) -> Option<Pane> {
-    let section = section.to_lowercase();
-    SETTINGS_PANE_ALIASES
-        .iter()
-        .find(|(alias, _)| *alias == section)
-        .map(|(_, pane)| *pane)
-        .or_else(|| {
-            Pane::ALL
-                .into_iter()
-                .find(|pane| pane.title().eq_ignore_ascii_case(&section))
-        })
-}
-
 pub fn app_link_action(url: &str) -> Option<AppLinkAction> {
     match app_url_route(url)? {
         AppRoute::NewTab => Some(AppLinkAction::NewTab),
         AppRoute::Settings(None) => Some(AppLinkAction::Settings(None)),
-        AppRoute::Settings(Some(section)) => {
-            settings_pane(&section).map(|pane| AppLinkAction::Settings(Some(pane)))
-        }
+        AppRoute::Settings(Some(section)) => SettingsDestination::from_section(&section, None)
+            .map(|destination| AppLinkAction::Settings(Some(destination))),
         AppRoute::Page(_) | AppRoute::Engine(_) => None,
     }
 }
@@ -725,6 +693,8 @@ mod tests {
             settle(&app);
             app.open_url("chrome://settings/appearance");
             settle(&app);
+            app.open_url("ardia://settings/engines");
+            settle(&app);
             assert_eq!(urls(&app), before, "settings links never open a tab");
             let opened: Vec<ShellEffect> = app
                 .take_effects()
@@ -734,9 +704,125 @@ mod tests {
             assert_eq!(
                 opened,
                 [
-                    ShellEffect::OpenSettings(Some(Pane::Profiles)),
+                    ShellEffect::OpenSettings(
+                        ardia_ui::settings::SettingsDestination::from_section("passwords", None)
+                    ),
                     ShellEffect::OpenSettings(None),
-                    ShellEffect::OpenSettings(Some(Pane::Appearance)),
+                    ShellEffect::OpenSettings(Some(ardia_ui::settings::SettingsDestination::pane(
+                        Pane::Appearance
+                    ))),
+                    ShellEffect::OpenSettings(Some(ardia_ui::settings::SettingsDestination::pane(
+                        Pane::Advanced
+                    ))),
+                ]
+            );
+        }
+
+        #[test]
+        fn app_url_requested_carries_tab_profile_to_settings() {
+            let _scope = crate::control_scope::ControlScope::isolated();
+            let app = app(tabs_in_main_windows());
+            app.dispatch_action(Action::CreateProfile {
+                name: "Work".into(),
+                color: None,
+                icon: None,
+            })
+            .unwrap();
+            let work = app
+                .store()
+                .snapshot()
+                .profiles
+                .values()
+                .find(|profile| profile.name == "Work")
+                .unwrap()
+                .id
+                .clone();
+            let window = app
+                .store()
+                .snapshot()
+                .main_window_for(None)
+                .unwrap()
+                .clone();
+            app.dispatch_action(Action::NewTab {
+                window,
+                tab: ardia_state::actions::NewTab {
+                    profile: Some(work.clone()),
+                    url: Some("https://work.example/".into()),
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+            settle(&app);
+            let state_tab = app
+                .store()
+                .snapshot()
+                .tabs
+                .values()
+                .find(|tab| tab.profile_id == work)
+                .unwrap()
+                .id
+                .clone();
+            let engine_tab = app
+                .engine_tab(&state_tab)
+                .expect("work tab synced to mock engine");
+            app.take_effects();
+            app.apply_counted_events(vec![crate::counted::Counted::under(
+                None,
+                ardia_engine::EngineEvent::AppUrlRequested {
+                    tab: engine_tab,
+                    url: "ardia://settings/passwords".into(),
+                    user_gesture: true,
+                },
+            )]);
+            let opened: Vec<ShellEffect> = app
+                .take_effects()
+                .into_iter()
+                .filter(|e| matches!(e, ShellEffect::OpenSettings(_)))
+                .collect();
+            assert_eq!(
+                opened,
+                [ShellEffect::OpenSettings(Some(
+                    ardia_ui::settings::SettingsDestination::passwords(work)
+                ))]
+            );
+        }
+
+        #[test]
+        fn open_settings_command_and_video_toast_route_to_their_destinations() {
+            let _scope = crate::control_scope::ControlScope::isolated();
+            let app = app(tabs_in_main_windows());
+            app.run_command("openSettings", Some("advanced")).unwrap();
+            app.run_command("openSettings", Some("passwords")).unwrap();
+            assert!(ardia_ui::UiHost::toast_command(
+                app.as_ref(),
+                ardia_ui::popovers::toast::ENGINE_VIDEO_SETTINGS_ACTION,
+            ));
+            let opened: Vec<ShellEffect> = app
+                .take_effects()
+                .into_iter()
+                .filter(|e| matches!(e, ShellEffect::OpenSettings(_)))
+                .collect();
+            let active_profile = app.focused_window().and_then(|w| {
+                app.store()
+                    .snapshot()
+                    .window(w.as_str())
+                    .map(|w| w.profile_id.clone())
+            });
+            assert_eq!(
+                opened,
+                [
+                    ShellEffect::OpenSettings(Some(ardia_ui::settings::SettingsDestination::pane(
+                        Pane::Advanced
+                    ))),
+                    ShellEffect::OpenSettings(
+                        ardia_ui::settings::SettingsDestination::from_section(
+                            "passwords",
+                            active_profile,
+                        )
+                    ),
+                    ShellEffect::OpenSettings(Some(ardia_ui::settings::SettingsDestination::pane(
+                        Pane::General
+                    ))),
                 ]
             );
         }

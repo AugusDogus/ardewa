@@ -16,7 +16,6 @@ use crate::popovers::context_menu::{MenuEntry, MenuItem, sections};
 use crate::popovers::tab_menu_extras::{TabExtras, pip_entries, unread_entries};
 use crate::primitives::icons::Icon;
 use crate::primitives::theme_bridge::hsla;
-use crate::settings::rows::Pane;
 use crate::sidebar::group_list::group_tint;
 
 fn store(action: Action) -> Msg {
@@ -96,7 +95,7 @@ fn pinned_section_title(state: &BrowserState, tab: &Tab) -> String {
     format!("Pinned in {name}")
 }
 
-fn window_title(state: &BrowserState, window: &BrowserWindow) -> String {
+pub fn window_title(state: &BrowserState, window: &BrowserWindow) -> String {
     let name = state
         .profile(window.profile_id.as_str())
         .map_or_else(|| "Profile".to_owned(), |p| p.name.clone());
@@ -1660,7 +1659,9 @@ pub fn profile_menu(state: &BrowserState, window: &BrowserWindow) -> Vec<MenuEnt
     out.push(
         MenuItem::new("edit", "Manage Profiles…")
             .icon(Icon::Gear)
-            .msg(Msg::SettingsAt(Pane::Profiles))
+            .msg(Msg::SettingsTo(
+                crate::settings::SettingsDestination::profile(window.profile_id.clone()),
+            ))
             .entry(),
     );
     out

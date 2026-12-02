@@ -32,8 +32,6 @@
 #include "extensions/browser/install_prompt_data.h"
 #include "extensions/browser/api/management/management_api.h"
 #include "extensions/browser/api/management/management_api_delegate.h"
-#include "extensions/browser/install/crx_install_error.h"
-#include "extensions/browser/crx_installer.h"
 #include "extensions/browser/extension_prefs.h"
 #include "extensions/browser/extension_registrar.h"
 #include "extensions/browser/extension_registry.h"
@@ -397,39 +395,6 @@ AC_PROFILE_CALL(ac_extensions_install) {
       profile->GetWeakPtr(), scripts, std::move(scripts_install),
       call.TakeReply()));
   installer->Load(load_path);
-}
-
-AC_PROFILE_CALL(ac_extensions_install_crx) {
-  const std::string path = call.String("path");
-  if (path.empty() || path[0] != '/') {
-    return call.TakeReply().Error("an absolute path required");
-  }
-  Profile* profile = call.profile();
-  if (extensions::ExtensionManagementFactory::GetForBrowserContext(profile)
-          ->BlocklistedByDefault()) {
-    return call.TakeReply().Error(
-        "Extension installation is blocked by policy.");
-  }
-  scoped_refptr<extensions::CrxInstaller> installer =
-      extensions::CrxInstaller::Create(
-          profile, std::make_unique<ExtensionInstallPrompt>(
-                       profile, gfx::NativeWindow(),
-                       std::make_unique<extensions::InstallPromptData>(
-                           extensions::InstallPromptData::UNSET_PROMPT_TYPE)));
-  installer->set_off_store_install_allow_reason(
-      extensions::CrxInstaller::OffStoreInstallAllowedFromSettingsPage);
-  installer->AddInstallerCallback(base::BindOnce(
-      [](Reply reply, scoped_refptr<extensions::CrxInstaller> installer,
-         const std::optional<extensions::CrxInstallError>& error) {
-        if (error) {
-          return reply.Error(base::UTF16ToUTF8(error->message()));
-        }
-        reply.Send(base::DictValue().Set(
-            "id", installer->extension() ? installer->extension()->id()
-                                         : installer->expected_id()));
-      },
-      call.TakeReply(), installer));
-  installer->InstallCrx(base::FilePath(path));
 }
 
 AC_PROFILE_CALL(ac_extensions_set_enabled) {

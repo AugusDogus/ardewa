@@ -99,6 +99,45 @@ pub struct SnapshotBody {
     pub scopes: IndexMap<String, StoredScope>,
 }
 
+pub struct SnapshotBodyRef<'a> {
+    pub clock: Option<&'a str>,
+    pub scopes: &'a super::model::Scopes,
+    pub sgens: &'a std::collections::BTreeMap<String, Sgen>,
+}
+
+struct StoredScopesRef<'a>(&'a SnapshotBodyRef<'a>);
+
+#[derive(Serialize)]
+struct StoredScopeRef<'a> {
+    sgen: &'a Sgen,
+    state: &'a ardia_state::sync_engine::scope::ScopeState,
+}
+
+impl Serialize for SnapshotBodyRef<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut body = serializer.serialize_struct("SnapshotBody", 2)?;
+        body.serialize_field("clock", &self.clock)?;
+        body.serialize_field("scopes", &StoredScopesRef(self))?;
+        body.end()
+    }
+}
+
+impl Serialize for StoredScopesRef<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let body = self.0;
+        serializer.collect_map(body.scopes.iter().filter_map(|(name, state)| {
+            Some((
+                name,
+                StoredScopeRef {
+                    sgen: body.sgens.get(name)?,
+                    state,
+                },
+            ))
+        }))
+    }
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct FrameBody {
     pub clock: Option<String>,
@@ -118,12 +157,6 @@ fn file_id(generation: u64, n: u64, header: &str) -> String {
         "sync-store/{generation}/{n}/{}",
         hash_hex(header.as_bytes())
     )
-}
-
-fn seal(keys: &SyncKeys, id: &str, payload: &[u8]) -> Option<String> {
-    keys.seal_local(payload, id)
-        .ok()
-        .map(|sealed| base64::engine::general_purpose::STANDARD.encode(sealed))
 }
 
 fn open(keys: &SyncKeys, id: &str, sealed: &str) -> Option<Vec<u8>> {
@@ -209,15 +242,58 @@ pub fn encode<H: Serialize, B: Serialize>(
     #[cfg(test)]
     ENCODES.with(|count| count.set(count.get() + 1));
     let h = serde_json::to_string(header).ok()?;
-    let s = match body {
+    let sealed = match body {
         Some((body, keys)) => {
-            let payload = serde_json::to_vec(body).ok()?;
-            Some(seal(keys, &file_id(generation, n, &h), &payload)?)
+            let payload = to_vec_sized(body)?;
+            Some(
+                keys.seal_local(&payload, &file_id(generation, n, &h))
+                    .ok()?,
+            )
         }
         None => None,
     };
-    let bytes = serde_json::to_vec(&Envelope { h, s }).ok()?;
+    let bytes = envelope_bytes(&h, sealed.as_deref())?;
     Some(Encoded { bytes })
+}
+
+fn sized_buffer(len: u64) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(usize::try_from(len).ok()?).ok()?;
+    Some(out)
+}
+
+fn to_vec_sized<T: Serialize>(value: &T) -> Option<Vec<u8>> {
+    let mut out = sized_buffer(measured(value)?.bytes)?;
+    serde_json::to_writer(&mut out, value).ok()?;
+    Some(out)
+}
+
+fn envelope_bytes(h: &str, sealed: Option<&[u8]>) -> Option<Vec<u8>> {
+    let quoted_h = measured(&h)?.bytes;
+    let s_len = match sealed {
+        Some(sealed) => base64_len(u64::try_from(sealed.len()).ok()?).checked_add(2)?,
+        None => NO_BODY,
+    };
+    let mut out = sized_buffer(ENVELOPE_FIELDS.checked_add(quoted_h)?.checked_add(s_len)?)?;
+    out.extend_from_slice(br#"{"h":"#);
+    serde_json::to_writer(&mut out, h).ok()?;
+    out.extend_from_slice(br#","s":"#);
+    match sealed {
+        Some(sealed) => {
+            out.push(b'"');
+            let start = out.len();
+            let encoded = usize::try_from(base64_len(u64::try_from(sealed.len()).ok()?)).ok()?;
+            out.resize(start.checked_add(encoded)?, 0);
+            let written = base64::engine::general_purpose::STANDARD
+                .encode_slice(sealed, &mut out[start..])
+                .ok()?;
+            out.truncate(start + written);
+            out.push(b'"');
+        }
+        None => out.extend_from_slice(b"null"),
+    }
+    out.push(b'}');
+    Some(out)
 }
 
 pub struct Decoded<H> {
@@ -266,6 +342,47 @@ mod tests {
 
     fn keys(seed: u8) -> SyncKeys {
         SyncKeys::new(&[seed; 32])
+    }
+
+    #[test]
+    fn a_file_is_built_at_its_exact_size_and_reads_as_the_envelope_it_always_was() {
+        let header = FrameHeader {
+            v: FORMAT,
+            kind: "frame".into(),
+            generation: 9,
+            n: 4,
+            prev: "a \"quoted\" \\ prev".into(),
+            doc: None,
+            effects: Vec::new(),
+            acks: Vec::new(),
+        };
+        let body = FrameBody {
+            clock: Some("c".repeat(100_003)),
+            entries: Vec::new(),
+        };
+        let k = keys(3);
+        for sealing in [Some((&body, &k)), None] {
+            let file = encode(&header, 9, 4, sealing).unwrap();
+            assert!(file.bytes.capacity() < file.bytes.len() + 64);
+            assert_eq!(
+                Some(file.bytes.len() as u64),
+                encoded_len(&header, sealing.map(|(body, _)| body))
+            );
+            let read: Decoded<FrameHeader> = decode(&file.bytes).unwrap();
+            let rebuilt = serde_json::to_vec(&Envelope {
+                h: read.header_text.clone(),
+                s: read.sealed.clone(),
+            })
+            .unwrap();
+            assert_eq!(rebuilt, file.bytes);
+            assert_eq!(read.sealed.is_some(), sealing.is_some());
+            if sealing.is_some() {
+                assert!(matches!(
+                    open_body::<FrameBody>(&k, 9, 4, &read.header_text, read.sealed.as_deref()),
+                    Body::Open(b) if b.clock == body.clock
+                ));
+            }
+        }
     }
 
     #[test]

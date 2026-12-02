@@ -43,6 +43,13 @@ pub fn pkce_challenge(verifier: &str) -> String {
         .encode(sha2::Sha256::digest(verifier.as_bytes()))
 }
 
+pub fn is_google_redirect(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix(GOOGLE_REDIRECT) else {
+        return false;
+    };
+    rest.is_empty() || rest.starts_with('?') || rest.starts_with('#')
+}
+
 pub fn query_of(url: &str) -> Vec<(String, String)> {
     let search = url
         .split('#')
@@ -228,9 +235,8 @@ impl LiveHub {
             .ok_or_else(|| LiveError::new(LiveErrorKind::Other, "Open a browser window first"))?;
         let close = |store: &ardia_state::BrowserStore| {
             if store.snapshot().tab(tab.as_str()).is_some() {
-                let _ = store.dispatch(Action::CloseTabs {
+                let _ = store.dispatch(Action::ForgetTabs {
                     tabs: vec![tab.clone()],
-                    last_closes_window: false,
                 });
             }
         };
@@ -248,7 +254,7 @@ impl LiveHub {
             let Some(current) = snapshot.tab(tab.as_str()) else {
                 return Err(signed_out("Sign-in was cancelled"));
             };
-            if current.url.starts_with(GOOGLE_REDIRECT) {
+            if is_google_redirect(&current.url) {
                 break current.url.clone();
             }
             std::thread::sleep(POLL);

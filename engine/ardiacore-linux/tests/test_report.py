@@ -80,18 +80,11 @@ class ReportCoreTests(unittest.TestCase):
         self.assertIn('kEndpoint[] = "https://ardia.dev/api/feedback";', header)
         self.assertIn('export const INGEST_KEY_HEADER = "X-Ardia-Key";', (REPO / 'packages/core/src/ingestKeys.ts').read_text())
 
-    def test_the_mac_uploader_gives_the_reply_shape_and_limits(self):
-        uploader = (REPO / 'packages/shell/ios/ReportUploader.swift').read_text()
+    def test_the_uploader_keeps_the_reply_shape_and_limits(self):
         header = (DESKTOP / 'ac_desktop_report_core.h').read_text()
-        self.assertIn('upload.body.prefix(4096)', uploader)
         self.assertIn('kUploadReplyMaxBytes = 4096;', header)
-        self.assertIn('configuration.timeoutIntervalForResource = 15 * 60', uploader)
         self.assertIn('kUploadTimeoutSeconds = 15 * 60;', header)
-        self.assertIn('error.map { cancelled ? "cancelled" : $0.localizedDescription }', uploader)
-        files = (REPO / 'packages/shell/ios/ReportFiles.swift').read_text()
-        self.assertIn('deflateInit2_(&stream, 6, Z_DEFLATED, 31, 8, Z_DEFAULT_STRATEGY', files)
         self.assertIn('deflateInit2(&stream, 6, Z_DEFLATED, 31, 8, Z_DEFAULT_STRATEGY)', (DESKTOP / 'ac_desktop_report_core.cc').read_text())
-        self.assertIn('DocumentStore.url("Report Drafts")', files)
         self.assertIn('kDraftsFolder[] = "Report Drafts";', header)
 
 
@@ -237,9 +230,7 @@ class ReportHostTests(unittest.TestCase):
             self.assertNotIn(refused, self.service)
         self.assertIn('std::ranges::any_of(report::kReportCalls,', self.service)
 
-    def test_the_shell_keeps_its_own_answers_until_it_opts_in(self):
-        fallbacks = (REPO / 'apps/linux/src/appModuleFallbacks.ts').read_text()
-        self.assertIn('if (hostSupports(`${name}.${method}`, host)) return undefined;', fallbacks)
+    def test_the_host_does_not_advertise_the_report_calls(self):
         header = (DESKTOP / 'ac_desktop_report_core.h').read_text()
         advertised = header[header.index('kReportCapabilities[] = {'):header.index('};')]
         self.assertNotIn('ArdiaReport.', advertised)

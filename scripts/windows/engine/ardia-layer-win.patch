@@ -109,24 +109,6 @@
    const bool scripts = ardia::NamesScriptsFolder(load_path);
    base::ScopedClosureRunner scripts_install;
    if (scripts) {
-@@ -384,7 +384,7 @@ AC_PROFILE_CALL(ac_extensions_install) {
- 
- AC_PROFILE_CALL(ac_extensions_install_crx) {
-   const std::string path = call.String("path");
--  if (path.empty() || path[0] != '/') {
-+  if (!base::FilePath::FromUTF8Unsafe(path).IsAbsolute()) {
-     return call.TakeReply().Error("an absolute path required");
-   }
-   Profile* profile = call.profile();
-@@ -412,7 +412,7 @@ AC_PROFILE_CALL(ac_extensions_install_crx) {
-                                          : installer->expected_id()));
-       },
-       call.TakeReply(), installer));
--  installer->InstallCrx(base::FilePath(path));
-+  installer->InstallCrx(base::FilePath::FromUTF8Unsafe(path));
- }
- 
- AC_PROFILE_CALL(ac_extensions_set_enabled) {
 --- a/ac_passwords.cc
 +++ b/ac_passwords.cc
 @@ -541,7 +541,7 @@ AC_PROFILE_CALL(ac_passwords_export) {

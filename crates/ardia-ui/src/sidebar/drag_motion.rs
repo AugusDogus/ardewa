@@ -670,26 +670,31 @@ pub fn row_room(window: &str, tab: &TabId) -> Option<RowRoom> {
     })
 }
 
-pub fn end_room(window: &str) -> Option<f32> {
+pub fn end_room(window: &str) -> Option<(f32, bool)> {
     open_room(window, &RoomKey::End)
 }
 
 pub fn pinned_end_room(window: &str) -> Option<f32> {
-    open_room(window, &RoomKey::PinnedEnd)
+    open_room(window, &RoomKey::PinnedEnd).map(|(height, _)| height)
 }
 
-fn open_room(window: &str, key: &RoomKey) -> Option<f32> {
+fn open_room(window: &str, key: &RoomKey) -> Option<(f32, bool)> {
+    let at = |room: &Room, now| {
+        room.slides
+            .get(key)
+            .map_or((0.0, false), |slide| (slide.value(now), slide.moving(now)))
+    };
     let live = with_drag(window, |s| {
         s.dragging
             .as_ref()
-            .map(|_| s.room.value(key, crate::sidebar::motion_clock::now()))
+            .map(|_| at(&s.room, crate::sidebar::motion_clock::now()))
     });
     live.or_else(|| {
         with_settle(window, |settle, now| {
             if settle.released {
-                0.0
+                (0.0, false)
             } else {
-                settle.room.value(key, now)
+                at(&settle.room, now)
             }
         })
     })

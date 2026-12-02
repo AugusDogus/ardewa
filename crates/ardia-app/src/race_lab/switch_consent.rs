@@ -143,7 +143,7 @@ fn switch_consent_a_webkit_load_waiting_on_a_domain_lookup_counts_under_the_load
         .map(|p| p.engine_profile())
         .expect("a profile");
     let url = format!("https://gate-{}.lookup.example/", lab.serial);
-    let held = crate::webkit::site_gate::hold(&profile, &url, None, Box::new(|| {}));
+    let held = crate::webkit::site_gate::hold(&profile, &url, None, None, Box::new(|| {}));
     assert!(held.is_ok(), "the load waits at the site gate");
     lab.settle();
     assert!(
@@ -163,7 +163,7 @@ fn switch_consent_a_webkit_load_waiting_on_a_domain_lookup_counts_under_the_load
         "the load started while sharing was off, so its gate outcome isn't counted"
     );
     let later = format!("https://gate-on-{}.lookup.example/", lab.serial);
-    let held = crate::webkit::site_gate::hold(&profile, &later, None, Box::new(|| {}));
+    let held = crate::webkit::site_gate::hold(&profile, &later, None, None, Box::new(|| {}));
     assert!(held.is_ok());
     lab.settle();
     lab.drain();

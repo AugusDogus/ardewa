@@ -77,6 +77,28 @@ impl PaintTransform {
         }
     }
 
+    pub(crate) fn translate(
+        offset: Point<ScaledPixels>,
+        clip: Bounds<ScaledPixels>,
+        parent: Option<Self>,
+    ) -> Self {
+        let local = Self {
+            scale: point(1., 1.),
+            linear: [[1., 0.], [0., 1.]],
+            translation: offset,
+            clip,
+        };
+        let Some(parent) = parent else {
+            return local;
+        };
+        Self {
+            scale: parent.scale,
+            linear: parent.linear,
+            translation: parent.point(local.translation),
+            clip: clip.intersect(&parent.clip),
+        }
+    }
+
     /// How much the transform stretches lengths along its x and y axes.
     pub(crate) fn scale(&self) -> Point<f32> {
         self.scale
@@ -94,6 +116,10 @@ impl PaintTransform {
 
     pub(crate) fn clip(&self) -> Bounds<ScaledPixels> {
         self.clip
+    }
+
+    pub(crate) fn translation(&self) -> Point<ScaledPixels> {
+        self.translation
     }
 
     /// Whether the transform scales both axes alike.
@@ -140,7 +166,7 @@ impl PaintTransform {
     /// A length that has no direction, such as a corner radius or a blur,
     /// scaled by the smaller of the two axes so it still fits what it
     /// rounds or blurs.
-    fn length(&self, length: ScaledPixels) -> ScaledPixels {
+    pub(crate) fn length(&self, length: ScaledPixels) -> ScaledPixels {
         ScaledPixels(length.0 * self.scale.x.min(self.scale.y))
     }
 
@@ -173,13 +199,16 @@ impl PaintTransform {
         }
     }
 
-    fn content_mask(&self, mask: ContentMask<ScaledPixels>) -> ContentMask<ScaledPixels> {
+    pub(crate) fn content_mask(
+        &self,
+        mask: ContentMask<ScaledPixels>,
+    ) -> ContentMask<ScaledPixels> {
         ContentMask {
             bounds: self.bounds(mask.bounds).intersect(&self.clip),
         }
     }
 
-    fn corners(&self, corners: Corners<ScaledPixels>) -> Corners<ScaledPixels> {
+    pub(crate) fn corners(&self, corners: Corners<ScaledPixels>) -> Corners<ScaledPixels> {
         corners.map(|radius| self.length(*radius))
     }
 
@@ -305,8 +334,12 @@ impl PaintTransform {
     }
 
     pub(crate) fn animation(&self, mut animation: SpriteAnimation) -> SpriteAnimation {
-        if self.rotates() || !self.is_uniform() {
-            animation.paint_matrix = Some(self.matrix_of_transform());
+        if animation.paint_matrix.is_some() || self.rotates() || !self.is_uniform() {
+            let matrix = self.matrix_of_transform();
+            animation.paint_matrix = Some(match animation.paint_matrix {
+                Some(inner) => matrix.compose(inner),
+                None => matrix,
+            });
             return animation;
         }
         let scale_factor = animation.scale_factor * self.scale.x;

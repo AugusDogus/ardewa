@@ -124,6 +124,138 @@ fn a_row_dropped_before_the_first_tile_pins_it_first(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn pin_drops_keep_the_original_tab_in_its_own_window(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    let favorite = docked(
+        &browser,
+        cx,
+        &[
+            "https://app1.test/",
+            "https://app2.test/",
+            "https://app3.test/",
+            "https://app4.test/",
+            "https://app5.test/",
+        ],
+    )[0]
+    .clone();
+    let pinned = browser.new_tab(cx, "https://inbox.test/");
+    browser.act(
+        cx,
+        Action::SetPin {
+            tab: pinned,
+            pin: Some(TabPin::Row),
+        },
+    );
+    for n in 0..3 {
+        let members = [
+            browser.new_tab(cx, &format!("https://folder{n}.test/one")),
+            browser.new_tab(cx, &format!("https://folder{n}.test/two")),
+        ];
+        browser.act(
+            cx,
+            Action::GroupTabs {
+                tabs: members.to_vec(),
+                name: format!("Folder {n}"),
+                pinned: true,
+            },
+        );
+        let group = browser
+            .state()
+            .group_of(members[0].as_str())
+            .unwrap()
+            .id
+            .clone();
+        browser.act(
+            cx,
+            Action::UpdateGroup {
+                group,
+                patch: ardia_state::actions::GroupPatch {
+                    collapsed: Some(true),
+                    ..Default::default()
+                },
+            },
+        );
+    }
+    let first = browser.new_tab(cx, "https://landing.test/one");
+    let second = browser.new_tab(cx, "https://landing.test/two");
+    let third = browser.new_tab(cx, "https://landing.test/three");
+    let fourth = browser.new_tab(cx, "https://landing.test/four");
+    let mut other_window = None;
+    for (tab, pin, with_other_window) in [
+        (first, TabPin::Row, false),
+        (second, TabPin::TILE, false),
+        (third, TabPin::Row, true),
+        (fourth, TabPin::TILE, true),
+    ] {
+        if with_other_window && other_window.is_none() {
+            other_window = Some(
+                browser
+                    .host
+                    .open_window(
+                        ardia_state::windows::WindowKind::Main,
+                        Some("https://other.test/"),
+                    )
+                    .expect("second window"),
+            );
+        }
+        browser.act(cx, Action::ActivateTab { tab: tab.clone() });
+        browser.redraw(cx);
+        browser.settle_rows(cx);
+
+        let from = bounds_of(&browser, cx, "tab-row", &tab).center();
+        let at = if pin.is_tile() {
+            let first_tile = bounds_of(&browser, cx, "tile", &favorite);
+            point(first_tile.left() + px(3.), first_tile.center().y)
+        } else {
+            point(
+                from.x,
+                bounds_of(&browser, cx, "tab-row", &first_regular(&browser)).top() - px(8.),
+            )
+        };
+        if let Some(other) = &other_window {
+            use crate::sidebar::strip_drag;
+            strip_drag::with(|drag| {
+                let rect = drag.windows[&browser.window];
+                drag.windows.insert(other.clone(), rect);
+            });
+        }
+        let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+        press_and_lift(&mut visual, from);
+        hover(&mut visual, at);
+        let covered_preview = other_window
+            .as_ref()
+            .and_then(crate::sidebar::strip_drag::incoming);
+        release(&mut visual, at);
+        let state = browser.state();
+        let dropped = state.tab(tab.as_str()).expect("released tab still exists");
+        assert_eq!(dropped.window_id, browser.window);
+        assert_eq!(dropped.pin.as_ref(), Some(&pin));
+        assert_eq!(covered_preview, None);
+        assert!(state.group_of(tab.as_str()).is_none());
+        assert_eq!(browser.active(), tab);
+        assert_eq!(state.windows.len(), if with_other_window { 2 } else { 1 });
+        browser.settle_rows(cx);
+        bounds_of(
+            &browser,
+            cx,
+            if pin.is_tile() { "tile" } else { "tab-row" },
+            &tab,
+        );
+    }
+    crate::sidebar::strip_drag::forget_window(&other_window.expect("tested two windows"));
+}
+
+fn first_regular(browser: &Browser) -> TabId {
+    let state = browser.state();
+    state.windows[&browser.window]
+        .tab_ids
+        .iter()
+        .find(|tab| !state.in_pinned_container(tab.as_str()))
+        .expect("a regular tab")
+        .clone()
+}
+
+#[gpui::test]
 fn a_row_dropped_after_the_last_tile_pins_it_last(cx: &mut TestAppContext) {
     let browser = Browser::open(cx);
     let pinned = docked(&browser, cx, &["https://one.test/", "https://two.test/"]);

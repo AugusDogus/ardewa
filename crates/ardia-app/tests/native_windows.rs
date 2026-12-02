@@ -216,6 +216,167 @@ mod macos {
         pump(Duration::from_millis(50));
     }
 
+    extern "C-unwind" fn always_standard(
+        _this: *mut AnyObject,
+        _cmd: objc2::runtime::Sel,
+    ) -> *mut AnyObject {
+        static STANDARD: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *STANDARD.get_or_init(|| {
+            let text = objc2_foundation::NSString::from_str("AXStandardWindow");
+            objc2::rc::Retained::into_raw(text) as usize
+        }) as *mut AnyObject
+    }
+
+    fn standard_only_class() -> &'static objc2::runtime::AnyClass {
+        let mut builder =
+            objc2::runtime::ClassBuilder::new(c"ArdiaTestStandardOnlyWindow", class!(NSWindow))
+                .expect("a fresh class name");
+        unsafe {
+            builder.add_method(
+                objc2::sel!(accessibilitySubrole),
+                always_standard
+                    as extern "C-unwind" fn(*mut AnyObject, objc2::runtime::Sel) -> *mut AnyObject,
+            );
+        }
+        builder.register()
+    }
+
+    fn inheriting_class() -> &'static objc2::runtime::AnyClass {
+        objc2::runtime::ClassBuilder::new(c"ArdiaTestInheritingWindow", class!(NSWindow))
+            .expect("a fresh class name")
+            .register()
+    }
+
+    extern "C-unwind" fn delegating_super_subrole(
+        this: *mut AnyObject,
+        cmd: objc2::runtime::Sel,
+    ) -> *mut AnyObject {
+        unsafe {
+            let sup = objc2::ffi::objc_super {
+                receiver: this,
+                super_class: class!(NSWindow),
+            };
+            let send: unsafe extern "C-unwind" fn(
+                *const objc2::ffi::objc_super,
+                objc2::runtime::Sel,
+            ) -> *mut AnyObject = std::mem::transmute(objc2::ffi::objc_msgSendSuper as *const ());
+            send(&sup, cmd)
+        }
+    }
+
+    fn super_calling_class() -> &'static objc2::runtime::AnyClass {
+        let mut builder =
+            objc2::runtime::ClassBuilder::new(c"ArdiaTestSuperSubroleWindow", class!(NSWindow))
+                .expect("a fresh class name");
+        unsafe {
+            builder.add_method(
+                objc2::sel!(accessibilitySubrole),
+                delegating_super_subrole
+                    as extern "C-unwind" fn(*mut AnyObject, objc2::runtime::Sel) -> *mut AnyObject,
+            );
+        }
+        builder.register()
+    }
+
+    fn window_of(class: &objc2::runtime::AnyClass) -> *mut AnyObject {
+        unsafe {
+            let alloc: *mut AnyObject = msg_send![class, alloc];
+            let rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(400.0, 300.0));
+            let made: *mut AnyObject = msg_send![
+                alloc,
+                initWithContentRect: rect,
+                styleMask: TITLED,
+                backing: 2usize,
+                defer: false
+            ];
+            let _: () = msg_send![made, setReleasedWhenClosed: false];
+            let _: () = msg_send![made, setAlphaValue: 0.0f64];
+            made
+        }
+    }
+
+    fn shown(window: *mut AnyObject) -> *mut AnyObject {
+        unsafe {
+            let _: () = msg_send![window, orderFront: std::ptr::null::<AnyObject>()];
+        }
+        window
+    }
+
+    fn window_manager_roles(run: &mut Run) {
+        use ardia_app::window_roles::{
+            STANDARD_SUBROLE, WindowRole, browser_role, float_for_window_managers, subrole_of,
+            utility_role,
+        };
+        use ardia_ui::UtilityWindowKind;
+        let main = shown(window(0.0, 0.0, 700.0, 500.0, TITLED));
+        let settings = shown(window(0.0, 0.0, 820.0, 640.0, TITLED));
+        run.check(
+            "a shown Settings window starts as AXStandardWindow, the subrole tiling window managers tile",
+            subrole_of(handle(settings)).as_deref() == Some(STANDARD_SUBROLE),
+        );
+        float_for_window_managers(handle(settings), utility_role(UtilityWindowKind::Settings));
+        run.check(
+            "Settings answers AXDialog so tiling window managers float it",
+            subrole_of(handle(settings)).as_deref() == Some("AXDialog"),
+        );
+        run.check(
+            "the main window keeps AXStandardWindow and keeps tiling",
+            subrole_of(handle(main)).as_deref() == Some(STANDARD_SUBROLE),
+        );
+        let answering = standard_only_class();
+        let little = shown(window_of(answering));
+        let other = shown(window_of(answering));
+        float_for_window_managers(
+            handle(little),
+            browser_role(WindowKind::LittleArdia).unwrap_or(WindowRole::Floating),
+        );
+        run.check(
+            "Little Ardia answers AXSystemFloatingWindow even when its window class answers the subrole itself",
+            subrole_of(handle(little)).as_deref() == Some("AXSystemFloatingWindow"),
+        );
+        run.check(
+            "an unmarked window of that class keeps its own answer",
+            subrole_of(handle(other)).as_deref() == Some(STANDARD_SUBROLE),
+        );
+        let inheriting = inheriting_class();
+        let inherited_marked = shown(window_of(inheriting));
+        let inherited_unmarked = shown(window_of(inheriting));
+        float_for_window_managers(handle(inherited_marked), WindowRole::Dialog);
+        run.check(
+            "a subclass hooked after NSWindow answers its marked subrole",
+            subrole_of(handle(inherited_marked)).as_deref() == Some("AXDialog"),
+        );
+        run.check(
+            "an unmarked subclass window after NSWindow is hooked keeps AXStandardWindow without recursing",
+            subrole_of(handle(inherited_unmarked)).as_deref() == Some(STANDARD_SUBROLE),
+        );
+        let super_calling = super_calling_class();
+        let super_marked = shown(window_of(super_calling));
+        let super_unmarked = shown(window_of(super_calling));
+        float_for_window_managers(handle(super_marked), WindowRole::Floating);
+        run.check(
+            "a super-calling subclass answers its marked subrole",
+            subrole_of(handle(super_marked)).as_deref() == Some("AXSystemFloatingWindow"),
+        );
+        run.check(
+            "an unmarked super-calling subclass calls through to NSWindow without recursing",
+            subrole_of(handle(super_unmarked)).as_deref() == Some(STANDARD_SUBROLE),
+        );
+        for made in [
+            main,
+            settings,
+            little,
+            other,
+            inherited_marked,
+            inherited_unmarked,
+            super_marked,
+            super_unmarked,
+        ] {
+            close(made);
+        }
+        pump(Duration::from_millis(20));
+    }
+
     fn utility_windows(run: &mut Run) {
         use ardia_app::window_frames::{place_utility, rescale_utility};
         use ardia_ui::UtilityWindowKind;
@@ -310,6 +471,139 @@ mod macos {
         pump(Duration::from_millis(50));
     }
 
+    fn window_frames_released_on_close(run: &mut Run) {
+        use ardia_app::window_frames::place_utility;
+        use ardia_ui::UtilityWindowKind;
+        use objc2::rc::{Retained, Weak, autoreleasepool};
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let reported_frame = Rc::new(Cell::new(None));
+        let reported_sink = reported_frame.clone();
+        let closing_id = WindowId::new("window-frames-close-sync");
+        let sink_id = closing_id.clone();
+        let sink: ardia_app::window_frames::FrameSink = Rc::new(move |window, reported, _| {
+            if window == sink_id {
+                reported_sink.set(Some(reported));
+            }
+        });
+        let (closed_flushed_synchronously, expected_frame, main_gone) = autoreleasepool(|_| {
+            let owned = unsafe {
+                Retained::from_raw(window(140.0, 140.0, 720.0, 520.0, TITLED)).expect("window")
+            };
+            let raw = Retained::as_ptr(&owned).cast_mut();
+            let weak = Weak::from_retained(&owned);
+            ardia_app::window_frames::place(handle(raw), &main_placement());
+            ardia_app::window_frames::watch(
+                handle(raw),
+                closing_id.clone(),
+                WindowKind::Main,
+                None,
+                sink,
+            );
+            let moved = NSRect::new(NSPoint::new(180.0, 160.0), NSSize::new(760.0, 540.0));
+            unsafe {
+                let _: () = msg_send![raw, setFrame: moved, display: false];
+            }
+            let expected = frame(raw);
+            close(raw);
+            let still_pending = ardia_app::window_frames::flush(&closing_id);
+            drop(owned);
+            (
+                !still_pending,
+                Frame::new(
+                    expected.origin.x,
+                    expected.origin.y,
+                    expected.size.width,
+                    expected.size.height,
+                ),
+                weak,
+            )
+        });
+        let main_deallocated = main_gone.load().is_none();
+        let successor = window(200.0, 200.0, 720.0, 520.0, TITLED);
+        ardia_app::window_frames::place(handle(successor), &main_placement());
+        ardia_app::window_frames::flush_all();
+
+        let aux_gone = autoreleasepool(|_| {
+            let owned = unsafe {
+                Retained::from_raw(window(0.0, 0.0, 820.0, 640.0, UTILITY)).expect("aux window")
+            };
+            let raw = Retained::as_ptr(&owned).cast_mut();
+            let weak = Weak::from_retained(&owned);
+            place_utility(handle(raw), UtilityWindowKind::Settings, false);
+            let moved = NSRect::new(NSPoint::new(120.0, 120.0), NSSize::new(820.0, 640.0));
+            unsafe {
+                let _: () = msg_send![raw, setFrame: moved, display: false];
+            }
+            close(raw);
+            drop(owned);
+            weak
+        });
+        let aux_deallocated = aux_gone.load().is_none();
+
+        let dropped_id = WindowId::new("window-frames-drop-without-close");
+        let dropped_sink: ardia_app::window_frames::FrameSink = Rc::new(|_, _, _| {});
+        let dropped_gone = autoreleasepool(|_| {
+            let owned = unsafe {
+                Retained::from_raw(window(240.0, 240.0, 700.0, 500.0, TITLED)).expect("window")
+            };
+            let raw = Retained::as_ptr(&owned).cast_mut();
+            let weak = Weak::from_retained(&owned);
+            ardia_app::window_frames::place(handle(raw), &main_placement());
+            ardia_app::window_frames::watch(
+                handle(raw),
+                dropped_id.clone(),
+                WindowKind::Main,
+                None,
+                dropped_sink,
+            );
+            drop(owned);
+            weak
+        });
+        let dropped_deallocated = dropped_gone.load().is_none();
+        let after_dead = window(260.0, 260.0, 700.0, 500.0, TITLED);
+        ardia_app::window_frames::place(handle(after_dead), &main_placement());
+        let flushed_dead = ardia_app::window_frames::flush(&dropped_id);
+
+        let timer_dead_id = WindowId::new("window-frames-timer-dead");
+        let timer_dead_sink: ardia_app::window_frames::FrameSink = Rc::new(|_, _, _| {});
+        let timer_dead_gone = autoreleasepool(|_| {
+            let owned = unsafe {
+                Retained::from_raw(window(280.0, 280.0, 700.0, 500.0, TITLED)).expect("window")
+            };
+            let raw = Retained::as_ptr(&owned).cast_mut();
+            let weak = Weak::from_retained(&owned);
+            ardia_app::window_frames::watch(
+                handle(raw),
+                timer_dead_id.clone(),
+                WindowKind::Main,
+                None,
+                timer_dead_sink,
+            );
+            drop(owned);
+            weak
+        });
+        let timer_dead_deallocated = timer_dead_gone.load().is_none();
+        pump(Duration::from_millis(450));
+        let flushed_timer_dead = ardia_app::window_frames::flush(&timer_dead_id);
+        ardia_app::window_frames::flush_all();
+        close(successor);
+        close(after_dead);
+        pump(Duration::from_millis(50));
+        run.check(
+            "closing and freeing a watched or utility window cleans up synchronously without touching freed handles",
+            closed_flushed_synchronously
+                && reported_frame.get() == Some(expected_frame)
+                && main_deallocated
+                && aux_deallocated
+                && dropped_deallocated
+                && !flushed_dead
+                && timer_dead_deallocated
+                && !flushed_timer_dead,
+        );
+    }
+
     fn hidden_page_shelves(run: &mut Run) {
         use ardia_app::hidden_pages::mac;
         use ardia_engine::EngineTabId;
@@ -342,6 +636,19 @@ mod macos {
             "releasing a closed tab's parked page lets it go",
             mac::parked_count() == 0 && dropped.load().is_none(),
         );
+        let replaced = autoreleasepool(|_| {
+            let first = view();
+            let second = view();
+            let tab = EngineTabId::from_raw(42).unwrap();
+            mac::park(ptr(&host), tab, ptr(&first), false);
+            mac::park(ptr(&host), tab, ptr(&second), false);
+            (Weak::from_retained(&first), Weak::from_retained(&second))
+        });
+        run.check(
+            "re-parking a tab replaces and releases its previous parked view",
+            mac::parked_count() == 1 && replaced.0.load().is_none() && replaced.1.load().is_some(),
+        );
+        autoreleasepool(|_| mac::release_closed(|_| false));
         autoreleasepool(|_| mac::forget_host(ptr(&host)));
 
         let mock = Arc::new(MockBrowserEngine::started());
@@ -409,6 +716,47 @@ mod macos {
         );
         app.begin_shutdown();
         close(native);
+
+        let drop_host = view();
+        let drop_native = window(60.0, 60.0, 500.0, 400.0, TITLED);
+        let dropped_with_shelf = autoreleasepool(|_| {
+            let app = coordinator();
+            let opened = app
+                .dispatch_action(Action::OpenWindow {
+                    kind: WindowKind::Main,
+                    profile: None,
+                    url: Some("https://drop-shelf.example/".into()),
+                    frame: None,
+                })
+                .expect("window")
+                .window
+                .expect("window id");
+            app.pump();
+            let engine_window = app.engine_window(&opened).expect("engine window");
+            let page = view();
+            app.host_engine_window(
+                engine_window,
+                ardia_engine::NativeWindow::borrowed(handle(drop_native)),
+                ardia_engine::NativeView::borrowed(ardia_engine::NativeViewHandle(ptr(&drop_host))),
+            );
+            mac::park(
+                ptr(&drop_host),
+                EngineTabId::from_raw(43).unwrap(),
+                ptr(&page),
+                false,
+            );
+            let weak = Weak::from_retained(&page);
+            app.begin_shutdown();
+            drop(app);
+            weak
+        });
+        run.check(
+            "dropping a coordinator with a populated shelf releases its shelf and parked pages",
+            mac::parked_count() == 0
+                && mac::shelf_count() == 0
+                && dropped_with_shelf.load().is_none(),
+        );
+        close(drop_native);
     }
 
     pub fn run() -> i32 {
@@ -474,6 +822,52 @@ mod macos {
             "Close Tab leaves a window that can't close alone",
             kept && visible(fixed),
         );
+        {
+            use objc2::runtime::NSObjectProtocol;
+            use objc2::{ClassType, MainThreadMarker, MainThreadOnly, define_class};
+            use objc2_app_kit::NSWindow;
+
+            define_class!(
+                #[unsafe(super(NSWindow))]
+                #[thread_kind = MainThreadOnly]
+                #[name = "FakeWebCoreFullScreenWindow"]
+                struct FakeFullScreenWindow;
+
+                unsafe impl NSObjectProtocol for FakeFullScreenWindow {}
+            );
+
+            if let Some(mtm) = MainThreadMarker::new() {
+                let fs_rect = NSRect::new(NSPoint::new(420.0, 420.0), NSSize::new(500.0, 400.0));
+                let fs_window: *mut AnyObject = unsafe {
+                    let alloc: *mut AnyObject = msg_send![FakeFullScreenWindow::class(), alloc];
+                    let made: *mut AnyObject = msg_send![
+                        alloc,
+                        initWithContentRect: fs_rect,
+                        styleMask: TITLED,
+                        backing: 2usize,
+                        defer: false
+                    ];
+                    let _: () = msg_send![made, setReleasedWhenClosed: false];
+                    let _: () = msg_send![made, setAlphaValue: 0.0f64];
+                    let _: () = msg_send![made, orderFront: std::ptr::null::<AnyObject>()];
+                    made
+                };
+                let _ = mtm;
+                pump(Duration::from_millis(20));
+                let swallowed =
+                    ardia_engine::macos::platform::close_foreign_window(handle(fs_window));
+                pump(Duration::from_millis(50));
+                run.check(
+                    "Close Tab does not swallow a WebKit full-screen window as a foreign window",
+                    !swallowed && visible(fs_window),
+                );
+                close(fs_window);
+                pump(Duration::from_millis(20));
+                unsafe {
+                    let _: () = msg_send![fs_window, release];
+                }
+            }
+        }
         let not_a_window: *mut AnyObject = unsafe { msg_send![class!(NSObject), new] };
         let detached = window(500.0, 500.0, 300.0, 200.0, TITLED);
         let gone = handle(detached);
@@ -555,6 +949,8 @@ mod macos {
         pump(Duration::from_millis(50));
 
         utility_windows(&mut run);
+        window_manager_roles(&mut run);
+        window_frames_released_on_close(&mut run);
         intro_cover(&mut run);
         hidden_page_shelves(&mut run);
 

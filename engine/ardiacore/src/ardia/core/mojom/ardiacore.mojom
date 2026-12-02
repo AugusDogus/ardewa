@@ -15,4 +15,5 @@ interface ACPage {
   PictureInPictureDocument() => (string? document);
   EnterPictureInPictureForUser(string document) => (bool opened);
   SetPageColor(string color);
+  PageWindowDragHit(string hit_test) => (bool eligible);
 };

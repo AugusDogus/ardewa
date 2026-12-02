@@ -1,6 +1,6 @@
 use ardia_engine::EngineEvent;
 use ardia_state::actions::{Action, NewTab, PageUpdate};
-use ardia_state::omnibox::url::same_page;
+use ardia_state::omnibox::url::{same_page, to_app_url};
 use ardia_state::{TabId, WindowId};
 use ardia_ui::pages::{InternalPage, OpenPlan, PageKind, plan_open};
 
@@ -128,7 +128,7 @@ impl AppCoordinator {
             return false;
         }
         match self.engine_page(tab) {
-            Some(page) if same_page(&page.url, target) => {
+            Some(page) if same_page(&to_app_url(&page.url), &to_app_url(target)) => {
                 self.return_to_engine_page(tab, page);
                 true
             }

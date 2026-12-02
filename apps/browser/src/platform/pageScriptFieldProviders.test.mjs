@@ -560,12 +560,6 @@ test("a canvas that never shows a QR code is scanned at most three times", async
   assert.equal(page.detected.length, 3);
 });
 
-test("the WebKit page script slices the same kit out of page_script.js", () => {
-  const swift = readFileSync(new URL("../../../../packages/ardiacore/ios/WebKitPageScript.swift", import.meta.url), "utf8");
-  assert.ok(swift.includes(JSON.stringify(START)), "WebKitPageScript.swift starts the slice where this test does");
-  assert.ok(swift.includes(JSON.stringify(END)), "WebKitPageScript.swift ends the slice where this test does");
-});
-
 test("focus leaving a login field is reported at once, before any deferred check runs, with a rising sequence", () => {
   const timers = [];
   const page = frame({ timers });

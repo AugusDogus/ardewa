@@ -162,7 +162,7 @@ pub fn tooltip(
     text: SharedString,
     p: &Palette,
 ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
-    let dark = p.dark;
+    let dark = p.surface_dark;
     move |_, cx| {
         let text = text.clone();
         cx.new(|_| TooltipView::new(text, dark)).into()
@@ -192,7 +192,7 @@ pub fn popover_material(radius: f32, p: &Palette) -> [AnyElement; 2] {
             .absolute()
             .inset_0()
             .rounded(px(concentric(radius, POPOVER_BORDER)))
-            .bg(popover_tint(p.dark))
+            .bg(popover_tint(p.surface_dark))
             .into_any_element(),
     ]
 }

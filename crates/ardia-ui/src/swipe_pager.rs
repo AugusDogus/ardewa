@@ -448,6 +448,11 @@ impl WheelBurst {
         Some(step)
     }
 
+    pub fn read_line(&mut self, delta: f32, now: Instant) -> Option<i32> {
+        self.sum = 0.0;
+        self.read(delta, 0.0, now)
+    }
+
     pub fn cooling(&self, now: Instant) -> bool {
         self.trigger
             .is_some_and(|at| now.saturating_duration_since(at) <= WHEEL_COOLDOWN)

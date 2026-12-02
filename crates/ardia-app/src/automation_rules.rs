@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
@@ -15,6 +16,20 @@ use serde_json::Value;
 use crate::coordinator::AppCoordinator;
 
 const MAX_HOOKS_BYTES: u64 = 1 << 20;
+const LAUNCH_UI_WAIT: Duration = Duration::from_millis(50);
+const LAUNCH_UI_WAITS: u32 = 40;
+
+fn ui_command_waiting(
+    state: &ardia_state::BrowserState,
+    window: Option<&ardia_state::WindowId>,
+) -> bool {
+    window
+        .and_then(|w| state.window(w.as_str()))
+        .and_then(|w| w.chrome.popover.as_ref())
+        .is_some_and(|popover| {
+            matches!(popover, ardia_state::windows::Popover::Custom(name) if name.starts_with("command:"))
+        })
+}
 const OMNIBOX_PROVIDER_PREFIX: &str = "omniboxProvider:";
 const SNAPSHOT_FRESH_FOR: Duration = Duration::from_millis(500);
 
@@ -144,9 +159,33 @@ fn stamp_of(path: &Path) -> Stamp {
     Some((meta.modified().ok()?, meta.len()))
 }
 
+fn read_text(path: &Path, limit: u64) -> Result<String, String> {
+    match crate::opened_file::open(path, crate::opened_file::Links::Follow) {
+        crate::opened_file::Opened::File(file, meta) => {
+            if !meta.is_file() {
+                return Err("notAFile".into());
+            }
+            if meta.len() > limit {
+                return Err("tooLarge".into());
+            }
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(
+                &mut std::io::Read::take(file, limit.saturating_add(1)),
+                &mut bytes,
+            )
+            .map_err(|error| error.to_string())?;
+            if bytes.len() as u64 > limit {
+                return Err("tooLarge".into());
+            }
+            String::from_utf8(bytes).map_err(|_| "notText".into())
+        }
+        crate::opened_file::Opened::Missing => Err("missing".into()),
+        crate::opened_file::Opened::Failed(error) => Err(error.to_string()),
+    }
+}
+
 fn read_approvals(path: &Path) -> Approvals {
-    std::fs::read(path)
-        .ok()
+    crate::opened_file::read_regular(path, u64::MAX, crate::opened_file::Links::Follow)
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
         .map(|doc| Approvals::from_value(&doc))
         .unwrap_or_default()
@@ -168,7 +207,7 @@ fn refresh(loaded: &mut Loaded, config_dir: &Path, data_dir: &Path) {
             Some((_, len)) if len > MAX_HOOKS_BYTES => {
                 loaded.problems = vec![format!("{HOOKS_FILE} can't be read (tooLarge)")];
             }
-            Some(_) => match std::fs::read_to_string(&hooks_path) {
+            Some(_) => match read_text(&hooks_path, MAX_HOOKS_BYTES) {
                 Ok(text) => {
                     let parsed = parse_hooks_text(&text);
                     if parsed.problems.is_empty() {
@@ -351,6 +390,86 @@ impl AppCoordinator {
         offered(&loaded.hooks, &state.settings.launch_actions, &providers)
     }
 
+    pub(crate) fn note_launch_window(&self) {
+        self.launch_window_up.store(true, Ordering::Release);
+        self.run_launch_actions_when_ready();
+    }
+
+    pub(crate) fn end_launch_config_read(&self) {
+        self.launch_config_pending.store(false, Ordering::Release);
+        self.run_launch_actions_when_ready();
+    }
+
+    fn run_launch_actions_when_ready(&self) {
+        if self.launch_window_up.load(Ordering::Acquire)
+            && !self.launch_config_pending.load(Ordering::Acquire)
+        {
+            self.run_launch_actions_once();
+        }
+    }
+
+    fn run_launch_actions_once(&self) {
+        if self.launch_actions_ran.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let entries = self.store.snapshot().settings.launch_actions.clone();
+        if entries.is_empty() {
+            return;
+        }
+        let approvals = self
+            .with_rules(|loaded| loaded.approvals.clone())
+            .unwrap_or_default();
+        let runnable: VecDeque<String> = entries
+            .into_iter()
+            .filter(|entry| {
+                if launch_action_approval(entry)
+                    .is_some_and(|rule| !approvals.is_approved(&rule.key))
+                {
+                    ardia_telemetry::counts::count("launch_actions_awaiting_approval");
+                    return false;
+                }
+                if let Some(problem) = crate::config_settings::launch_action_problem(entry) {
+                    log::warn!("[automation] launch action {entry} skipped: {problem}");
+                    ardia_telemetry::counts::count("launch_actions_refused");
+                    return false;
+                }
+                true
+            })
+            .collect();
+        self.run_launch_actions_from(runnable, 0);
+    }
+
+    fn run_launch_actions_from(&self, mut queue: VecDeque<String>, waits: u32) {
+        if queue.is_empty() {
+            return;
+        }
+        let state = self.store.snapshot();
+        let window = crate::control_methods::last_focused_eligible(&state);
+        if waits < LAUNCH_UI_WAITS && ui_command_waiting(&state, window.as_ref()) {
+            let waiting = self.later_under(
+                "launch-actions",
+                crate::counted::token(),
+                LAUNCH_UI_WAIT,
+                move |c| c.run_launch_actions_from(queue, waits + 1),
+            );
+            if !waiting {
+                log::warn!("[automation] launch actions stopped: their timer didn't start");
+            }
+            return;
+        }
+        let Some(entry) = queue.pop_front() else {
+            return;
+        };
+        match self.run_command_at(&entry, None, window, None) {
+            Ok(_) => ardia_telemetry::counts::count("launch_actions_ran"),
+            Err(problem) => {
+                log::warn!("[automation] launch action {entry} failed: {problem}");
+                ardia_telemetry::counts::count("launch_actions_failed");
+            }
+        }
+        self.run_launch_actions_from(queue, 0);
+    }
+
     pub(crate) fn automation_rules_view(&self) -> AutomationRulesView {
         self.with_rules(|loaded| AutomationRulesView {
             pending: loaded.approvals.pending(&self.offered_rules(loaded)),
@@ -481,6 +600,7 @@ pub(crate) mod tests {
 
     #[test]
     fn each_data_folder_keeps_its_own_rules() {
+        let _scope = crate::control_scope::ControlScope::isolated();
         let hook = r#"{"hooks": [{"name": "Ask", "on": "tab.opening", "match": ["*://ask.test/*"], "run": ["/bin/cat"]}]}"#;
         let (_a_dir, a) = coordinator_with_hooks(hook);
         let (_b_dir, b) = coordinator_with_hooks(r#"{"hooks": []}"#);
@@ -504,6 +624,7 @@ pub(crate) mod tests {
 
     #[test]
     fn hooks_reload_when_the_file_changes_and_keep_the_last_good_set() {
+        let _scope = crate::control_scope::ControlScope::isolated();
         let dir = tempfile::tempdir().expect("dir");
         let config = dir.path().join("config");
         std::fs::create_dir_all(&config).expect("config");
@@ -526,6 +647,7 @@ pub(crate) mod tests {
 
     #[test]
     fn hot_reads_use_the_snapshot_and_a_detached_refresh_picks_up_edits() {
+        let _scope = crate::control_scope::ControlScope::isolated();
         let dir = tempfile::tempdir().expect("dir");
         let config = dir.path().join("config");
         std::fs::create_dir_all(&config).expect("config");
@@ -559,6 +681,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_detached_refresh_never_overwrites_an_approval_saved_meanwhile() {
+        let _scope = crate::control_scope::ControlScope::isolated();
         let dir = tempfile::tempdir().expect("dir");
         let config = dir.path().join("config");
         std::fs::create_dir_all(&config).expect("config");
@@ -579,6 +702,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_detached_refresh_never_overwrites_a_newer_read() {
+        let _scope = crate::control_scope::ControlScope::isolated();
         let dir = tempfile::tempdir().expect("dir");
         let config = dir.path().join("config");
         std::fs::create_dir_all(&config).expect("config");
@@ -636,5 +760,250 @@ pub(crate) mod tests {
         assert!(is_key_approved(&approved, key));
         assert!(is_key_approved(&approved, &rules[2].key));
         assert!(!is_key_approved(&approved, "route:x"));
+    }
+
+    struct Blank;
+    impl gpui::Render for Blank {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            gpui::div()
+        }
+    }
+
+    fn launch_app(
+        dir: &std::path::Path,
+        reads_config_at_launch: bool,
+        actions: &[&str],
+        approved: &[&str],
+    ) -> std::sync::Arc<AppCoordinator> {
+        use ardia_engine::{BrowserEngine, MockBrowserEngine};
+        use ardia_state::actions::Action;
+        use ardia_state::ids::IdGen;
+        use ardia_state::persistence::session::{LoadOptions, SessionData};
+        use ardia_state::settings::SettingsPatch;
+
+        std::fs::create_dir_all(dir.join("config")).expect("config");
+        let mut approvals = Approvals::default();
+        for entry in approved {
+            approvals.approve(launch_action_approval(entry).expect("needs approval"), 1.0);
+        }
+        std::fs::write(dir.join(APPROVALS_DOC), approvals.to_value().to_string())
+            .expect("approvals");
+        let store = std::sync::Arc::new(ardia_state::BrowserStore::in_memory(
+            ardia_state::BrowserState::from_session(
+                SessionData::fresh(LoadOptions::default()),
+                1_795_000_000_000,
+            ),
+            IdGen::with_launch("bb8-launch"),
+        ));
+        let engine: std::sync::Arc<dyn BrowserEngine> =
+            std::sync::Arc::new(MockBrowserEngine::started());
+        let app = AppCoordinator::new(
+            store,
+            engine,
+            crate::coordinator::CoordinatorConfig {
+                data_dir: Some(dir.to_path_buf()),
+                scratch: true,
+                reads_config_at_launch,
+                ..crate::coordinator::CoordinatorConfig::default()
+            },
+        );
+        app.set_waker(|| {});
+        app.dispatch_action(Action::UpdateSettings {
+            patch: SettingsPatch::new().set("launchActions", actions),
+            from_sync: false,
+        })
+        .expect("saved");
+        app.start();
+        settle(&app);
+        app
+    }
+
+    fn settle(app: &AppCoordinator) {
+        for _ in 0..12 {
+            if app.pump().rounds == 0 {
+                break;
+            }
+        }
+    }
+
+    fn launch_window(app: &AppCoordinator) -> ardia_state::WindowId {
+        crate::control_methods::last_focused_eligible(&app.store().snapshot())
+            .expect("launch opens a window")
+    }
+
+    fn tab_count(app: &AppCoordinator, window: &ardia_state::WindowId) -> usize {
+        app.store().snapshot().windows[window].tab_ids.len()
+    }
+
+    fn sidebar_hidden(app: &AppCoordinator, window: &ardia_state::WindowId) -> bool {
+        app.store().snapshot().auto_hides_tabs(window.as_str())
+    }
+
+    #[gpui::test]
+    fn approved_launch_actions_run_once_the_first_window_is_up(cx: &mut gpui::TestAppContext) {
+        use ardia_ui::host::UiHost;
+
+        let _scope = crate::control_scope::ControlScope::isolated();
+        let started = crate::telemetry::test_client::start_isolated(true);
+        let dir = tempfile::tempdir().expect("dir");
+        let app = launch_app(
+            dir.path(),
+            false,
+            &[
+                "toggleSidebar",
+                "duplicateTab",
+                "bookmarkPage",
+                "togglePageEngine",
+                "newTab:x",
+            ],
+            &["duplicateTab"],
+        );
+        let window = launch_window(&app);
+        let (tabs_before, hidden_before) =
+            (tab_count(&app, &window), sidebar_hidden(&app, &window));
+        assert!(tabs_before > 0, "the launch window has a tab to duplicate");
+        assert_eq!(
+            app.store().snapshot().settings.launch_actions.len(),
+            5,
+            "the actions survive the launch"
+        );
+
+        let first: gpui::AnyWindowHandle = cx.add_window(|_, _| Blank).into();
+        app.register_gpui_window(window.clone(), first);
+        settle(&app);
+        assert_eq!(
+            tab_count(&app, &window),
+            tabs_before + 1,
+            "the approved duplicateTab ran once"
+        );
+        assert_eq!(
+            sidebar_hidden(&app, &window),
+            !hidden_before,
+            "toggleSidebar needs no approval and ran"
+        );
+
+        let second: gpui::AnyWindowHandle = cx.add_window(|_, _| Blank).into();
+        app.register_gpui_window(window.clone(), second);
+        settle(&app);
+        assert_eq!(
+            tab_count(&app, &window),
+            tabs_before + 1,
+            "a later window doesn't run them again"
+        );
+        assert_eq!(sidebar_hidden(&app, &window), !hidden_before);
+
+        let counts = ardia_telemetry::counts::take(ardia_telemetry::consent_now().as_ref());
+        assert_eq!(counts.get("launch_actions_ran"), Some(&json!(2)));
+        assert_eq!(
+            counts.get("launch_actions_awaiting_approval"),
+            Some(&json!(2)),
+            "approval is checked first, as in the old app"
+        );
+        assert_eq!(counts.get("launch_actions_refused"), Some(&json!(1)));
+        assert_eq!(counts.get("launch_actions_failed"), None);
+        drop(started);
+    }
+
+    #[gpui::test]
+    fn launch_actions_wait_for_config_json_read_at_launch(cx: &mut gpui::TestAppContext) {
+        use ardia_ui::host::UiHost;
+
+        let _scope = crate::control_scope::ControlScope::isolated();
+        let _quiet = crate::telemetry::test_client::quiet_unless_counting();
+        let dir = tempfile::tempdir().expect("dir");
+        let app = launch_app(dir.path(), true, &["toggleSidebar"], &["duplicateTab"]);
+        std::fs::write(
+            dir.path().join("config").join("config.json"),
+            json!({ "settings": { "launchActions": ["duplicateTab"] } }).to_string(),
+        )
+        .expect("config.json");
+        let window = launch_window(&app);
+        let (tabs_before, hidden_before) =
+            (tab_count(&app, &window), sidebar_hidden(&app, &window));
+
+        let handle: gpui::AnyWindowHandle = cx.add_window(|_, _| Blank).into();
+        app.register_gpui_window(window.clone(), handle);
+        settle(&app);
+        assert_eq!(
+            (tab_count(&app, &window), sidebar_hidden(&app, &window)),
+            (tabs_before, hidden_before),
+            "nothing runs from the saved list before config.json is read"
+        );
+
+        let theme = crate::config_theme::wired(&app, dir.path().join("config"));
+        crate::config_theme::read_at_launch(&theme, &std::sync::Arc::downgrade(&app));
+        settle(&app);
+        assert_eq!(
+            app.store().snapshot().settings.launch_actions,
+            vec!["duplicateTab".to_owned()]
+        );
+        assert_eq!(
+            tab_count(&app, &window),
+            tabs_before + 1,
+            "config.json's duplicateTab ran"
+        );
+        assert_eq!(
+            sidebar_hidden(&app, &window),
+            hidden_before,
+            "the stale saved toggleSidebar didn't"
+        );
+    }
+
+    #[gpui::test]
+    fn a_launch_action_the_window_runs_is_taken_before_the_next_one(cx: &mut gpui::TestAppContext) {
+        use ardia_state::actions::Action;
+        use ardia_state::windows::Popover;
+        use ardia_ui::host::UiHost;
+
+        let _scope = crate::control_scope::ControlScope::isolated();
+        let _quiet = crate::telemetry::test_client::quiet_unless_counting();
+        let dir = tempfile::tempdir().expect("dir");
+        let app = launch_app(
+            dir.path(),
+            false,
+            &["focusCommandBar", "toggleSidebar"],
+            &[],
+        );
+        let window = launch_window(&app);
+        let hidden_before = sidebar_hidden(&app, &window);
+        let popover = |app: &AppCoordinator| {
+            app.store()
+                .snapshot()
+                .window(window.as_str())
+                .and_then(|w| w.chrome.popover.clone())
+        };
+
+        let handle: gpui::AnyWindowHandle = cx.add_window(|_, _| Blank).into();
+        app.register_gpui_window(window.clone(), handle);
+        settle(&app);
+        assert_eq!(
+            popover(&app),
+            Some(Popover::Custom("command:focusCommandBar".into()))
+        );
+        assert_eq!(
+            sidebar_hidden(&app, &window),
+            hidden_before,
+            "toggleSidebar waits until the window takes focusCommandBar"
+        );
+
+        app.dispatch_action(Action::SetPopover {
+            window: window.clone(),
+            popover: None,
+        })
+        .expect("taken");
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while sidebar_hidden(&app, &window) == hidden_before && std::time::Instant::now() < until {
+            settle(&app);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            sidebar_hidden(&app, &window),
+            !hidden_before,
+            "toggleSidebar ran once the window took the first one"
+        );
     }
 }

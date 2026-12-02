@@ -85,6 +85,7 @@ class ParsedFilterList internal constructor(
     val skipped: Map<SkipReason, Int>,
     internal val ruleUnits: Int = 0,
     internal val textChars: Long = 0,
+    internal val scriptlets: ScriptletTable = ScriptletTable(),
 ) {
     val networkRuleCount: Int get() = network.size
     val cosmeticRuleCount: Int get() = cosmetic.size
@@ -111,7 +112,8 @@ object FilterParser {
     )
     private const val HOST_STOPS = "^/*|?:$"
 
-    private const val MAX_LINE_LENGTH = 16_384
+    internal const val MAX_LINE_LENGTH = 16_384
+    private const val MAX_DIRECTIVE_INDENT = 256
     private const val MAX_PATTERN_LENGTH = 2_048
     private val defaultBudget = ListBudget()
 
@@ -152,6 +154,9 @@ object FilterParser {
         val reasons = HashMap<SkipReason, Int>()
         val seenNetwork = HashSet<String>()
         val seenGeneric = HashSet<String>()
+        val scriptlets = ScriptletTable()
+        val trustsScriptlets = ScriptletTable.trusts(id)
+        val blocks = Preparser.Blocks()
 
         fun skip(reason: SkipReason) {
             skipped++
@@ -164,12 +169,23 @@ object FilterParser {
             if (units > maxRules || chars > maxChars) throw FilterListTooLargeException(id)
         }
 
+        fun spendScriptlet(cost: ScriptletTable.Cost) {
+            units += cost.units
+            chars += cost.chars
+            if (units > maxRules || chars > maxChars) throw FilterListTooLargeException(id)
+        }
+
         fun line(text: String, start: Int, end: Int) {
+            var first = start
+            val indentLimit = minOf(end, start + MAX_DIRECTIVE_INDENT)
+            while (first < indentLimit && (text[first] == ' ' || text[first] == '\t')) first++
+            if (text.startsWith("!#", first) && blocks.directive(text.substring(first, minOf(end, first + MAX_LINE_LENGTH)).trim(), isWhole = end - first <= MAX_LINE_LENGTH)) return
             if (end - start > MAX_LINE_LENGTH) {
                 if (text.substring(start, minOf(end, start + 64)).trim().let { it.isNotEmpty() && !it.startsWith("!") }) skip(SkipReason.UNSUPPORTED_PATTERN)
                 return
             }
             val line = text.substring(start, end).trim()
+            if (blocks.directive(line)) return
             if (line.isEmpty() || line.startsWith("!") || line.startsWith("[")) return
             if (line.startsWith("#") && !line.startsWith("##") && !line.startsWith("#@#") && !line.startsWith("#?#") && !line.startsWith("#$#")) return
             if (isIgnoredHostsLine(line)) return
@@ -177,13 +193,14 @@ object FilterParser {
                 converted++
                 val key = "||$host^"
                 if (seenNetwork.add(key)) {
-                    spend(key.length + host.length)
+                    spend(key.length + host.length + 1)
                     network += NetworkFilter(
                         key, false, false, false, Party.ANY, RequestType.SUBRESOURCES, Anchor.HOST, false, host, "^", false, emptyList(), emptyList(),
                     )
                 }
                 return
             }
+            if (line.indexOf('#') >= 0 && scriptlet(line)) return
             if (line.indexOf('#') >= 0) {
                 val cosmeticResult = parseCosmetic(line)
                 if (cosmeticResult != null) {
@@ -228,7 +245,10 @@ object FilterParser {
                     converted++
                     spend(result.host.length)
                     when (result.kind) {
-                        HostAllowKind.DOCUMENT -> documentAllows += result.host
+                        HostAllowKind.DOCUMENT -> {
+                            documentAllows += result.host
+                            if (blocks.applies) spendScriptlet(scriptlets.except(emptyList(), listOf(result.host)))
+                        }
                         HostAllowKind.ELEMHIDE -> elemhideAllows += result.host
                         HostAllowKind.GENERICHIDE -> genericHideAllows += result.host
                     }
@@ -236,8 +256,26 @@ object FilterParser {
             }
         }
 
+        fun scriptlet(line: String): Boolean {
+            val filter = ScriptletTable.parse(line, trustsScriptlets) ?: return false
+            if (!blocks.applies) return true
+            when (filter) {
+                ScriptletTable.Filter.Skip -> skip(SkipReason.UNSUPPORTED_COSMETIC)
+                is ScriptletTable.Filter.Run -> {
+                    converted++
+                    spendScriptlet(scriptlets.add(filter.body, filter.hosts))
+                    spendScriptlet(scriptlets.except(filter.body, filter.excluded))
+                }
+                is ScriptletTable.Filter.Exception -> {
+                    converted++
+                    spendScriptlet(scriptlets.except(filter.body, filter.hosts))
+                }
+            }
+            return true
+        }
+
         fun build() = ParsedFilterList(
-            id, converted, skipped, network, cosmetic, badfilters, documentAllows, elemhideAllows, genericHideAllows, reasons, units, chars,
+            id, converted, skipped, network, cosmetic, badfilters, documentAllows, elemhideAllows, genericHideAllows, reasons, units, chars, scriptlets,
         )
     }
 

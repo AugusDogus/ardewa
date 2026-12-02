@@ -11,7 +11,7 @@ scripts/lint-patterns.sh --test    # the ast-grep rules alone, after their own s
 node scripts/lint-render-reach.mjs --depth 6
 ```
 
-The final merge check runs `scripts/check-fast.sh` before the tests.
+The final merge check runs `scripts/check-fast.sh` before the tests. Every PR runs the pattern rules too: `scripts/gpui-checks.sh lint` (`scripts/lint-patterns.sh --test`) is a step of the GPUI crates job, so an error-level finding fails CI.
 
 ## Setup
 
@@ -67,7 +67,13 @@ can't see), `use gpui::*`, `.when()` over `if`, and the `-q`/`./script/clippy` b
 
 Exceptions: a finding a rule can't tell from a real one goes into that rule's `ignores` with the reason in its `note`.
 `tools/lint-rules/pending.txt` lists findings in code another change is replacing (`<rule> <path> <reason>`); they print
-as `pending` and don't fail.
+as `pending` and don't fail. `tools/lint-rules/allow.txt` lists statics checked to be safe (`<rule> <path>::<NAME>
+<reason>`); a full scan fails on an entry no finding matches, so a removed static takes its entry with it.
+
+`process-wide-view-state` flags a mutable `static` in `ardia-ui` (atomics, `Mutex`, `RwLock`, cells, `static mut`, and a `OnceLock` whose `set()` the file calls).
+Every window and every parallel test shares it, so one's write changes another's (#5490). Keep the state on the view,
+entity or task that owns it. Only an id generator, a cache keyed by its inputs, or state the app truly has once goes in
+`allow.txt`. `thread_local!` isn't flagged, because each test runs on its own thread.
 
 ### Render reach
 

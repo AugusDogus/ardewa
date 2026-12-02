@@ -160,6 +160,29 @@ impl GesturePresenter {
         }
     }
 
+    pub fn note_material_motion(&mut self, now: f64) {
+        if !self.active {
+            return;
+        }
+        self.last_event = now;
+        if self.finished_at.is_some() {
+            self.finished_at = Some(now);
+        }
+    }
+
+    pub fn enter_for_material_motion(&mut self, now: f64) -> GestureTransition {
+        if self.active {
+            self.note_material_motion(now);
+            return GestureTransition::Stay;
+        }
+        self.active = true;
+        self.last_event = now;
+        self.finished_at = Some(now);
+        self.last_present = None;
+        self.last_commit = None;
+        GestureTransition::Enter
+    }
+
     /// Leaves gesture mode without a transition, because another path took
     /// the presentation back.
     pub fn abandon(&mut self) {
@@ -303,5 +326,38 @@ mod tests {
         assert!(!presenter.is_active());
         assert_eq!(presenter.tick(2.0), GestureTransition::Stay);
         assert!(!presenter.may_present(2.0, REFRESH));
+    }
+
+    #[test]
+    fn material_motion_keeps_gesture_mode_alive_through_settle() {
+        let mut presenter = GesturePresenter::default();
+        assert_eq!(
+            presenter.after_event(1.0, GesturePhase::Moving, true),
+            GestureTransition::Enter
+        );
+        presenter.after_event(1.01, GesturePhase::Finished, false);
+        presenter.note_material_motion(1.04);
+        assert_eq!(presenter.tick(1.07), GestureTransition::Stay);
+        presenter.note_material_motion(1.08);
+        assert_eq!(presenter.tick(1.12), GestureTransition::Stay);
+        assert_eq!(presenter.tick(1.131), GestureTransition::Exit);
+        assert!(!presenter.is_active());
+    }
+
+    #[test]
+    fn programmatic_material_motion_enters_and_exits_after_grace() {
+        let mut presenter = GesturePresenter::default();
+        assert_eq!(
+            presenter.enter_for_material_motion(2.0),
+            GestureTransition::Enter
+        );
+        assert!(presenter.is_active());
+        assert_eq!(
+            presenter.enter_for_material_motion(2.02),
+            GestureTransition::Stay
+        );
+        assert_eq!(presenter.tick(2.06), GestureTransition::Stay);
+        assert_eq!(presenter.tick(2.071), GestureTransition::Exit);
+        assert!(!presenter.is_active());
     }
 }

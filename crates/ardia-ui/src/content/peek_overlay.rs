@@ -510,7 +510,7 @@ pub fn fillet_outline(radius: f32, gap: f32, card_radius: f32) -> Option<Vec<[f3
     }
     let edge = center - (card_radius * card_radius - center * center).sqrt();
     if edge >= radius {
-        return None;
+        return Some(Vec::new());
     }
     let arc = |c: [f32; 2], r: f32, from: f32, to: f32| {
         (0..=ARC_STEPS).map(move |i| {
@@ -575,6 +575,7 @@ fn page_fillets(fillets: PageFillets, alpha: f32) -> impl IntoElement {
                 let card_corner = index >= 2;
                 let outline = fillet_outline(radius, fillets.card_gap, fillets.card_radius);
                 let path = match outline.filter(|_| card_corner) {
+                    Some(outline) if outline.is_empty() => None,
                     Some(outline) => clipped_fillet_path(bounds.origin, corner, away, &outline),
                     None => fillet_path(bounds.origin, corner, away, radius),
                 };
@@ -597,6 +598,24 @@ pub fn native_corner_inside_card(gap: f32, card_radius: f32) -> f32 {
         0.0
     } else {
         reach / (sqrt2 - 1.0) + 0.5
+    }
+}
+
+pub fn peek_native_hole(shown: &PeekFrame, gap: f32) -> gpui::Corners<gpui::Pixels> {
+    let scale = shown.page.s.max(1e-3);
+    let bottom = shown.bottom_radius / scale;
+    let outside_card = shown.chrome_alpha >= LEAST_SHOWN_OPACITY
+        && fillet_outline(bottom, gap / scale, SMALL_WINDOW_RADIUS / scale)
+            .is_some_and(|outline| outline.is_empty());
+    if !outside_card {
+        return gpui::Corners::default();
+    }
+    let native = peek_native_corners(shown, gap);
+    gpui::Corners {
+        top_left: gpui::px(0.0),
+        top_right: gpui::px(0.0),
+        bottom_right: native.bottom_right,
+        bottom_left: native.bottom_left,
     }
 }
 
@@ -656,6 +675,9 @@ pub fn peek_opened_from<'a>(state: &'a BrowserState, source: &TabId) -> Option<&
 }
 
 pub fn peek_mark(c: &Chrome, source: &TabId, size: f32) -> Option<AnyElement> {
+    if c.host.tab_capture(source).is_some() {
+        return None;
+    }
     let peeked = peek_opened_from(c.state, source)?;
     let glyph = (size * PEEK_MARK_SCALE).round();
     let side = glyph + 2.0 * PEEK_MARK_PLATE;
@@ -808,10 +830,27 @@ mod tests {
             crate::content::peek_motion::concentric_with_card(10.0, 9.0),
             10.0
         );
+    }
+
+    #[test]
+    fn no_frame_rounds_the_page_like_the_card_and_paints_no_fillet() {
+        let radius = crate::content::peek_motion::concentric_with_card(0.0, 0.0);
+        assert_eq!(radius, SMALL_WINDOW_RADIUS);
         assert_eq!(
-            crate::content::peek_motion::concentric_with_card(0.0, 1.0),
-            0.0
+            fillet_outline(radius, 0.0, SMALL_WINDOW_RADIUS),
+            Some(Vec::new())
         );
+        let shown = peek_native_corners(
+            &PeekFrame {
+                top_radius: 0.0,
+                bottom_radius: radius,
+                chrome_alpha: 1.0,
+                ..PeekFrame::default()
+            },
+            0.0,
+        );
+        assert_eq!(f32::from(shown.bottom_left), SMALL_WINDOW_RADIUS);
+        assert_eq!(f32::from(shown.top_left), 0.0);
     }
 
     #[test]

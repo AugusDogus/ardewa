@@ -16,6 +16,8 @@ import { readPreference, writePreference } from "../store/browserDatabase";
 import { browserDatabase } from "../store/database";
 import { syncOffered } from "../../platform/system";
 import { pages } from "../../platform/pages";
+import { appIcon } from "../../platform/appIcon";
+import { appIconSettingProps, offeredAppIcons } from "../../lib/appIcons";
 import { syncData } from "../sync/store";
 
 const DAILY_CHECK_MS = 60 * 60_000;
@@ -136,18 +138,28 @@ export async function reportLaunch(firstScreenAt: number) {
   const send = gate.capturingWindow();
   const boot = useBoot.getState();
   const look = lookBudget.mode(await systemLook());
+  const appIconSetting = await launchAppIconSetting();
   const { interfaceStyle, schemeChoice, colorChoice, dynamicColors, pageBorder, pageCornerRadius, glassClarity, autoPictureInPicture, keepsPlaying, miniPlayer, miniPlayerEverySpace, mediaSkipSeconds } = currentPreferences();
   const material_colors = materialColorSource(useAppearanceDesign.getState().design === "material", colorChoice, useDynamicScheme.getState().pair, dynamicColors);
   const color_choice = colorChoiceTelemetry(colorChoice);
   const design = useAppearanceDesign.getState().design;
   const { status, view } = syncData();
   const glass_render = glassRenderTelemetry(Platform.OS, design, chromeStyle(design, interfaceStyle, systemLookNow().reduceTransparency), nativeGlassRender());
-  send("app_launched", { legacy_import: legacyImportOutcome(boot.outcome), legacy_import_failures: boot.failures, look_mode: look, ...appearanceTelemetry(interfaceStyle, offeredScheme(schemeChoice, syncOffered()), macLookOf(status.isEnabled, view.look)), material_colors, material_inks_fixed: material_colors === "wallpaper" ? useDynamicScheme.getState().inksFixed : 0, color_choice, theme_fixed_scheme: themeFixesScheme(), glass_render, page_border: pageBorder, page_corner_radius: pageCornerRadius, glass_clarity: glassClarityBucket(glassClarity), previous_session: launchPrevious, ...launchMediaSettings(pages.reportsMedia(), { autoPictureInPicture, keepsPlaying, miniPlayer, miniPlayerEverySpace, mediaSkipSeconds }) });
+  send("app_launched", { legacy_import: legacyImportOutcome(boot.outcome), legacy_import_failures: boot.failures, look_mode: look, ...appearanceTelemetry(interfaceStyle, offeredScheme(schemeChoice, syncOffered()), macLookOf(status.isEnabled, view.look)), material_colors, material_inks_fixed: material_colors === "wallpaper" ? useDynamicScheme.getState().inksFixed : 0, color_choice, theme_fixed_scheme: themeFixesScheme(), glass_render, page_border: pageBorder, page_corner_radius: pageCornerRadius, glass_clarity: glassClarityBucket(glassClarity), previous_session: launchPrevious, ...launchMediaSettings(pages.reportsMedia(), { autoPictureInPicture, keepsPlaying, miniPlayer, miniPlayerEverySpace, mediaSkipSeconds }), ...appIconSetting });
   const processStart = await processStartedAt();
   const timings = launchProps(processStart, JS_STARTED_AT, firstScreenAt);
   if (timings) send("perf_launch", timings);
   const backdrop = backdropProps(processStart, launchBackdropShownAt());
   if (backdrop) send("perf_backdrop", backdrop);
+}
+
+async function launchAppIconSetting() {
+  try {
+    const [choices, current] = await Promise.all([appIcon.choices(), appIcon.inUse()]);
+    return appIconSettingProps(offeredAppIcons(choices), current);
+  } catch {
+    return {};
+  }
 }
 
 let trayReported = false;

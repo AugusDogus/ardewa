@@ -6,12 +6,21 @@ use crate::{
 };
 use smallvec::SmallVec;
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum KeyMatch {
+    RelaxedText,
+    ShiftConsumedText,
+    ModifiedText,
+    Exact,
+}
+
 /// A keybinding and its associated metadata, from the keymap.
 pub struct KeyBinding {
     pub(crate) action: Box<dyn Action>,
     pub(crate) keystrokes: SmallVec<[KeybindingKeystroke; 2]>,
     pub(crate) context_predicate: Option<Rc<KeyBindingContextPredicate>>,
     pub(crate) meta: Option<KeyBindingMetaIndex>,
+    match_modified_text_key: bool,
     /// The json input string used when building the keybinding, if any
     pub(crate) action_input: Option<SharedString>,
 }
@@ -23,6 +32,7 @@ impl Clone for KeyBinding {
             keystrokes: self.keystrokes.clone(),
             context_predicate: self.context_predicate.clone(),
             meta: self.meta,
+            match_modified_text_key: self.match_modified_text_key,
             action_input: self.action_input.clone(),
         }
     }
@@ -93,6 +103,7 @@ impl KeyBinding {
             action,
             context_predicate,
             meta: None,
+            match_modified_text_key: false,
             action_input,
         })
     }
@@ -108,19 +119,59 @@ impl KeyBinding {
         self.meta = Some(meta);
     }
 
+    #[allow(missing_docs)]
+    pub fn with_modified_text_key(mut self) -> Self {
+        self.match_modified_text_key = true;
+        self
+    }
+
     /// Check if the given keystrokes match this binding.
     pub fn match_keystrokes(&self, typed: &[impl AsKeystroke]) -> Option<bool> {
+        self.key_match(typed).map(|(pending, _)| pending)
+    }
+
+    pub(super) fn key_match(&self, typed: &[impl AsKeystroke]) -> Option<(bool, KeyMatch)> {
         if self.keystrokes.len() < typed.len() {
             return None;
         }
 
+        let mut quality = KeyMatch::Exact;
         for (target, typed) in self.keystrokes.iter().zip(typed.iter()) {
-            if !typed.as_keystroke().should_match(target) {
+            let typed = typed.as_keystroke();
+            let target_key = target.inner();
+            let same_modifiers = typed.modifiers == target_key.modifiers;
+            let key_match = if same_modifiers && typed.key == target_key.key {
+                KeyMatch::Exact
+            } else if let Some(translated) = self.translated_key_match(typed, target_key) {
+                translated
+            } else if typed.should_match(target) {
+                KeyMatch::RelaxedText
+            } else {
                 return None;
-            }
+            };
+            quality = quality.min(key_match);
         }
 
-        Some(self.keystrokes.len() > typed.len())
+        Some((self.keystrokes.len() > typed.len(), quality))
+    }
+
+    fn translated_key_match(&self, typed: &Keystroke, target: &Keystroke) -> Option<KeyMatch> {
+        if !self.match_modified_text_key
+            || !typed.key_char.as_ref().is_some_and(|glyph| {
+                glyph
+                    .chars()
+                    .flat_map(char::to_lowercase)
+                    .eq(target.key.chars())
+            })
+        {
+            return None;
+        }
+        if typed.modifiers == target.modifiers {
+            return Some(KeyMatch::ModifiedText);
+        }
+        let mut physical_modifiers = typed.modifiers;
+        physical_modifiers.shift |= typed.shift_consumed;
+        (physical_modifiers == target.modifiers).then_some(KeyMatch::ShiftConsumedText)
     }
 
     /// Get the keystrokes associated with this binding

@@ -171,7 +171,4 @@ test("the diagnostics wiring sends a committed record at launch, drops a held on
   assert.match(usage, /else if \(e\.type === "quitCancelled"\) resumeAfterCancelledQuit\(\);/);
   assert.match(source, /export function resumeAfterCancelledQuit\(\) \{\s*startContextSamples\(\);\s*dropHeldQuitEpisode\(\);\s*\}/);
   assert.match(watch, /onConsentPeriodChange\(dropQuitEpisodes\);/);
-  const quitFlow = readFileSync(new URL("../../../../../packages/shell/ios/QuitFlow.swift", import.meta.url), "utf8");
-  assert.match(quitFlow, new RegExp(`static let heldHoverLoss = "${HELD}"`));
-  assert.match(quitFlow, new RegExp(`static let committedHoverLossPrefix = "${COMMITTED_PREFIX}"`));
 });

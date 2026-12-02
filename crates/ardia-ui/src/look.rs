@@ -105,6 +105,7 @@ pub struct Palette {
     pub text: Hsla,
     pub text_tab: Hsla,
     pub text_selected: Hsla,
+    pub tab_selected_text: Hsla,
     pub text_secondary: Hsla,
     pub text_tertiary: Hsla,
     pub placeholder: Hsla,
@@ -148,6 +149,7 @@ pub struct Palette {
     pub chip_fill: Hsla,
     pub favicon_tile: Hsla,
     pub dark: bool,
+    pub surface_dark: bool,
     pub go: Hsla,
     pub go_hover: Hsla,
     pub go_pressed: Hsla,
@@ -216,6 +218,7 @@ impl Palette {
             text: c(roles.text_primary),
             text_tab: c(roles.text_tab),
             text_selected: c(theme.row_selected_text),
+            tab_selected_text: c(roles.tab_selected_text),
             text_secondary: c(roles.text_secondary),
             text_tertiary: c(roles.text_tertiary),
             placeholder: c(roles.placeholder),
@@ -259,6 +262,7 @@ impl Palette {
             chip_fill: c(roles.chip_fill),
             favicon_tile: c(roles.favicon_tile),
             dark: roles.dark,
+            surface_dark: roles.dark,
             go: c(roles.go_button),
             go_hover: c(roles.go_button_hover),
             go_pressed: c(roles.go_button_pressed),
@@ -379,6 +383,8 @@ pub struct Look {
     pub glass_tint: f32,
     pub text_size: SidebarTextSize,
     pub high_contrast: bool,
+    ink: Option<Rc<Look>>,
+    surface: Option<Rc<Look>>,
 }
 
 pub fn app_appearance(setting: Appearance) -> Option<WindowAppearance> {
@@ -414,6 +420,12 @@ impl Look {
     pub fn new(state: &BrowserState, window: &str, appearance: WindowAppearance) -> Self {
         let key = LookKey::of(state, window, appearance);
         let theme = state.theme(window, key.system_dark, key.increase_contrast);
+        if theme.custom.is_some()
+            && theme.roles.go_button
+                != ardia_theme::theme_file::base_roles(theme.roles.dark).go_button
+        {
+            ardia_telemetry::counts::count("theme_go_button_tints");
+        }
         Look::with_theme(state, key, theme)
     }
 
@@ -439,6 +451,21 @@ impl Look {
     }
 
     fn with_theme(state: &BrowserState, key: LookKey, theme: Theme) -> Self {
+        let ink = theme.sidebar_ink();
+        let mut look = Look::painted(state, key.clone(), theme);
+        if ink.dark() != look.dark {
+            ardia_telemetry::counts::count("sidebar_ink_flips");
+        }
+        if ink != look.theme {
+            let mut tinted = Look::painted(state, key, ink);
+            tinted.p.surface_dark = look.p.surface_dark;
+            tinted.surface = Some(Rc::new(look.clone()));
+            look.ink = Some(Rc::new(tinted));
+        }
+        look
+    }
+
+    fn painted(state: &BrowserState, key: LookKey, theme: Theme) -> Self {
         let treatment = theme.treatment();
         let dark = theme.dark();
         let name = key.profile.as_ref().map_or(RgbaColor::WHITE, |profile| {
@@ -464,7 +491,17 @@ impl Look {
             dark,
             glass: glass_shown(&state.settings, liquid_glass_available()),
             text_size: state.settings.sidebar_text_size,
+            ink: None,
+            surface: None,
         }
+    }
+
+    pub fn ink(&self) -> &Look {
+        self.ink.as_deref().unwrap_or(self)
+    }
+
+    pub fn surface(&self) -> &Look {
+        self.surface.as_deref().unwrap_or(self)
     }
 
     pub fn is_current(
@@ -567,6 +604,81 @@ mod tests {
         assert!(!light.dark);
         assert_ne!(dark.p.text, light.p.text);
         assert!(dark.glass);
+    }
+
+    #[test]
+    fn a_bright_tint_flips_only_the_sidebar_ink_and_keeps_popovers_on_the_window_surfaces() {
+        use crate::UiHost as _;
+        use ardia_state::Action;
+        use ardia_state::actions::ProfilePatch;
+        use ardia_state::settings::SettingsPatch;
+        let host = crate::mock::MockUiHost::fresh();
+        let window = host
+            .open_window(ardia_state::windows::WindowKind::Main, None)
+            .expect("a window");
+        let plain = Look::new(
+            &host.store().snapshot(),
+            window.as_str(),
+            WindowAppearance::Dark,
+        );
+        assert!(
+            std::ptr::eq(plain.ink(), &plain),
+            "a preset colour has nothing to flip"
+        );
+        host.dispatch(Action::UpdateSettings {
+            patch: SettingsPatch::new()
+                .set("appearance", "dark")
+                .set("spacesFollowAppearance", false),
+            from_sync: false,
+        });
+        let green =
+            serde_json::json!({"a": 1, "r": 86.0 / 255.0, "g": 164.0 / 255.0, "b": 112.0 / 255.0});
+        let theme: ardia_theme::ProfileTheme = serde_json::from_value(serde_json::json!({
+            "intensity": 1, "translucency": 0, "mode": "dark",
+            "stops": [{"color": green, "x": 0.3, "y": 0.3}, {"color": green, "x": 0.7, "y": 0.7}]
+        }))
+        .expect("a theme");
+        for profile in host.store().snapshot().profile_order.iter() {
+            host.dispatch(Action::UpdateProfile {
+                profile: profile.clone(),
+                patch: ProfilePatch {
+                    theme: Some(Some(Arc::new(theme.clone()))),
+                    ..Default::default()
+                },
+            });
+        }
+        let look = Look::new(
+            &host.store().snapshot(),
+            window.as_str(),
+            WindowAppearance::Light,
+        );
+        let ink = look.ink();
+        assert!(look.dark && look.p.text.l > 0.9, "the window stays dark");
+        assert!(!ink.dark, "folders take the dark sidebar ink");
+        for color in [
+            ink.p.text,
+            ink.p.text_tab,
+            ink.p.text_secondary,
+            ink.p.text_selected,
+            ink.p.icon,
+            ink.p.mark,
+            ink.p.divider,
+        ] {
+            assert!(color.l < 0.1, "sidebar ink stays dark: {color:?}");
+        }
+        assert!(
+            ink.p.surface_dark && look.p.surface_dark,
+            "tooltips and popover tints opened from the sidebar keep the window's dark appearance"
+        );
+        assert_eq!(
+            ink.surface().p,
+            look.p,
+            "an active chip goes back to the window palette"
+        );
+        assert!(
+            look.p.tab_selected_text.l > 0.9 && look.p.text_selected.l < 0.1,
+            "an active strip chip reads card-surface ink while a selected sidebar row keeps tinted ink"
+        );
     }
 
     #[test]

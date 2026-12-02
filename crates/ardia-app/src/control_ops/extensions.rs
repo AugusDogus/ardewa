@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use ardia_engine::{BrowserEngine, Services};
+use ardia_state::extension_rules::ExtensionInstallSource;
 use serde_json::{Value, json};
 
 use super::kit::{EngineTarget, bad, didnt, engine_target, failed, later, now, refused, shown};
@@ -235,11 +236,12 @@ fn uninstall(c: &AppCoordinator, connection: u64, p: Value, done: Done) {
                 name_of(&x)
             )));
         };
-        let message = if flag(&x, "fromWebStore") {
-            "Its data and settings will be removed too.".to_owned()
-        } else {
-            "The extension's folder stays on your Mac.".to_owned()
-        };
+        let message =
+            if ExtensionInstallSource::from_engine_row(&x) == ExtensionInstallSource::Unpacked {
+                "The extension's folder stays on your Mac.".to_owned()
+            } else {
+                "Its data and settings will be removed too.".to_owned()
+            };
         let asked = ardia_ui::host::UiHost::confirm_in_window(
             c.as_ref(),
             window.clone(),

@@ -3,7 +3,6 @@
     "autofill": {
       "kind": "engine",
       "types": "packages/ardiacore/src/engine/generated/autofill.ts",
-      "swift": "packages/ardiacore/ios/AutofillCalls.swift",
       "calls": {
         "settings": {
           "mac": "custom",
@@ -51,7 +50,6 @@
     "bookmarks": {
       "kind": "engine",
       "types": "packages/ardiacore/src/engine/generated/bookmarks.ts",
-      "swift": "packages/ardiacore/ios/BookmarksCalls.swift",
       "calls": {
         "tree": {
           "service": "ac_bookmarks_tree",
@@ -90,7 +88,6 @@
     "contentBlocker": {
       "kind": "engine",
       "types": "packages/ardiacore/src/engine/generated/contentBlocker.ts",
-      "swift": "packages/ardiacore/ios/ContentBlockerCalls.swift",
       "calls": {
         "state": {
           "mac": "custom",
@@ -171,7 +168,6 @@
     "downloads": {
       "kind": "engine",
       "types": "packages/ardiacore/src/engine/generated/downloads.ts",
-      "swift": "packages/ardiacore/ios/DownloadsCalls.swift",
       "calls": {
         "settings": {
           "service": "ac_downloads_settings",
@@ -226,7 +222,6 @@
     "engine": {
       "kind": "engine",
       "types": "packages/ardiacore/src/engine/generated/engine.ts",
-      "swift": "packages/ardiacore/ios/EngineCalls.swift",
       "calls": {
         "info": {
           "mac": "custom",
@@ -461,7 +456,6 @@
     "extensions": {
       "kind": "engine",
       "types": "packages/ardiacore/src/engine/generated/extensions.ts",
-      "swift": "packages/ardiacore/ios/ExtensionsCalls.swift",
       "calls": {
         "list": {
           "service": "ac_extensions_list",
@@ -615,7 +609,6 @@
     "favicons": {
       "kind": "engine",
       "types": "packages/ardiacore/src/engine/generated/favicons.ts",
-      "swift": "packages/ardiacore/ios/FaviconsCalls.swift",
       "calls": {
         "get": {
           "service": "ac_favicons_get",
@@ -646,7 +639,6 @@
     "history": {
       "kind": "engine",
       "types": "packages/ardiacore/src/engine/generated/history.ts",
-      "swift": "packages/ardiacore/ios/HistoryModule.swift",
       "calls": {
         "query": {
           "service": "ac_history_query",
@@ -691,7 +683,6 @@
     "media": {
       "kind": "engine",
       "types": "packages/ardiacore/src/engine/generated/media.ts",
-      "swift": "packages/ardiacore/ios/MediaCalls.swift",
       "calls": {
         "displayMediaSources": {
           "mac": "custom",
@@ -808,7 +799,6 @@
     "passwords": {
       "kind": "engine",
       "types": "packages/ardiacore/src/engine/generated/passwords.ts",
-      "swift": "packages/ardiacore/ios/PasswordsCalls.swift",
       "calls": {
         "list": {
           "mac": "custom",
@@ -891,7 +881,6 @@
     "permissions": {
       "kind": "engine",
       "types": "packages/ardiacore/src/engine/generated/permissions.ts",
-      "swift": "packages/ardiacore/ios/PermissionsCalls.swift",
       "calls": {
         "resolve": {
           "mac": "custom",
@@ -941,7 +930,6 @@
     "profiles": {
       "kind": "engine",
       "types": "packages/ardiacore/src/engine/generated/profiles.ts",
-      "swift": "packages/ardiacore/ios/ProfilesCalls.swift",
       "calls": {
         "loaded": {
           "mac": "custom",
@@ -981,7 +969,6 @@
     "search": {
       "kind": "engine",
       "types": "packages/ardiacore/src/engine/generated/search.ts",
-      "swift": "packages/ardiacore/ios/SearchCalls.swift",
       "calls": {
         "engines": {
           "service": "ac_search_engines_list",
@@ -1012,7 +999,6 @@
     "sites": {
       "kind": "engine",
       "types": "packages/ardiacore/src/engine/generated/sites.ts",
-      "swift": "packages/ardiacore/ios/SitesCalls.swift",
       "calls": {
         "settings": {
           "mac": "custom",
@@ -1083,7 +1069,6 @@
     "tabs": {
       "kind": "engine",
       "types": "packages/ardiacore/src/engine/generated/tabs.ts",
-      "swift": "packages/ardiacore/ios/TabsCalls.swift",
       "calls": {
         "routeLinkTabs": {
           "mac": "custom",
@@ -1184,7 +1169,6 @@
     "webKit": {
       "kind": "engine",
       "types": "packages/ardiacore/src/engine/generated/webKit.ts",
-      "swift": "packages/ardiacore/ios/WebKitCalls.swift",
       "calls": {
         "removeDownloadStaging": {
           "mac": "custom",
@@ -1335,7 +1319,6 @@
     "webView": {
       "kind": "engine",
       "types": "packages/ardiacore/src/engine/generated/webView.ts",
-      "swift": "packages/ardiacore/ios/WebViewCalls.swift",
       "calls": {
         "setDisplayMediaPicker": {
           "mac": "custom",
@@ -1423,7 +1406,6 @@
     "windows": {
       "kind": "engine",
       "types": "packages/ardiacore/src/engine/generated/windows.ts",
-      "swift": "packages/ardiacore/ios/WindowsCalls.swift",
       "calls": {
         "list": {
           "mac": "custom",
@@ -1444,10 +1426,8 @@
       "kind": "module",
       "package": "packages/shaders",
       "types": "packages/shaders/src/generated/native.ts",
-      "swift": "packages/shaders/ios/ShadersNative.swift",
       "sha256": {
-        "types": "9b3d31e50065d975d3c8d1a0a32285e0a19cfcb84d150a12f5da55d8756c70e9",
-        "swift": "9bf2eee20d7afe4eec3948c38bc97f09b467fc34a1d5cc8d7dd5a82eacc121ac"
+        "types": "9b3d31e50065d975d3c8d1a0a32285e0a19cfcb84d150a12f5da55d8756c70e9"
       },
       "modules": {
         "ArdiaAreaLight": {
@@ -1508,10 +1488,8 @@
       "kind": "module",
       "package": "packages/shell",
       "types": "packages/shell/src/generated/native.ts",
-      "swift": "packages/shell/ios/ShellNative.swift",
       "sha256": {
-        "types": "a5620fec88276eb6ded4f0aebea9369e0854af19832ab2c90f003f5d695a3e82",
-        "swift": "82476847f2743fdf166ce1422c24c30f5b8ebe10123366e70e2e6cdfafec1528"
+        "types": "a5620fec88276eb6ded4f0aebea9369e0854af19832ab2c90f003f5d695a3e82"
       },
       "modules": {
         "ArdiaShell": {
@@ -4500,10 +4478,8 @@
       "kind": "module",
       "package": "packages/sync",
       "types": "packages/sync/src/generated/native.ts",
-      "swift": "packages/sync/ios/SyncNative.swift",
       "sha256": {
-        "types": "b20d21546fbf88877d26f66bf8b52285bd5afdb9f468bbb42c26335d496c136d",
-        "swift": "a1ece123db0e2c1d1034df62b3618eb7b312eed10dd94877778f3ec75c168aa8"
+        "types": "b20d21546fbf88877d26f66bf8b52285bd5afdb9f468bbb42c26335d496c136d"
       },
       "modules": {
         "ArdiaSync": {
@@ -4871,10 +4847,8 @@
       "kind": "module",
       "package": "packages/import",
       "types": "packages/import/src/generated/native.ts",
-      "swift": "packages/import/ios/ImportNative.swift",
       "sha256": {
-        "types": "df0b66cc3a7976ffefa9ff5c99e525639d8a46f2b041c4584d11ffd9e847bffe",
-        "swift": "6874f3fa2b959284e86da09be93e11bc9b2dd773d12e8194c1affe72978a6023"
+        "types": "df0b66cc3a7976ffefa9ff5c99e525639d8a46f2b041c4584d11ffd9e847bffe"
       },
       "modules": {
         "ArdiaImport": {

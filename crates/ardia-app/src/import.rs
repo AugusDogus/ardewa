@@ -76,10 +76,21 @@ impl BrowserDefinition {
     }
 
     fn data_dir(&self, home: &Path) -> Option<PathBuf> {
+        self.data_dir_at(home, configured_local_app_data().as_deref())
+    }
+
+    fn data_dir_at(&self, home: &Path, local: Option<&Path>) -> Option<PathBuf> {
         if cfg!(target_os = "macos") {
             Some(
                 home.join("Library/Application Support")
                     .join(self.data_path?),
+            )
+        } else if cfg!(windows) {
+            Some(
+                local
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| home.join("AppData/Local"))
+                    .join(windows_data_path(self.id)?),
             )
         } else {
             Some(home.join(self.linux_path?))
@@ -343,6 +354,42 @@ pub const BROWSERS: [BrowserDefinition; 27] = [
     ),
 ];
 
+pub fn windows_data_path(id: &str) -> Option<&'static str> {
+    Some(match id {
+        "chrome" => "Google/Chrome/User Data",
+        "chromeBeta" => "Google/Chrome Beta/User Data",
+        "chromeDev" => "Google/Chrome Dev/User Data",
+        "chromeCanary" => "Google/Chrome SxS/User Data",
+        "chromium" => "Chromium/User Data",
+        "edge" => "Microsoft/Edge/User Data",
+        "edgeBeta" => "Microsoft/Edge Beta/User Data",
+        "edgeDev" => "Microsoft/Edge Dev/User Data",
+        "edgeCanary" => "Microsoft/Edge SxS/User Data",
+        "brave" => "BraveSoftware/Brave-Browser/User Data",
+        "braveBeta" => "BraveSoftware/Brave-Browser-Beta/User Data",
+        "braveNightly" => "BraveSoftware/Brave-Browser-Nightly/User Data",
+        "vivaldi" => "Vivaldi/User Data",
+        _ => return None,
+    })
+}
+
+fn configured_local_app_data() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+}
+
+pub fn user_home() -> Option<PathBuf> {
+    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .or_else(|| std::env::var_os("HOME"))
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+}
+
+pub fn browser_data_dir(id: &str) -> Option<PathBuf> {
+    definition(id)?.data_dir(&user_home()?)
+}
+
 pub fn definition(id: &str) -> Option<&'static BrowserDefinition> {
     BROWSERS.iter().find(|d| d.id == id)
 }
@@ -565,7 +612,7 @@ pub fn plan_for_request(
 }
 
 pub fn start(coordinator: &AppCoordinator, source: String, profile: ProfileId) {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = crate::import::user_home();
     match plan_for_request(&source, profile, home.as_deref()) {
         Ok(plan) => crate::import_run::run_without_unlocking(coordinator, plan),
         Err(problem) => {
@@ -908,8 +955,8 @@ pub fn firefox_profiles(
     Vec::new()
 }
 
-pub fn detect_browsers(home: &Path) -> Vec<ImportBrowser> {
-    detect_browsers_with(home, &|bundles: &[&str]| {
+pub fn detect_browsers(home: &Path, local: Option<&Path>) -> Vec<ImportBrowser> {
+    detect_browsers_at(home, local, &|bundles: &[&str]| {
         bundles
             .iter()
             .any(|bundle| crate::app_icons::app_path_for_bundle(bundle).is_some())
@@ -918,6 +965,14 @@ pub fn detect_browsers(home: &Path) -> Vec<ImportBrowser> {
 
 pub fn detect_browsers_with(
     home: &Path,
+    installed: &dyn Fn(&[&str]) -> bool,
+) -> Vec<ImportBrowser> {
+    detect_browsers_at(home, None, installed)
+}
+
+fn detect_browsers_at(
+    home: &Path,
+    local: Option<&Path>,
     installed: &dyn Fn(&[&str]) -> bool,
 ) -> Vec<ImportBrowser> {
     BROWSERS
@@ -930,9 +985,11 @@ pub fn detect_browsers_with(
                     }
                     Vec::new()
                 }
-                Family::Firefox => firefox_profiles(definition, &definition.data_dir(home)?),
+                Family::Firefox => {
+                    firefox_profiles(definition, &definition.data_dir_at(home, local)?)
+                }
                 Family::Chromium | Family::Arc => {
-                    let root = definition.data_dir(home)?;
+                    let root = definition.data_dir_at(home, local)?;
                     let mut found = chromium_profiles(definition, &root);
                     if definition.family == Family::Arc {
                         attach_arc_spaces(home, &mut found);
@@ -963,7 +1020,7 @@ pub fn detect_browsers_with(
             }
             let needs_full_disk_access = definition.family != Family::Safari
                 && profiles.is_empty()
-                && definition.data_dir(home).is_some_and(|root| {
+                && definition.data_dir_at(home, local).is_some_and(|root| {
                     is_access_denied(&root)
                         && ["Local State", "Default", "profiles.ini"]
                             .iter()
@@ -1003,13 +1060,16 @@ pub fn detect_browsers_with(
 
 pub fn refresh_browsers(coordinator: &AppCoordinator) {
     let me = coordinator.weak();
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = crate::import::user_home();
     let carried = crate::counted::carried();
     let spawned = std::thread::Builder::new()
         .name("ardia-import-browsers".into())
         .spawn(move || {
             let _counting = carried.enter();
-            let found = home.as_deref().map(detect_browsers).unwrap_or_default();
+            let found = home
+                .as_deref()
+                .map(|home| detect_browsers(home, configured_local_app_data().as_deref()))
+                .unwrap_or_default();
             if let Some(coordinator) = me.upgrade() {
                 coordinator.post(move |coordinator| {
                     coordinator.bridge.lock().import_browsers = Some(found);
@@ -1324,6 +1384,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_chosen_bookmarks_file_is_read_without_waiting_and_within_its_limit() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("bookmarks.html");
@@ -1363,6 +1424,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn discovery_lists_every_browser_the_old_importer_did() {
         let home = crate::import_readers::fixture("home");
         let found = detect_browsers_with(&home, &|bundles| {
@@ -1446,6 +1508,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn profile_folders_outside_the_browser_folder_are_never_read() {
         let home = tempfile::tempdir().unwrap();
         let root = home.path().join("Chrome");
@@ -1488,6 +1551,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_local_state_that_is_a_pipe_does_not_hold_discovery_up() {
         let home = tempfile::tempdir().unwrap();
         let root = home.path().join("Chrome");
@@ -1531,6 +1595,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn dia_profiles_with_a_sidebar_file_need_the_key_and_arc_offers_its_extras() {
         let home = crate::import_readers::fixture("home");
         let found = detect_browsers_with(&home, &|_| false);
@@ -1547,6 +1612,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_folder_macos_blocks_is_offered_with_full_disk_access() {
         use std::os::unix::fs::PermissionsExt;
         let home = tempfile::tempdir().unwrap();

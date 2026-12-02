@@ -1,9 +1,8 @@
-use std::collections::HashSet;
 use std::time::Duration;
 
 use ardia_state::shortcuts::{Key, Platform, Shortcut};
 use ardia_state::windows::WindowKind;
-use ardia_state::{BrowserState, WindowId};
+use ardia_state::{Action, BrowserState, WindowId};
 
 use crate::coordinator::AppCoordinator;
 
@@ -449,35 +448,38 @@ mod mac {
 impl AppCoordinator {
     pub(crate) fn open_little_ardia_from_shortcut(&self) {
         ardia_telemetry::counts::count("little_ardia_global_shortcut_opens");
-        let before = little_windows(&self.store().snapshot());
-        if let Err(problem) = self.run_command(COMMAND, None) {
-            log::warn!("the Little Ardia shortcut didn't open it: {problem}");
+        let summon = !self.config().background && !app_in_front();
+        let summoned = match self.dispatch_action(Action::OpenWindow {
+            kind: WindowKind::LittleArdia,
+            profile: None,
+            url: None,
+            frame: None,
+        }) {
+            Ok(outcome) => outcome.window,
+            Err(problem) => {
+                log::warn!("the Little Ardia shortcut didn't open it: {problem}");
+                return;
+            }
+        };
+        let Some(window) = summoned else {
             return;
+        };
+        if summon {
+            crate::little_handoff::summon_opened(&window);
         }
         self.later_under(
             "ardia-little-landing",
             crate::counted::token(),
             LANDING_CHECK,
-            move |me| me.check_little_landing(&before),
+            move |me| me.check_little_landing(&window),
         );
     }
 
-    fn check_little_landing(&self, before: &HashSet<WindowId>) {
-        let state = self.store().snapshot();
-        let Some(summoned) = state
-            .focus_order
-            .iter()
-            .chain(state.window_order.iter())
-            .find(|window| {
-                !before.contains(*window)
-                    && state
-                        .window(window.as_str())
-                        .is_some_and(|w| w.kind == WindowKind::LittleArdia)
-            })
-        else {
+    fn check_little_landing(&self, window: &WindowId) {
+        if self.store().snapshot().window(window.as_str()).is_none() {
             return;
-        };
-        let keyed = self.platform_focus_window().as_ref() == Some(summoned);
+        }
+        let keyed = self.platform_focus_window().as_ref() == Some(window);
         if !landed(keyed, app_in_front()) {
             log::info!("the Little Ardia shortcut window isn't in front with the keyboard");
             ardia_telemetry::counts::count("little_ardia_global_shortcut_behind");
@@ -488,15 +490,6 @@ impl AppCoordinator {
         #[cfg(target_os = "macos")]
         mac::sync(self, self.config.background);
     }
-}
-
-pub fn little_windows(state: &BrowserState) -> HashSet<WindowId> {
-    state
-        .windows
-        .values()
-        .filter(|window| window.kind == WindowKind::LittleArdia)
-        .map(|window| window.id.clone())
-        .collect()
 }
 
 pub fn landed(keyed: bool, app_in_front: bool) -> bool {

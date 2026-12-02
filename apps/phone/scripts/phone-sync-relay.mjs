@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // The phone half of a sync test for an Android phone that has no Mac. Run it where the phone is plugged in. It keeps
-// the Mac's sync folder (phone-sync-mac.mjs, here or over ssh) and the phone's folder the same, both ways, over adb.
+// a Mac's sync folder (Ardia for Mac syncing to a folder, here or over ssh) and the phone's folder the same, both
+// ways, over adb.
 //
 //   node phone-sync-relay.mjs start  --mac [HOST:]FOLDER [--serial SERIAL] [--phone-folder PATH] [--every SECONDS]
 //   node phone-sync-relay.mjs sync   [--mac [HOST:]FOLDER] [--serial SERIAL] [--phone-folder PATH]

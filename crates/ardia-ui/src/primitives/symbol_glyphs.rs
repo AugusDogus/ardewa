@@ -1,11 +1,15 @@
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
-use gpui::{Bounds, Hsla, Pixels, RenderImage, point, size};
+use gpui::{
+    AnyElement, Bounds, Hsla, IntoElement, ObjectFit, Pixels, RenderImage, Styled, StyledImage,
+    img, point, size,
+};
 use image::{Frame, RgbaImage};
 use parking_lot::{Mutex, RwLock};
 
 use crate::icon_picker::symbols::{SymbolWeight, packed_rgba};
+use crate::scale::px;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SymbolRaster<'a> {
@@ -264,6 +268,80 @@ pub fn fitted_symbol_glyph(
     }
     cache.insert(image_key, glyph.clone());
     Some(glyph)
+}
+
+type PngMaskCache = HashMap<usize, Option<Arc<SymbolMask>>>;
+type PngImageCache = HashMap<(usize, u32), Arc<RenderImage>>;
+
+fn png_masks() -> &'static Mutex<PngMaskCache> {
+    static PNG_MASKS: OnceLock<Mutex<PngMaskCache>> = OnceLock::new();
+    PNG_MASKS.get_or_init(Default::default)
+}
+
+fn png_images() -> &'static Mutex<PngImageCache> {
+    static PNG_IMAGES: OnceLock<Mutex<PngImageCache>> = OnceLock::new();
+    PNG_IMAGES.get_or_init(Default::default)
+}
+
+fn png_mask(png: &'static [u8]) -> Option<Arc<SymbolMask>> {
+    let key = png.as_ptr() as usize;
+    if let Some(found) = png_masks().lock().get(&key) {
+        return found.clone();
+    }
+    let decoded = image::load_from_memory_with_format(png, image::ImageFormat::Png)
+        .ok()
+        .map(|image| {
+            let rgba = image.to_rgba8();
+            let (pixels_wide, pixels_high) = rgba.dimensions();
+            let alpha = rgba.pixels().map(|pixel| pixel[3]).collect();
+            Arc::new(SymbolMask {
+                pixels_wide,
+                pixels_high,
+                alpha,
+                width: pixels_wide as f32,
+                height: pixels_high as f32,
+                ink_offset: (0.0, 0.0),
+            })
+        })
+        .filter(|mask| mask.is_well_formed());
+    let mut cache = png_masks().lock();
+    if cache.len() >= MASK_LIMIT {
+        cache.clear();
+    }
+    cache.insert(key, decoded.clone());
+    decoded
+}
+
+pub fn tinted_png_image(png: &'static [u8], color: Hsla) -> Option<Arc<RenderImage>> {
+    let rgba = packed_rgba(color);
+    let key = (png.as_ptr() as usize, rgba);
+    if let Some(found) = png_images().lock().get(&key) {
+        return Some(Arc::clone(found));
+    }
+    let mask = png_mask(png)?;
+    let buffer = RgbaImage::from_raw(
+        mask.pixels_wide,
+        mask.pixels_high,
+        tinted_pixels(&mask, rgba),
+    )?;
+    let image = Arc::new(RenderImage::new([Frame::new(buffer)]));
+    let mut cache = png_images().lock();
+    if cache.len() >= IMAGE_LIMIT {
+        cache.clear();
+    }
+    cache.insert(key, Arc::clone(&image));
+    Some(image)
+}
+
+pub fn tinted_png_mask(png: &'static [u8], side: f32, color: Hsla) -> AnyElement {
+    match tinted_png_image(png, color) {
+        Some(image) => img(image)
+            .flex_none()
+            .size(px(side))
+            .object_fit(ObjectFit::Contain)
+            .into_any_element(),
+        None => gpui::div().flex_none().size(px(side)).into_any_element(),
+    }
 }
 
 pub fn glyph_bounds(

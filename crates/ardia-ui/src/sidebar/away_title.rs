@@ -82,19 +82,21 @@ pub struct AwayLabel {
     pub size: f32,
     pub weight: FontWeight,
     pub height: f32,
-    pub struck: bool,
+    pub dim_title: bool,
     pub max_width: f32,
 }
 
 pub fn away_label(away: &AwayTitle, look: AwayLabel) -> AnyElement {
-    let struck_line = |color: Hsla| {
-        div()
-            .absolute()
-            .left_0()
-            .right_0()
-            .top(px(look.height / 2.0))
-            .h(px(1.))
-            .bg(color)
+    let dim = crate::sidebar::row_look::SLEEPING_TITLE_OPACITY;
+    let color = if look.dim_title {
+        look.color.opacity(dim)
+    } else {
+        look.color
+    };
+    let slash_color = if look.dim_title {
+        look.color.alpha(SLASH_ALPHA).opacity(dim)
+    } else {
+        look.color.alpha(SLASH_ALPHA)
     };
     div()
         .id("away-title")
@@ -104,22 +106,17 @@ pub fn away_label(away: &AwayTitle, look: AwayLabel) -> AnyElement {
         .h(px(look.height))
         .flex()
         .items_center()
-        .when(look.struck, |d| {
-            d.opacity(crate::sidebar::row_look::SLEEPING_TITLE_OPACITY)
-        })
         .when_some(away.pinned.clone(), |d, pinned| {
             d.child(
                 div()
-                    .relative()
                     .flex_shrink(1.)
                     .min_w_0()
                     .max_w(px(look.max_width * PINNED_MAX_SHARE))
                     .text_size(px(look.size))
                     .font_weight(look.weight)
-                    .text_color(look.color)
+                    .text_color(color)
                     .truncate()
-                    .child(pinned)
-                    .when(look.struck, |d| d.child(struck_line(look.color))),
+                    .child(pinned),
             )
         })
         .child(
@@ -129,22 +126,15 @@ pub fn away_label(away: &AwayTitle, look: AwayLabel) -> AnyElement {
                 .mr(px(SLASH_GAP))
                 .text_size(px(look.size))
                 .font_weight(look.weight)
-                .text_color(look.color.alpha(SLASH_ALPHA))
+                .text_color(slash_color)
                 .child("/"),
         )
         .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .relative()
-                .flex()
-                .items_center()
-                .child(
-                    fade_label(away.page.clone(), look.color, look.size)
-                        .weight(look.weight)
-                        .line_height(look.height),
-                )
-                .when(look.struck, |d| d.child(struck_line(look.color))),
+            div().flex_1().min_w_0().flex().items_center().child(
+                fade_label(away.page.clone(), color, look.size)
+                    .weight(look.weight)
+                    .line_height(look.height),
+            ),
         )
         .into_any_element()
 }

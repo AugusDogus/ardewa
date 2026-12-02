@@ -6,7 +6,11 @@ use crate::TabId;
 use crate::state::BrowserState;
 
 pub fn same_page_key(url: &str) -> &str {
-    let page = url.split_once('#').map_or(url, |(page, _)| page);
+    let page = match url.split_once('#') {
+        Some((_, fragment)) if fragment.starts_with('/') || fragment.starts_with("!/") => url,
+        Some((page, _)) => page,
+        None => url,
+    };
     page.strip_suffix('/').unwrap_or(page)
 }
 
@@ -130,6 +134,31 @@ mod tests {
             same_page_key("https://a.test/x?y=1"),
             "https://a.test/x?y=1"
         );
+        assert_eq!(
+            same_page_key("https://a.test/#/inbox"),
+            "https://a.test/#/inbox"
+        );
+        assert_eq!(
+            same_page_key("https://a.test/#!/settings"),
+            "https://a.test/#!/settings"
+        );
+        assert_ne!(
+            same_page_key("https://a.test/#/inbox"),
+            same_page_key("https://a.test/#/settings")
+        );
+    }
+
+    #[test]
+    fn hash_route_tabs_under_the_same_domain_are_not_duplicates() {
+        let (store, window, _) = store_with(&[
+            "https://app.test/#/inbox",
+            "https://app.test/#/settings",
+            "https://app.test/#!/thread/1",
+            "https://app.test/#!/thread/2",
+        ]);
+        let state = store.snapshot();
+        assert!(duplicate_tab_ids(&state, window.as_str()).is_empty());
+        assert!(!has_duplicate_tabs(&state, window.as_str()));
     }
 
     #[test]

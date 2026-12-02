@@ -10,26 +10,10 @@
         "dist/**"
       ]
     },
-    "@ardia/browser#build": {
-      "dependsOn": [
-        "^build"
-      ],
-      "cache": false
-    },
     "typecheck": {
       "dependsOn": [
         "^typecheck"
       ]
-    },
-    "shaders:check": {
-      "inputs": [
-        "ios/**/*.swift",
-        "scripts/check-shaders.mjs"
-      ]
-    },
-    "dev": {
-      "cache": false,
-      "persistent": true
     },
     "test": {
       "dependsOn": [
@@ -42,11 +26,8 @@
       ],
       "inputs": [
         "$TURBO_DEFAULT$",
-        "$TURBO_ROOT$/packages/ardiacore/ios/*.swift",
-        "$TURBO_ROOT$/packages/ardiacore/ios/*.mm",
         "$TURBO_ROOT$/packages/*/package.json",
         "$TURBO_ROOT$/packages/*/src/**",
-        "$TURBO_ROOT$/packages/*/ios/*.swift",
         "$TURBO_ROOT$/engine/ardiacore-desktop/src/**",
         "$TURBO_ROOT$/engine/ardiacore-linux/src/**",
         "$TURBO_ROOT$/scripts/windows/engine/src/**"

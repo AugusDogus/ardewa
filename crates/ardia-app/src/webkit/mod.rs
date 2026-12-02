@@ -2,8 +2,10 @@ pub mod answer;
 pub mod autofill;
 pub mod certs;
 pub mod content_rules;
+pub mod context_menu;
 pub mod downloads;
 pub mod dropdown;
+pub mod file_panel;
 pub mod link_menu;
 pub mod logins;
 pub mod media;
@@ -51,7 +53,11 @@ pub struct WebKitNavigation {
 pub enum WebKitEvent {
     Navigation(WebKitNavigation),
     Progress(f64),
-    Committed,
+    Committed {
+        url: String,
+        finished_pending: bool,
+    },
+    PendingLoadEnded,
     Zoom(f64),
     Icons(Vec<String>),
     FindMatches(Option<u32>, u32),
@@ -60,6 +66,9 @@ pub enum WebKitEvent {
         audible: bool,
     },
     Fullscreen(bool),
+    ActivateForPictureInPicture {
+        from_other_app: bool,
+    },
     OpenPopup {
         held: String,
         url: String,
@@ -76,6 +85,8 @@ pub enum WebKitEvent {
     },
     Unsaved(bool),
     Message(services::PageMessage),
+    Menu(context_menu::MenuCommand),
+    UnclaimedEscape,
 }
 
 pub type WebKitSink = Arc<dyn Fn(TabId, WebKitEvent) + Send + Sync>;

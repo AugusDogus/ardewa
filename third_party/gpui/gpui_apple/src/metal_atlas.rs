@@ -62,6 +62,10 @@ impl PlatformAtlas for MetalAtlas {
     fn accepts_half_float_images(&self) -> bool {
         true
     }
+
+    fn eviction_generation(&self) -> u64 {
+        self.0.lock().eviction_generation()
+    }
 }
 
 impl MetalAtlasTextures {

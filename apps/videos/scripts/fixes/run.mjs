@@ -57,7 +57,7 @@ if (pasteLib && !existsSync(pasteLib)) {
 }
 
 if (!selfLib && !existsSync(recorder)) {
-  const built = spawnSync("swiftc", ["-O", "-o", recorder, join(repo, "apps/browser/scripts/demo-rec.swift")], { stdio: "inherit" });
+  const built = spawnSync("swiftc", ["-O", "-o", recorder, join(repo, "apps/videos/scripts/demo-rec.swift")], { stdio: "inherit" });
   if (built.status !== 0) throw new Error("demo-rec didn't build");
 }
 

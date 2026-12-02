@@ -730,3 +730,98 @@ fn quick_drop_on_bookmarks_bar_does_not_split(cx: &mut TestAppContext) {
         "the release on the bookmarks bar adds the link"
     );
 }
+
+fn floating_sidebar(cx: &mut TestAppContext) -> (Browser, TabId, TabId) {
+    let browser = Browser::open(cx);
+    let first = browser.active();
+    let other = browser.new_tab(cx, "https://other.test/");
+    browser.act(cx, ardia_state::Action::ActivateTab { tab: first.clone() });
+    browser.keys(cx, "cmd-s");
+    browser
+        .handle
+        .update(cx, |view, _, _| view.dock.snap(0.0))
+        .unwrap();
+    browser.redraw(cx);
+    browser
+        .handle
+        .update(cx, |view, window, cx| {
+            view.handle(crate::msg::Msg::EdgeHover(true), window, cx);
+            view.handle(crate::msg::Msg::EdgeHover(false), window, cx);
+            view.handle(crate::msg::Msg::EdgeHover(true), window, cx);
+            view.peek.snap(1.0);
+        })
+        .unwrap();
+    browser.redraw(cx);
+    (browser, first, other)
+}
+
+#[gpui::test]
+fn floating_sidebar_split_keeps_the_current_tab_until_a_click_or_drop(cx: &mut TestAppContext) {
+    let (browser, first, other) = floating_sidebar(cx);
+    let row = browser.bounds(cx, selector("tab-row", &other)).unwrap();
+    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    visual.simulate_mouse_down(row.center(), MouseButton::Left, Modifiers::none());
+    visual.run_until_parked();
+    assert_eq!(
+        browser.active(),
+        first,
+        "the press leaves the visible page in place"
+    );
+    super::support::release(&mut visual, row.center());
+    assert_eq!(browser.active(), other, "a click still switches to the tab");
+
+    browser.act(cx, ardia_state::Action::ActivateTab { tab: first.clone() });
+    browser.redraw(cx);
+    let page = browser.bounds(cx, "page").unwrap();
+    let edge = point(page.right() - px(24.), page.center().y);
+    let row = browser.bounds(cx, selector("tab-row", &other)).unwrap();
+    visual.simulate_mouse_down(row.center(), MouseButton::Left, Modifiers::none());
+    visual.simulate_mouse_move(edge, MouseButton::Left, Modifiers::none());
+    visual.run_until_parked();
+    assert_eq!(
+        browser.active(),
+        first,
+        "starting a drag leaves the visible page in place"
+    );
+    super::support::release(&mut visual, edge);
+    let state = browser.state();
+    let split = state
+        .split_of(first.as_str())
+        .expect("split with the visible tab");
+    assert_eq!(split.tab_ids(), vec![first, other]);
+}
+
+#[gpui::test]
+fn floating_sidebar_split_aim_and_preview_begin_at_the_exposed_page_edge(cx: &mut TestAppContext) {
+    let (browser, first, other) = floating_sidebar(cx);
+    let page = browser.bounds(cx, "page").unwrap();
+    let sidebar = browser.bounds(cx, "peek-sidebar").unwrap();
+    let near = point(sidebar.right() + px(20.), page.center().y);
+    let row = browser.bounds(cx, selector("tab-row", &other)).unwrap();
+    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    visual.simulate_mouse_down(row.center(), MouseButton::Left, Modifiers::none());
+    visual.simulate_mouse_move(
+        row.center() + point(px(0.), px(16.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    visual.run_until_parked();
+    visual.simulate_mouse_move(near, MouseButton::Left, Modifiers::none());
+    visual.run_until_parked();
+    visual.simulate_mouse_move(
+        near + point(px(1.), px(0.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    visual.run_until_parked();
+    let preview = browser
+        .bounds(cx, "pane-drop-preview")
+        .expect("the page edge beside the sidebar offers a split");
+    assert!(preview.left() >= sidebar.right(), "{preview:?} {sidebar:?}");
+    super::support::release(&mut visual, near);
+    let state = browser.state();
+    let split = state
+        .split_of(first.as_str())
+        .expect("split with the visible tab");
+    assert_eq!(split.tab_ids(), vec![other, first]);
+}

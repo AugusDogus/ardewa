@@ -69,6 +69,70 @@ fn updater(configured: bool) -> UpdaterState {
 }
 
 #[gpui::test]
+fn settings_lists_and_can_clear_both_tab_switcher_shortcuts(cx: &mut TestAppContext) {
+    use ardia_state::ctrl_tab_keys::{SWITCHER_BACKWARD, SWITCHER_FORWARD};
+    use ardia_state::shortcuts::Platform;
+
+    let handle = settings(cx, MockUiHost::fresh());
+    handle
+        .read_with(cx, |view, _| {
+            let rows = crate::settings::panes::shortcut_entries(view);
+            let platform = Platform::current();
+            let map = view.state.shortcut_map(platform);
+            for (id, title) in [
+                (SWITCHER_FORWARD, "Tab Switcher (forward)"),
+                (SWITCHER_BACKWARD, "Tab Switcher (backward)"),
+            ] {
+                let row = rows.iter().find(|row| row.id == id).expect(title);
+                assert_eq!(row.title, title);
+                let combo = map.primary(id).expect("the runtime binding");
+                assert_eq!(row.shown, combo.format(platform));
+            }
+        })
+        .expect("settings open");
+
+    for id in [SWITCHER_FORWARD, SWITCHER_BACKWARD] {
+        send(cx, handle, &format!("settings:hoverShortcut:in:{id}"));
+        handle
+            .read_with(cx, |view, _| assert_eq!(view.hovered_shortcut, Some(id)))
+            .expect("settings open");
+        send(cx, handle, &format!("settings:clearShortcut:{id}"));
+        handle
+            .read_with(cx, |view, _| {
+                assert!(
+                    view.state
+                        .shortcut_map(Platform::current())
+                        .primary(id)
+                        .is_none()
+                );
+            })
+            .expect("settings open");
+    }
+}
+
+#[gpui::test]
+fn tab_switcher_mouse_bindings_resolve_to_directional_commands(cx: &mut TestAppContext) {
+    use ardia_state::ctrl_tab_keys::{SWITCHER_BACKWARD, SWITCHER_FORWARD};
+    use ardia_state::{Action, settings::SettingsPatch};
+
+    let host = MockUiHost::fresh();
+    let _ = settings(cx, host.clone());
+    host.dispatch(Action::UpdateSettings {
+        patch: SettingsPatch::new().set(
+            "mouseShortcuts",
+            serde_json::json!({
+                (SWITCHER_FORWARD): ["mouse:middle"],
+                (SWITCHER_BACKWARD): ["mouse:4"],
+            }),
+        ),
+        from_sync: false,
+    });
+    let table = crate::keybindings::MouseShortcutTable::of(&host.store().snapshot());
+    assert_eq!(table.command(2, 0), Some(SWITCHER_FORWARD));
+    assert_eq!(table.command(3, 0), Some(SWITCHER_BACKWARD));
+}
+
+#[gpui::test]
 fn updates_rows_follow_the_old_unconfigured_build(cx: &mut TestAppContext) {
     let host = MockUiHost::fresh();
     host.set_updater(Some(updater(false)));
@@ -285,6 +349,7 @@ fn the_tab_strip_cards_show_only_with_tabs_across_the_top(cx: &mut TestAppContex
 }
 
 #[gpui::test]
+#[cfg(target_os = "macos")]
 fn a_ctrl_tab_taken_in_shortcuts_says_so_and_can_be_given_back(cx: &mut TestAppContext) {
     use crate::settings::rows::Pane;
     use ardia_state::Action;

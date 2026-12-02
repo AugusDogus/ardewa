@@ -330,14 +330,19 @@ fn new_field(
                         cx,
                     );
                 }
-                InputEvent::Cancel if kind == FieldKind::Number => {
-                    run(
-                        view,
-                        "resetField",
-                        &format!("{plugin}{SEPARATOR}{key}{SEPARATOR}"),
-                        window,
-                        cx,
-                    );
+                InputEvent::Cancel => {
+                    if view.dismiss_overlays_if_open(window, cx) {
+                        return;
+                    }
+                    if kind == FieldKind::Number {
+                        run(
+                            view,
+                            "resetField",
+                            &format!("{plugin}{SEPARATOR}{key}{SEPARATOR}"),
+                            window,
+                            cx,
+                        );
+                    }
                 }
                 _ => {}
             },

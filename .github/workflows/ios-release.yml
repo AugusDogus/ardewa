@@ -41,7 +41,7 @@ on:
         type: string
         default: ""
       version:
-        description: Device build version. Leave empty to use the Mac app's MARKETING_VERSION for a USB build or apps/phone/ios/Config/release-version for TestFlight and the App Store, which refuse any other.
+        description: Device build version. Leave empty to use ARDIA_VERSION in version.env for a USB build or apps/phone/ios/Config/release-version for TestFlight and the App Store, which refuse any other.
         type: string
         default: ""
   workflow_call:
@@ -407,7 +407,7 @@ jobs:
           others="$(security list-keychains -d user | tr -d '"' | grep -v "^ *$keychain$" | xargs)"
           read -r -a others_list <<<"$others"
           security list-keychains -d user -s "$keychain" ${others_list[@]+"${others_list[@]}"}
-          security find-identity -v -p codesigning "$keychain" | grep -q 'Apple Development: ' \
+          security find-identity -v -p codesigning "$keychain" | grep 'Apple Development: ' >/dev/null \
             || { echo "::error::the stored certificate isn't a valid Apple Development identity: $(security find-identity -v -p codesigning "$keychain" | tail -1)"; exit 1; }
       - id: plan
         name: Build number
@@ -417,7 +417,7 @@ jobs:
           [ -n "$build" ] || build="$(node apps/phone/scripts/asc.mjs next-build)"
           if [ "$MODE" = device ] && [ -z "$BUILD_INPUT" ]; then build="$build.$GITHUB_RUN_NUMBER"; [ "$GITHUB_RUN_ATTEMPT" = 1 ] || build="$build.$GITHUB_RUN_ATTEMPT"; fi
           echo "build=$build" >> "$GITHUB_OUTPUT"
-          echo "### Ardia for iPhone ${RELEASE_VERSION:-from MARKETING_VERSION}, build $build ($MODE)" >> "$GITHUB_STEP_SUMMARY"
+          echo "### Ardia for iPhone ${RELEASE_VERSION:-from version.env}, build $build ($MODE)" >> "$GITHUB_STEP_SUMMARY"
       - if: inputs.mode == 'device'
         name: Register the iPhone
         env:

@@ -11,6 +11,7 @@ use ardia_app::control_approvals::{FILE_NAME, load};
 use ardia_app::control_doorbell::Outcome;
 use ardia_app::control_doorbell::{PeerSource, PromptResult, Question, refusal};
 use ardia_app::control_peer::{ControlPeer, PeerToken, Policy, Signer};
+use ardia_app::control_scope::{ControlScope, Entered};
 use ardia_app::coordinator::ShellEffect;
 use ardia_app::ipc::socket::ControlServer;
 use ardia_app::{AppCoordinator, CoordinatorConfig};
@@ -51,15 +52,18 @@ fn agent() -> ControlPeer {
 
 struct Rig {
     app: Arc<AppCoordinator>,
+    engine: Arc<MockBrowserEngine>,
     dir: tempfile::TempDir,
     _server: ControlServer,
+    _scope: Entered,
 }
 
 impl Rig {
     fn new(policy: Policy) -> Self {
+        let scope = ControlScope::isolated();
         let dir = tempfile::tempdir().expect("dir");
         let engine = Arc::new(MockBrowserEngine::started());
-        let shared: Arc<dyn BrowserEngine> = engine;
+        let shared: Arc<dyn BrowserEngine> = engine.clone();
         let store = Arc::new(BrowserStore::in_memory(
             BrowserState::from_session(
                 SessionData::fresh(LoadOptions::default()),
@@ -82,8 +86,10 @@ impl Rig {
             ControlServer::start(dir.path().join("ArdiaControl.sock"), &app).expect("server");
         Self {
             app,
+            engine,
             dir,
             _server: server,
+            _scope: scope,
         }
     }
 
@@ -424,4 +430,222 @@ fn a_timed_approval_that_ends_while_a_request_waits_for_the_main_thread_does_not
         tabs,
         "the request queued before the approval ended didn't open a tab"
     );
+}
+
+type Seen = Arc<parking_lot::Mutex<Vec<Value>>>;
+
+const PROGRAM_TOKEN: &str = "program-token-0123456789abcdefghijklmnop";
+const SERVER_TOKEN: &str = "server-token-0123456789abcdefghijklmnopq";
+
+fn token_engine(rig: &Rig) -> (Seen, Seen) {
+    let asked: Seen = Arc::default();
+    let revoked: Seen = Arc::default();
+    let asks = asked.clone();
+    rig.engine
+        .set_service_handler("ac_cli_devtools_endpoint", move |_, args| {
+            asks.lock().push(args.clone());
+            let mut reply = serde_json::json!({ "state": "on", "port": 9333, "generation": 3 });
+            if let Some(grant) = args.get("grant").and_then(Value::as_str) {
+                reply["token"] = Value::from(PROGRAM_TOKEN);
+                reply["grant"] = Value::from(grant);
+            } else {
+                reply["token"] = Value::from(SERVER_TOKEN);
+            }
+            Ok(reply)
+        });
+    let revokes = revoked.clone();
+    rig.engine
+        .set_service_handler("ac_cli_token_revoke", move |_, args| {
+            revokes.lock().push(args.clone());
+            Ok(serde_json::json!({ "revoked": true, "closed": 1 }))
+        });
+    (asked, revoked)
+}
+
+fn wait_for(rig: &Rig, seen: &Seen, what: &str) -> Vec<Value> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        rig.app.pump();
+        let now = seen.lock().clone();
+        if !now.is_empty() {
+            return now;
+        }
+        assert!(Instant::now() < deadline, "{what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn ask_for_token(rig: &Rig, client: &mut Client) -> Value {
+    client.send(r#"{"id":9,"method":"control.devtoolsEndpoint"}"#);
+    client.next(rig).expect("a reply")
+}
+
+#[test]
+fn an_approved_program_gets_a_token_of_its_own_that_ends_with_its_approval() {
+    let rig = Rig::new(Policy::default());
+    let (asked, revoked) = token_engine(&rig);
+    let mut client = approve_always(&rig);
+    let reply = ask_for_token(&rig, &mut client);
+    assert_eq!(reply["result"]["token"], PROGRAM_TOKEN);
+    let key = load(rig.file(), now_seconds()).entries[0].key.clone();
+    let grant = asked.lock()[0]["grant"]
+        .as_str()
+        .expect("a per-connection grant")
+        .to_owned();
+    assert!(grant.starts_with('c'));
+    assert_eq!(
+        asked.lock().as_slice(),
+        &[serde_json::json!({ "grant": grant, "until": null })],
+        "the engine is asked for a per-connection token, never the server's"
+    );
+    let _revoking = rig.app.settings_call(SettingsCall::RevokeApproval(key));
+    let revokes = wait_for(&rig, &revoked, "removing the approval takes its token back");
+    assert_eq!(revokes, vec![serde_json::json!({ "grant": grant })]);
+}
+
+#[test]
+fn disconnecting_an_approved_connection_or_turning_control_off_revokes_its_token() {
+    let rig = Rig::new(Policy::default());
+    let (asked, revoked) = token_engine(&rig);
+    let mut client = approve_always(&rig);
+    assert_eq!(
+        ask_for_token(&rig, &mut client)["result"]["token"],
+        PROGRAM_TOKEN
+    );
+    let grant = asked.lock()[0]["grant"].as_str().expect("grant").to_owned();
+    let _ = client.writer.shutdown(std::net::Shutdown::Both);
+    drop(client);
+    let revokes = wait_for(
+        &rig,
+        &revoked,
+        "closing an approved connection takes its token back",
+    );
+    assert_eq!(revokes, vec![serde_json::json!({ "grant": grant })]);
+
+    revoked.lock().clear();
+    let mut second = Client::open(&rig);
+    assert_eq!(
+        ask_for_token(&rig, &mut second)["result"]["token"],
+        PROGRAM_TOKEN
+    );
+    let second_grant = asked.lock()[1]["grant"].as_str().expect("grant").to_owned();
+    rig.app
+        .dispatch_action(Action::UpdateSettings {
+            patch: SettingsPatch::new().set("cliControl", false),
+            from_sync: false,
+        })
+        .expect("control off");
+    let off_revokes = wait_for(
+        &rig,
+        &revoked,
+        "turning control off revokes every live DevTools token",
+    );
+    assert_eq!(
+        off_revokes,
+        vec![serde_json::json!({ "grant": second_grant })]
+    );
+}
+
+#[test]
+fn a_half_hour_approval_hands_its_deadline_to_the_engine() {
+    let rig = Rig::new(Policy::default());
+    let (asked, _) = token_engine(&rig);
+    let mut client = Client::open(&rig);
+    client.send(r#"{"id":1,"method":"status"}"#);
+    let question = rig.question();
+    rig.app
+        .answer_control_peer(question.ask, PromptResult::Chose(Some(1)));
+    assert!(client.next(&rig).expect("a reply")["result"].is_object());
+    assert_eq!(
+        ask_for_token(&rig, &mut client)["result"]["token"],
+        PROGRAM_TOKEN
+    );
+    let saved = load(rig.file(), now_seconds()).entries;
+    let args = asked.lock()[0].clone();
+    assert!(args["grant"].as_str().is_some_and(|g| g.starts_with('c')));
+    assert_eq!(args["until"].as_f64(), saved[0].until);
+}
+
+#[test]
+fn an_engine_that_ignores_grant_is_refused_for_a_program() {
+    let rig = Rig::new(Policy::default());
+    rig.engine
+        .set_service_handler("ac_cli_devtools_endpoint", move |_, _| {
+            Ok(serde_json::json!({ "state": "on", "port": 9333, "generation": 3, "token": SERVER_TOKEN }))
+        });
+    let mut client = approve_always(&rig);
+    let reply = ask_for_token(&rig, &mut client);
+    assert_eq!(reply["error"]["code"], "failed");
+    assert_eq!(
+        reply["error"]["message"],
+        "Ardia couldn't read the DevTools token."
+    );
+}
+
+#[test]
+fn an_allow_once_token_ends_when_its_connection_does() {
+    let rig = Rig::new(Policy::default());
+    let (asked, revoked) = token_engine(&rig);
+    let mut client = Client::open(&rig);
+    client.send(r#"{"id":1,"method":"status"}"#);
+    let question = rig.question();
+    rig.app
+        .answer_control_peer(question.ask, PromptResult::Chose(Some(0)));
+    assert!(client.next(&rig).expect("a reply")["result"].is_object());
+    assert_eq!(
+        ask_for_token(&rig, &mut client)["result"]["token"],
+        PROGRAM_TOKEN
+    );
+    let grant = asked.lock()[0]["grant"]
+        .as_str()
+        .expect("a grant")
+        .to_owned();
+    assert!(
+        grant.starts_with('c'),
+        "Allow Once binds the token to the connection"
+    );
+    assert!(revoked.lock().is_empty());
+    let _ = client.writer.shutdown(std::net::Shutdown::Both);
+    drop(client);
+    let revokes = wait_for(
+        &rig,
+        &revoked,
+        "closing the connection takes its token back",
+    );
+    assert_eq!(revokes, vec![serde_json::json!({ "grant": grant })]);
+}
+
+#[test]
+fn an_approved_program_never_falls_back_to_the_servers_token() {
+    let rig = Rig::new(Policy::default());
+    let mut client = approve_always(&rig);
+    let before = rig.engine.calls().len();
+    let reply = ask_for_token(&rig, &mut client);
+    assert_eq!(reply["error"]["code"], "failed");
+    assert_eq!(
+        reply["error"]["message"],
+        "Ardia couldn't read the DevTools token."
+    );
+    assert!(
+        !rig.engine.calls()[before..].iter().any(|call| matches!(
+            call,
+            ardia_engine::mock::MockCall::Service { name, .. } if name == "ac_cli_control"
+        )),
+        "an engine without per-approval tokens never hands a program the shared one"
+    );
+}
+
+#[test]
+fn ardia_itself_still_gets_the_servers_token() {
+    let rig = Rig::new(Policy {
+        same_user_is_enough: true,
+        ..Policy::default()
+    });
+    let (asked, _) = token_engine(&rig);
+    let mut client = Client::open(&rig);
+    assert_eq!(
+        ask_for_token(&rig, &mut client)["result"]["token"],
+        SERVER_TOKEN
+    );
+    assert_eq!(asked.lock().as_slice(), &[serde_json::json!({})]);
 }

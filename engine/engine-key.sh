@@ -22,6 +22,9 @@
 #     unit in the keys of the platforms its block holds on, and a BUILD.gn whose conditions can't be scanned
 #     counts every unit it names for every platform;
 #   - engine/engine-key.* and engine/patches/build/tests, tooling the build never reads.
+#   - the test-only paths engine/engine-key.test-paths lists in the commit keyed (`engine/*/tests/**`, the core-rs
+#     tests), for every platform: a test edit moves no key. A pattern matches whole path segments, `**` only at its
+#     end. A commit without that file is keyed as before it existed, so published engines keep their keys.
 # The files a layer of this platform copies in (its copies.tsv, source and target per line) count even when they live in
 # the other platform's layer or outside engine/.
 #

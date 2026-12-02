@@ -17,7 +17,7 @@ use gpui::{
 use objc2::{Message, msg_send, runtime::AnyObject};
 use objc2_app_kit::{NSEventPhase, NSEventType};
 use parking_lot::{Mutex, MutexGuard};
-use std::rc::Rc;
+use std::{rc::Rc, sync::atomic::Ordering};
 
 fn gesture_phase(native_event: *mut AnyObject) -> Option<GesturePhase> {
     let event_type: NSEventType = unsafe { msg_send![native_event, type] };
@@ -82,9 +82,19 @@ fn after_dispatch(window_state: &Rc<Mutex<MacWindowState>>, phase: GesturePhase)
     present_if_due(window_state, &metal_frames);
 }
 
-fn present_if_due(window_state: &Rc<Mutex<MacWindowState>>, metal_frames: &Rc<MetalFrames>) {
+pub(super) fn present_if_due(
+    window_state: &Rc<Mutex<MacWindowState>>,
+    metal_frames: &Rc<MetalFrames>,
+) {
     if !metal_frames.is_in_gesture_mode() {
         return;
+    }
+    {
+        let mut lock = window_state.lock();
+        if lock.closed.load(Ordering::Acquire) || lock.keeps_drawables_parked() {
+            lock.exit_gesture_mode();
+            return;
+        }
     }
     if metal_frames.gesture_frame_due() {
         draw(window_state, metal_frames);
@@ -92,7 +102,25 @@ fn present_if_due(window_state: &Rc<Mutex<MacWindowState>>, metal_frames: &Rc<Me
     schedule_tick(window_state, metal_frames);
 }
 
-fn refresh_interval(state: &MacWindowState) -> f64 {
+pub(super) fn schedule_immediate(
+    window_state: &Rc<Mutex<MacWindowState>>,
+    metal_frames: &Rc<MetalFrames>,
+) {
+    let lock = window_state.lock();
+    let foreground_executor = lock.foreground_executor.clone();
+    drop(lock);
+    let window_state = Rc::downgrade(window_state);
+    let metal_frames = Rc::clone(metal_frames);
+    foreground_executor
+        .spawn(async move {
+            if let Some(window_state) = window_state.upgrade() {
+                present_if_due(&window_state, &metal_frames);
+            }
+        })
+        .detach();
+}
+
+pub(super) fn refresh_interval(state: &MacWindowState) -> f64 {
     let screen: *mut AnyObject = unsafe { msg_send![state.native_window, screen] };
     if screen.is_null() {
         return 0.0;
@@ -105,6 +133,12 @@ fn draw(window_state: &Rc<Mutex<MacWindowState>>, metal_frames: &MetalFrames) {
     let drawable = frame_drawable::with_unlocked(
         window_state,
         |state| {
+            if state.closed.load(Ordering::Acquire)
+                || state.keeps_drawables_parked()
+                || !state.deferred_presents.is_empty()
+            {
+                return None;
+            }
             state.request_frame_callback.as_ref()?;
             state.renderer.layer().map(|layer| layer.retain())
         },
@@ -114,6 +148,10 @@ fn draw(window_state: &Rc<Mutex<MacWindowState>>, metal_frames: &MetalFrames) {
         return;
     };
     let mut lock = window_state.lock();
+    if lock.closed.load(Ordering::Acquire) || lock.keeps_drawables_parked() {
+        lock.exit_gesture_mode();
+        return;
+    }
     let Some(mut callback) = lock.request_frame_callback.take() else {
         return;
     };
@@ -122,6 +160,8 @@ fn draw(window_state: &Rc<Mutex<MacWindowState>>, metal_frames: &MetalFrames) {
         return;
     }
     metal_frames.begin_gesture_frame(&drawable);
+    lock.in_frame_callback = true;
+    lock.last_present_deferred = false;
     lock.renderer.set_display_link_attached(true);
     lock.renderer.set_frame_drawable(Some(drawable));
     drop(lock);
@@ -132,8 +172,11 @@ fn draw(window_state: &Rc<Mutex<MacWindowState>>, metal_frames: &MetalFrames) {
             ..Default::default()
         })
     });
+    frame_drawable::flush_transaction();
     let mut lock = window_state.lock();
+    lock.in_frame_callback = false;
     lock.request_frame_callback = Some(callback);
+    let deferred = lock.last_present_deferred;
     let used_drawable = if metal_frames.is_attached() {
         true
     } else {
@@ -142,11 +185,11 @@ fn draw(window_state: &Rc<Mutex<MacWindowState>>, metal_frames: &MetalFrames) {
         used_drawable
     };
     drop(lock);
-    metal_frames.end_gesture_frame(used_drawable);
+    metal_frames.end_gesture_frame(used_drawable, deferred);
     native_views::check_pointer_after_frame(window_state);
 }
 
-fn schedule_tick(window_state: &Rc<Mutex<MacWindowState>>, metal_frames: &MetalFrames) {
+pub(super) fn schedule_tick(window_state: &Rc<Mutex<MacWindowState>>, metal_frames: &MetalFrames) {
     let Some(delay) = metal_frames.schedule_gesture_tick() else {
         return;
     };
@@ -166,11 +209,21 @@ fn schedule_tick(window_state: &Rc<Mutex<MacWindowState>>, metal_frames: &MetalF
 }
 
 fn tick(window_state: &Rc<Mutex<MacWindowState>>) {
-    let Some(metal_frames) = metal_frames(&window_state.lock()) else {
-        return;
+    let metal_frames = {
+        let mut lock = window_state.lock();
+        let Some(metal_frames) = metal_frames(&lock) else {
+            return;
+        };
+        if lock.closed.load(Ordering::Acquire) || lock.keeps_drawables_parked() {
+            metal_frames.gesture_tick_fired();
+            lock.exit_gesture_mode();
+            return;
+        }
+        metal_frames
     };
     metal_frames.gesture_tick_fired();
     if metal_frames.gesture_tick() == GestureTransition::Exit {
+        frame_drawable::flush_transaction();
         let mut lock = window_state.lock();
         metal_frames.exit_gesture_mode(&mut lock.renderer);
         lock.start_display_link(window_state);

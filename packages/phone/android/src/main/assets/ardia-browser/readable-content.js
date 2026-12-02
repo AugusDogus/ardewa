@@ -190,7 +190,20 @@ const kept = entries.filter((entry, index) => {
 });
 let blocks = kept.filter((e) => e.kind !== "image").map((e) => e.text);
 if (blocks.join(" ").split(/\s+/).length < 60) {
-  const fallback = (document.body ? document.body.innerText || "" : "").split(/\n\s*\n/).map(clean).filter((t) => t.length > 30 && !seen.has(t.toLowerCase()));
+  let rawFallback = "";
+  if (document.body) {
+    if (document.defaultView) {
+      rawFallback = document.body.innerText || "";
+    } else {
+      const clone = document.body.cloneNode(true);
+      clone.querySelectorAll("script, style, noscript, template, svg, [hidden]").forEach((n) => n.remove());
+      clone.querySelectorAll("p, div, li, h1, h2, h3, h4, h5, h6, br, tr, blockquote, section, article, header, footer").forEach((n) => {
+        n.insertAdjacentText("beforebegin", "\n\n");
+      });
+      rawFallback = clone.textContent || "";
+    }
+  }
+  const fallback = rawFallback.split(/\n\s*\n/).map(clean).filter((t) => t.length > 30 && !seen.has(t.toLowerCase()));
   if (fallback.join(" ").length > blocks.join(" ").length * 2) {
     blocks = fallback.slice(0, 400);
     kept.length = 0;

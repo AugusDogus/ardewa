@@ -67,6 +67,9 @@ jobs:
           sparse-checkout-cone-mode: false
           persist-credentials: false
       - run: echo /.agent-check-tools/ >> .git/info/exclude
+      - id: xcode
+        if: inputs.runner != 'ubuntu'
+        run: .agent-check-tools/scripts/ci/xcode-cache-build.sh
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         if: inputs.runner != 'ubuntu'
         with:
@@ -75,8 +78,8 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: gpui-crates-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ inputs.sha }}
-          restore-keys: gpui-crates-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
+          key: gpui-crates-${{ steps.xcode.outputs.build }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: gpui-crates-${{ steps.xcode.outputs.build }}-
       - name: Toolchain
         run: |
           command -v rustup >/dev/null || { curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none; echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"; export PATH="$HOME/.cargo/bin:$PATH"; }
@@ -90,6 +93,10 @@ jobs:
         run: |
           npm install --no-save --no-package-lock --prefix "$RUNNER_TEMP/typescript" typescript@5.9.3
           echo "TYPESCRIPT_DIR=$RUNNER_TEMP/typescript/node_modules/typescript" >> "$GITHUB_ENV"
+      - name: ast-grep for the lint step
+        run: |
+          npm install --no-save --no-package-lock --prefix "$RUNNER_TEMP/ast-grep" @ast-grep/cli@0.51.3
+          echo "$RUNNER_TEMP/ast-grep/node_modules/.bin" >> "$GITHUB_PATH"
       - name: Run
         run: bash -c "$AGENT_COMMAND"
       - name: Pack the artifact

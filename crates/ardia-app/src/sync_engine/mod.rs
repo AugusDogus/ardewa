@@ -14,11 +14,13 @@ pub mod summary;
 pub mod ui_bridge;
 pub mod vault;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod crash_tests;
-#[cfg(test)]
+#[cfg(all(test, unix))]
+mod growth_invariants;
+#[cfg(all(test, unix))]
 mod rebase_tests;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod settings_commit_tests;
 #[cfg(test)]
 mod tests;
@@ -113,8 +115,8 @@ pub struct SyncEngine {
     scratch: bool,
     host: SyncHost,
     ubiquity: Arc<dyn Ubiquity>,
-    schedule: Mutex<Schedule>,
-    wake: Condvar,
+    schedule: Arc<Mutex<Schedule>>,
+    wake: Arc<Condvar>,
     stopping: AtomicBool,
     folder_op: AtomicBool,
     quitting: Arc<AtomicBool>,
@@ -142,11 +144,16 @@ struct TestHooks {
     edit_clock_held: Option<TestHook>,
     retired: Option<TestHook>,
     setting_edit_held: Option<TestHook>,
+    setting_staged: Option<TestHook>,
     publication_built: Option<TestHook>,
     cycle_began: Option<DocHook>,
     snapshot_taken: Option<TestHook>,
     vault_taken: Option<TestHook>,
+    launch: Option<String>,
+    monotonic: Option<fn() -> f64>,
 }
+
+const SYNC_FOLDERS_UNSUPPORTED: &str = "Sync folders need Ardia on macOS or Linux for now.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TurnOnError {
@@ -302,17 +309,46 @@ impl SyncEngine {
             keys.clone(),
             ubiquity.clone(),
         ));
-        let waiting = store::migrate::deferred(fs.as_ref(), data_dir)
-            .then(|| store::migrate::legacy_doc(fs.as_ref(), data_dir))
-            .flatten()
+        let prepared_key = store::migrate::still_deferred(fs.as_ref(), data_dir)
+            .ok()
+            .filter(|waiting| *waiting)
+            .and_then(|_| store::migrate::legacy_doc(fs.as_ref(), data_dir))
             .and_then(|doc| doc.device_id.filter(|_| doc.enabled))
-            .and_then(|device| outside.key_for(&device));
-        let key_for = move |_: &str| waiting.clone();
-        let opened = store::migrate::open(data_dir, fs.clone(), &key_for);
-        let legacy = store::migrate::deferred(fs.as_ref(), data_dir)
-            .then(|| store::migrate::legacy_doc(fs.as_ref(), data_dir))
-            .flatten()
-            .map(|doc| (data_dir.to_path_buf(), fs.clone(), doc));
+            .and_then(|device| outside.key_for(&device).map(|key| (device, key)));
+        let key_for = |device: &str| {
+            prepared_key
+                .as_ref()
+                .filter(|(prepared_for, _)| prepared_for == device)
+                .map(|(_, key)| key.clone())
+        };
+        let (opened, legacy) = match store::migrate::open_with_outcome(
+            data_dir,
+            fs.clone(),
+            &key_for,
+        ) {
+            Ok((handle, store::migrate::Outcome::Deferred)) => {
+                match store::migrate::waiting_legacy_doc(fs.as_ref(), data_dir) {
+                    Ok(doc) => (Ok(handle), Some((data_dir.to_path_buf(), fs.clone(), doc))),
+                    Err(problem) => (
+                        Err(store::OpenError::Io(format!(
+                            "the old sync.json couldn't be checked, so sync waits for the next launch: {problem}"
+                        ))),
+                        None,
+                    ),
+                }
+            }
+            Ok((handle, _)) => (Ok(handle), None),
+            Err(problem) => {
+                let recoverable = store::migrate::still_deferred(fs.as_ref(), data_dir)
+                    .ok()
+                    .filter(|waiting| *waiting)
+                    .and_then(|_| store::migrate::waiting_legacy_doc(fs.as_ref(), data_dir).ok());
+                (
+                    Err(problem),
+                    recoverable.map(|doc| (data_dir.to_path_buf(), fs.clone(), doc)),
+                )
+            }
+        };
         let shown = legacy.as_ref().map(|(_, _, doc)| doc.clone());
         let unmigrated = legacy.is_some();
         let writer = Writer::new(opened, outside, legacy);
@@ -359,8 +395,8 @@ impl SyncEngine {
             scratch,
             host,
             ubiquity,
-            schedule: Mutex::new(Schedule::default()),
-            wake: Condvar::new(),
+            schedule: Arc::new(Mutex::new(Schedule::default())),
+            wake: Arc::new(Condvar::new()),
             stopping: AtomicBool::new(false),
             folder_op: AtomicBool::new(false),
             quitting,
@@ -452,9 +488,11 @@ impl SyncEngine {
 
     pub fn start_loop(self: &Arc<Self>) {
         let me = Arc::downgrade(self);
+        let schedule = Arc::clone(&self.schedule);
+        let wake = Arc::clone(&self.wake);
         let spawned = std::thread::Builder::new()
             .name("ardia-sync".into())
-            .spawn(move || run_loop(me));
+            .spawn(move || run_loop(me, schedule, wake));
         if let Err(problem) = spawned {
             log::warn!("[sync] the sync thread couldn't start: {problem}");
         }
@@ -597,25 +635,56 @@ impl SyncEngine {
         let mut inner = self.inner.lock();
         let deferred = inner.writer.deferred() || !handle.lock().initialized();
         if deferred {
-            if let Err(problem) =
-                store::migrate::complete(&handle, &self.data_dir, self.fs.as_ref(), keys.clone())
+            match store::migrate::complete(&handle, &self.data_dir, self.fs.as_ref(), keys.clone())
             {
-                log::warn!(
-                    "[sync] sync's saved state couldn't be moved to its new format: {problem}"
-                );
-                return false;
+                Ok(store::migrate::Outcome::Deferred) => return false,
+                Ok(_) => {}
+                Err(problem) => {
+                    log::warn!(
+                        "[sync] sync's saved state couldn't be moved to its new format: {problem}"
+                    );
+                    return false;
+                }
             }
-            inner.writer.migrated();
         }
         if let Err(problem) = handle.lock().unlock(keys) {
             log::warn!("[sync] sync's saved state couldn't be opened: {problem}");
             return false;
+        }
+        if !Self::carry_deferred_tab_closes(
+            &inner.writer,
+            &mut inner.doc.lock(),
+            &handle.lock().head().doc,
+        ) {
+            return false;
+        }
+        if deferred {
+            inner.writer.migrated();
         }
         let folder = handle.lock().head().doc.folder.clone();
         inner
             .writer
             .outside()
             .using(Some(device), folder.as_deref());
+        true
+    }
+
+    fn carry_deferred_tab_closes(writer: &Writer, live: &mut SyncDoc, saved: &SyncDoc) -> bool {
+        let Some(baseline) = writer.deferred_baseline() else {
+            return true;
+        };
+        match store::migrate::replay_tab_closes(baseline, live, saved) {
+            Ok(Some(closes)) => {
+                live.extra.insert("tabCloses".into(), closes);
+            }
+            Ok(None) => {
+                live.extra.shift_remove("tabCloses");
+            }
+            Err(problem) => {
+                log::warn!("[sync] queued tab closes couldn't be moved: {problem}");
+                return false;
+            }
+        }
         true
     }
 
@@ -630,6 +699,12 @@ impl SyncEngine {
         let Some(head) = writer.adopt_head() else {
             return false;
         };
+        if writer.deferred() {
+            if !Self::carry_deferred_tab_closes(writer, &mut doc.lock(), &head.doc) {
+                return false;
+            }
+            writer.migrated();
+        }
         let mut meta = (*head.doc).clone();
         *scopes = (*head.scopes).clone();
         let device = meta.device_id.clone().unwrap_or_default();
@@ -654,13 +729,14 @@ impl SyncEngine {
     fn reload_from_head(&self) {
         let mut inner = self.inner.lock();
         let mine = inner.doc.lock().clone();
+        let was_deferred = inner.writer.deferred();
         let before = inner.writer.based_on().clone();
         if !SyncEngine::adopt_head(&mut inner) {
             return;
         }
         inner.writer.count("sync_reloads_after_stale_commits");
         let now = inner.writer.based_on().clone();
-        if now.setup == before.setup {
+        if !was_deferred && now.setup == before.setup {
             let replayed = commits::replay_edits(&before.doc, &mine, &now.doc);
             merge_back(&mut inner.doc.lock(), replayed);
         }
@@ -819,11 +895,12 @@ impl SyncEngine {
     fn queue_setting_edit(
         self: &Arc<Self>,
         preview: impl Fn(&mut summary::Published) + Send + 'static,
-        edit: impl FnOnce(&SyncEngine) -> bool + Send + 'static,
+        edit: impl FnOnce(&SyncEngine, Option<ui_bridge::ChoiceAck>) -> bool + Send + 'static,
+        ack: Option<ui_bridge::ChoiceAck>,
     ) {
         let consent = ardia_telemetry::counts::consent_in_scope();
         let edit = move |engine: &SyncEngine| {
-            let landed = edit(engine);
+            let landed = edit(engine, ack);
             if !landed {
                 ardia_telemetry::counts::add_for(consent.as_ref(), SETTING_EDITS_REFUSED, 1);
             }
@@ -884,17 +961,36 @@ impl SyncEngine {
     }
 
     pub fn queue_type_synced(self: &Arc<Self>, data_type: &str, on: bool) {
+        self.queue_type_synced_then(data_type, on, None);
+    }
+
+    pub fn queue_type_synced_then(
+        self: &Arc<Self>,
+        data_type: &str,
+        on: bool,
+        ack: Option<ui_bridge::ChoiceAck>,
+    ) {
         let shown = data_type.to_owned();
         let data_type = data_type.to_owned();
         self.queue_setting_edit(
             move |published| {
                 published.types.insert(shown.clone(), on);
             },
-            move |engine| engine.set_type_synced(&data_type, on),
+            move |engine, ack| engine.set_type_synced_then(&data_type, on, ack),
+            ack,
         );
     }
 
     pub fn queue_profile_synced(self: &Arc<Self>, profile: &ProfileId, on: bool) {
+        self.queue_profile_synced_then(profile, on, None);
+    }
+
+    pub fn queue_profile_synced_then(
+        self: &Arc<Self>,
+        profile: &ProfileId,
+        on: bool,
+        ack: Option<ui_bridge::ChoiceAck>,
+    ) {
         let shown = profile.clone();
         let profile = profile.clone();
         self.queue_setting_edit(
@@ -903,15 +999,26 @@ impl SyncEngine {
                     found.1 = on;
                 }
             },
-            move |engine| engine.set_profile_synced(&profile, on),
+            move |engine, ack| engine.set_profile_synced_then(&profile, on, ack),
+            ack,
         );
     }
 
     pub fn queue_open_tabs_synced(self: &Arc<Self>, profile: &ProfileId, on: bool) {
+        self.queue_open_tabs_synced_then(profile, on, None);
+    }
+
+    pub fn queue_open_tabs_synced_then(
+        self: &Arc<Self>,
+        profile: &ProfileId,
+        on: bool,
+        ack: Option<ui_bridge::ChoiceAck>,
+    ) {
         let profile = profile.clone();
         self.queue_setting_edit(
             |_| {},
-            move |engine| engine.set_open_tabs_synced(&profile, on),
+            move |engine, ack| engine.set_open_tabs_synced_then(&profile, on, ack),
+            ack,
         );
     }
 
@@ -1452,20 +1559,37 @@ impl SyncEngine {
                 }
                 written
             };
+            let before_apply = view.map(|view| {
+                Box::new(move || {
+                    view.refresh();
+                }) as Box<dyn FnMut()>
+            });
             let before_durable = |durable: ardia_state::sync_engine::scope::Durable| {
                 let mut held = held.borrow_mut();
                 session_marks::moved(&mut doc.lock(), held.0, durable.session_writes);
                 Ok(())
             };
             let now = || now_ms();
-            let options = ScopeOptions {
+            #[allow(unused_mut)]
+            let mut options = ScopeOptions {
                 expired: history.then_some(&expired as &dyn Fn(&str, &Value, i64) -> bool),
                 persist: Some(Box::new(persist)),
                 hold_apply: Some(&hold),
                 persist_applying: Some(Box::new(persist_applying)),
+                before_apply,
                 before_durable: Some(Box::new(before_durable)),
                 ..ScopeOptions::default()
             };
+            #[cfg(test)]
+            {
+                let hooks = self.hooks.lock();
+                if let Some(launch) = hooks.launch.clone() {
+                    options.launch = launch;
+                }
+                if let Some(monotonic) = hooks.monotonic {
+                    options.monotonic = monotonic;
+                }
+            }
             sync_scope(SyncScopeArgs {
                 scope,
                 state: &mut state,
@@ -1495,6 +1619,8 @@ impl SyncEngine {
         scopes.insert(scope.to_owned(), state);
         result.map(|cycle| {
             ardia_telemetry::counts::add("sync_stamps_refused", cycle.stamps_refused);
+            ardia_telemetry::counts::add("sync_apply_steps_dropped", cycle.steps_dropped);
+            ardia_telemetry::counts::add("sync_applies_waited", cycle.applies_waited);
             pending
         })
     }
@@ -1762,6 +1888,9 @@ impl SyncEngine {
     }
 
     pub fn turn_on(&self, folder: &str) -> Result<(), TurnOnError> {
+        if cfg!(windows) {
+            return Err(TurnOnError::Folder(SYNC_FOLDERS_UNSUPPORTED.to_owned()));
+        }
         let device = ardia_state::sync_engine::sync_core::new_file_id()
             .map_err(|_| TurnOnError::Unavailable)?;
         let entropy = ardia_state::sync_engine::sync_core::phrase::generate_entropy()
@@ -1795,6 +1924,9 @@ impl SyncEngine {
     }
 
     pub fn enter_phrase(&self, folder: &str, text: &str) -> Result<(), PhraseProblem> {
+        if cfg!(windows) {
+            return Err(PhraseProblem::Unavailable);
+        }
         let locked = {
             let inner = self.inner.lock();
             let doc = inner.doc.lock();
@@ -1921,11 +2053,11 @@ impl SyncEngine {
                     self.fs.as_ref(),
                     fresh.clone(),
                     target,
-                )
-                .map_err(|problem| CommitError::Io(problem.to_string())),
+                ),
                 _ => writer.with_store(|store, at| store.stop(at, fresh.clone(), target)),
             };
-            if let Some(handle) = stalled.filter(|_| made.is_ok()) {
+            let landed = matches!(made, Ok(_) | Err(CommitError::Unsynced(_)));
+            if let Some(handle) = stalled.filter(|_| landed) {
                 *writer = Writer::new(Ok(handle), writer.outside().clone(), None);
                 writer.consent_from(consent);
             }
@@ -2002,7 +2134,7 @@ impl SyncEngine {
         }
     }
 
-    fn save_setting_alone(&self, before: &SyncDoc, after: &SyncDoc) -> Result<(), CommitError> {
+    fn save_setting_alone(&self, op: &commits::DocOp) -> Result<(), CommitError> {
         for attempt in 0..2 {
             let mut inner = self.inner.lock();
             inner
@@ -2015,7 +2147,7 @@ impl SyncEngine {
                 ..
             } = &mut *inner;
             let step = Step {
-                doc_alone: Some(commits::replay_edits(before, after, &writer.based_on().doc)),
+                doc_edit: Some(commits::DocEdit(op.clone())),
                 ..Step::default()
             };
             match writer.commit(doc, scopes, Live::None, step) {
@@ -2031,26 +2163,24 @@ impl SyncEngine {
         Err(CommitError::Stale)
     }
 
-    fn edit_setting(&self, edit: impl FnOnce(&mut SyncDoc) -> bool) -> bool {
-        let (before, after) = {
-            let inner = self.inner.lock();
-            let mut doc = inner.doc.lock();
-            let before = doc.clone();
-            if !edit(&mut doc) {
-                return true;
-            }
-            (before, doc.clone())
-        };
-        if let Err(problem) = self.save_setting_alone(&before, &after) {
-            log::warn!("[sync] the sync setting couldn't be saved, so it was undone: {problem}");
-            let inner = self.inner.lock();
-            let mut doc = inner.doc.lock();
-            let undone = commits::replay_edits(&after, &before, &doc);
-            merge_back(&mut doc, undone);
-            drop(doc);
-            drop(inner);
+    fn edit_setting(&self, op: commits::DocOp, ack: Option<ui_bridge::ChoiceAck>) -> bool {
+        #[cfg(test)]
+        if let Some(staged) = self.hooks.lock().setting_staged.take() {
+            staged();
+        }
+        if let Err(problem) = self.save_setting_alone(&op) {
+            log::warn!(
+                "[sync] the sync setting couldn't be saved, so it wasn't applied: {problem}"
+            );
             self.publish(None);
+            if let Some(ack) = ack {
+                ack.answer(false);
+            }
             return false;
+        }
+        self.publish(None);
+        if let Some(ack) = ack {
+            ack.answer(true);
         }
         self.doc_changed();
         true
@@ -2069,10 +2199,23 @@ impl SyncEngine {
     }
 
     pub fn set_type_synced(&self, data_type: &str, on: bool) -> bool {
-        let landed = self.edit_setting(|doc| {
-            doc.types.insert(data_type.to_owned(), on);
-            true
-        });
+        self.set_type_synced_then(data_type, on, None)
+    }
+
+    fn set_type_synced_then(
+        &self,
+        data_type: &str,
+        on: bool,
+        ack: Option<ui_bridge::ChoiceAck>,
+    ) -> bool {
+        let named = data_type.to_owned();
+        let landed = self.edit_setting(
+            Arc::new(move |doc: &mut SyncDoc| {
+                doc.types.insert(named.clone(), on);
+                true
+            }),
+            ack,
+        );
         if landed && data_type == "settings" && !on {
             self.settle_settings_without_sync();
         }
@@ -2080,14 +2223,45 @@ impl SyncEngine {
     }
 
     pub fn set_profile_synced(&self, profile: &ProfileId, on: bool) -> bool {
-        self.edit_setting(|doc| crate::profile_sync::mark_profile_synced(doc, profile, on))
+        self.set_profile_synced_then(profile, on, None)
+    }
+
+    fn set_profile_synced_then(
+        &self,
+        profile: &ProfileId,
+        on: bool,
+        ack: Option<ui_bridge::ChoiceAck>,
+    ) -> bool {
+        let profile = profile.clone();
+        self.edit_setting(
+            Arc::new(move |doc: &mut SyncDoc| {
+                crate::profile_sync::mark_profile_synced(doc, &profile, on)
+            }),
+            ack,
+        )
     }
 
     pub fn set_open_tabs_synced(&self, profile: &ProfileId, on: bool) -> bool {
-        self.edit_setting(|doc| {
-            crate::profile_sync::mark_open_tabs_synced(doc, profile, on);
-            true
-        })
+        self.set_open_tabs_synced_then(profile, on, None)
+    }
+
+    fn set_open_tabs_synced_then(
+        &self,
+        profile: &ProfileId,
+        on: bool,
+        ack: Option<ui_bridge::ChoiceAck>,
+    ) -> bool {
+        let profile = profile.clone();
+        self.edit_setting(
+            Arc::new(move |doc: &mut SyncDoc| {
+                if !doc.profiles.contains_key(profile.as_str()) {
+                    return false;
+                }
+                crate::profile_sync::mark_open_tabs_synced(doc, &profile, on);
+                true
+            }),
+            ack,
+        )
     }
 
     pub fn set_folder(&self, path: &str) {
@@ -2471,44 +2645,53 @@ pub fn phrase_entropy(text: &str) -> Result<Zeroizing<[u8; 32]>, PhraseProblem> 
     }
 }
 
-fn run_loop(engine: std::sync::Weak<SyncEngine>) {
+impl Drop for SyncEngine {
+    fn drop(&mut self) {
+        self.schedule.lock().stop = true;
+        self.wake.notify_all();
+    }
+}
+
+fn run_loop(
+    engine: std::sync::Weak<SyncEngine>,
+    schedule_lock: Arc<Mutex<Schedule>>,
+    wake: Arc<Condvar>,
+) {
     loop {
-        let Some(me) = engine.upgrade() else { return };
-        let job = {
-            let mut schedule = me.schedule.lock();
+        let (me, job) = {
+            let mut schedule = schedule_lock.lock();
             loop {
                 if schedule.stop {
                     return;
                 }
                 if schedule.running {
-                    me.wake.wait_for(&mut schedule, Duration::from_millis(200));
+                    wake.wait(&mut schedule);
                     continue;
                 }
                 match schedule.due {
                     Some(due) if due <= Instant::now() => break,
                     Some(due) => {
-                        let wait = due.min(Instant::now() + Duration::from_secs(5));
-                        me.wake.wait_until(&mut schedule, wait);
+                        wake.wait_until(&mut schedule, due);
                     }
                     None => {
-                        me.wake.wait_for(&mut schedule, Duration::from_secs(5));
+                        wake.wait(&mut schedule);
                     }
                 }
-                if engine.strong_count() <= 1 && schedule.due.is_none() {
-                    continue;
-                }
             }
+            let Some(me) = engine.upgrade() else {
+                return;
+            };
             schedule.due = None;
             schedule.running = true;
             let force = std::mem::take(&mut schedule.force_passwords);
             schedule.again = false;
-            force
+            (me, force)
         };
         me.cycle(false, job);
-        let mut schedule = me.schedule.lock();
+        let mut schedule = schedule_lock.lock();
         schedule.running = false;
         let enabled = me.inner.try_lock().is_none_or(|i| i.doc.lock().enabled);
-        if enabled && schedule.due.is_none() {
+        if enabled && schedule.due.is_none() && !schedule.stop {
             let delay = if std::mem::take(&mut schedule.again) {
                 Duration::ZERO
             } else {
@@ -2516,7 +2699,7 @@ fn run_loop(engine: std::sync::Weak<SyncEngine>) {
             };
             schedule.due = Some(Instant::now() + delay);
         }
-        me.wake.notify_all();
+        wake.notify_all();
         drop(schedule);
         drop(me);
     }
@@ -2603,10 +2786,7 @@ mod stalled_migration_tests {
         }
         assert!(FileKeyStore::new(data.path()).save(&[9u8; 32], "DEV"));
         let state = data.path().join(migrate::LEGACY_STATE);
-        std::fs::File::create(&state)
-            .unwrap()
-            .set_len(1 << 40)
-            .unwrap();
+        crate::sparse_files::grow(&std::fs::File::create(&state).unwrap(), 1 << 40).unwrap();
         let before = identity(&state);
         let stalled = engine(data.path());
         assert_eq!(stalled.published().status.state, SyncState::Stalled);
@@ -2643,6 +2823,29 @@ mod stalled_migration_tests {
     }
 
     #[test]
+    fn a_sync_json_that_cant_be_checked_at_launch_stops_writes_instead_of_using_an_older_head() {
+        let _quiet = crate::telemetry::test_client::quiet_unless_counting();
+        let data = tempfile::tempdir().unwrap();
+        let from = Path::new(FIXTURES).join("with-device");
+        for entry in std::fs::read_dir(&from).unwrap() {
+            let entry = entry.unwrap();
+            std::fs::copy(entry.path(), data.path().join(entry.file_name())).unwrap();
+        }
+        std::fs::create_dir_all(super::store::store_root(data.path()).join(migrate::MARKER))
+            .unwrap();
+        let launched = engine(data.path());
+        let writer = &launched.inner.lock().writer;
+        assert!(!writer.deferred());
+        assert!(
+            writer
+                .problem()
+                .is_some_and(|problem| problem.contains("couldn't be checked")),
+            "{:?}",
+            writer.problem()
+        );
+    }
+
+    #[test]
     fn deleting_sync_data_while_its_folder_is_away_keeps_the_key_for_the_retry() {
         let _quiet = crate::telemetry::test_client::quiet_unless_counting();
         let data = tempfile::tempdir().unwrap();
@@ -2659,10 +2862,7 @@ mod stalled_migration_tests {
         std::fs::write(&doc, serde_json::to_vec(&legacy).unwrap()).unwrap();
         assert!(FileKeyStore::new(data.path()).save(&[9u8; 32], "DEV"));
         let state = data.path().join(migrate::LEGACY_STATE);
-        std::fs::File::create(&state)
-            .unwrap()
-            .set_len(1 << 40)
-            .unwrap();
+        crate::sparse_files::grow(&std::fs::File::create(&state).unwrap(), 1 << 40).unwrap();
         let stalled = engine(data.path());
         assert_eq!(stalled.published().status.state, SyncState::Stalled);
         assert_eq!(stalled.stop_checked(true), Ok(()));

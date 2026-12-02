@@ -42,7 +42,10 @@ class FilterEngine internal constructor(
     private val genericHideAllows: LongHashSet,
     private val cosmetic: CosmeticIndex,
     private val regexRulesOverCap: Int = 0,
+    private val scriptletSources: List<Pair<Int, ScriptletTable>> = emptyList(),
 ) {
+    private val scriptletsByMask = AtomicReferenceArray<Scriptlets>(32)
+
     val stats: EngineStats
         get() = EngineStats(
             blockRules = lists.block.size + owner.block.size,
@@ -77,6 +80,17 @@ class FilterEngine internal constructor(
 
     internal class HidingCss(val generic: String, val specific: String)
 
+    internal class Scriptlets(val table: ScriptletTable, val script: String?)
+
+    internal fun scriptlets(mask: Int): Scriptlets {
+        val slot = mask and 31
+        scriptletsByMask.get(slot)?.let { return it }
+        val table = ScriptletTable()
+        for ((bit, part) in scriptletSources) if (bit and mask != 0) table.merge(part)
+        scriptletsByMask.compareAndSet(slot, null, Scriptlets(table, table.script(ScriptletTable.source)))
+        return scriptletsByMask.get(slot)
+    }
+
     companion object {
         fun build(sources: List<EngineSource>): FilterEngine {
             val badfilters = HashSet<String>()
@@ -89,6 +103,7 @@ class FilterEngine internal constructor(
             val cosmetic = CosmeticIndex.Builder()
             var unindexedRegex = 0
             var overCap = 0
+            val scriptlets = sources.filter { it.list.scriptlets.hasRules }.sortedBy { it.list.id }.map { it.categoryBit to it.list.scriptlets }
             for (source in sources) {
                 val target = if (source.isOwner) owner else lists
                 val bit = source.categoryBit
@@ -105,7 +120,7 @@ class FilterEngine internal constructor(
                 source.list.genericHideAllows.forEach { genericHideAllows.add(HostHash.of(it)) }
                 for (filter in source.list.cosmetic) cosmetic.add(filter, bit, source.isOwner)
             }
-            return FilterEngine(lists.build(), owner.build(), documentAllows, elemhideAllows, genericHideAllows, cosmetic.build(), overCap)
+            return FilterEngine(lists.build(), owner.build(), documentAllows, elemhideAllows, genericHideAllows, cosmetic.build(), overCap, scriptlets)
         }
     }
 }

@@ -77,8 +77,8 @@ export function withDraftGroups(s: BrowserState, windowId: string, profileId: st
       if (members.length >= 2) {
         if (members.every((m) => seen.has(pageKey(m.url)))) continue;
         const ids = members.map(add).filter((t): t is string => !!t);
-        tabIds.push(...ids);
-        panes.push(...paneChunks(ids));
+        for (const t of ids) tabIds.push(t);
+        for (const chunk of paneChunks(ids)) panes.push(chunk);
         continue;
       }
       if (c.split) {

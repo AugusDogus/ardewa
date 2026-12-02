@@ -5,7 +5,7 @@ use crate::host_data::ExtensionItem;
 use crate::msg::{Emit, Msg};
 use crate::popovers::context_menu::{MenuEntry, MenuItem, sections};
 use crate::popovers::extensions::WEB_STORE_URL;
-use crate::settings::rows::Pane;
+use crate::settings::SettingsDestination;
 use crate::window::chrome::Chrome;
 
 fn open_tab(c: &Chrome, url: &str) -> Msg {
@@ -62,7 +62,9 @@ pub fn overflow_entries(c: &Chrome) -> Vec<MenuEntry> {
         vec![
             MenuItem::new("manage", "Manage Extensions…")
                 .symbol("puzzlepiece.extension")
-                .msg(Msg::SettingsAt(Pane::Extensions))
+                .msg(Msg::SettingsTo(SettingsDestination::extensions(
+                    c.window.profile_id.clone(),
+                )))
                 .entry(),
             MenuItem::new("add", "Add Extension…")
                 .symbol("plus")
@@ -151,14 +153,17 @@ pub fn extension_entries(c: &Chrome, extension: &str) -> Vec<MenuEntry> {
         vec![
             MenuItem::new("manage", "Manage Extension")
                 .symbol("puzzlepiece.extension")
-                .msg(open_tab(c, &manage_url(&item.id)))
+                .msg(Msg::SettingsTo(SettingsDestination::extension(
+                    c.window.profile_id.clone(),
+                    item.id.clone(),
+                )))
                 .entry(),
         ],
         vec![
             MenuItem::new("remove", "Remove Extension…")
                 .symbol("trash")
                 .enabled(item.may_modify)
-                .msg(Msg::AskRemoveExtension(item.id.clone()))
+                .msg(Msg::AskRemoveExtension(item.id))
                 .entry(),
         ],
     ])
@@ -196,10 +201,6 @@ pub fn ask_remove_extension(
             }
         })
         .detach();
-}
-
-pub fn manage_url(extension: &str) -> String {
-    format!("chrome://extensions/?id={extension}")
 }
 
 pub fn removal_message(item: &ExtensionItem) -> &'static str {

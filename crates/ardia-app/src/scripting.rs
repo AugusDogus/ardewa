@@ -570,11 +570,12 @@ fn perform(coordinator: &AppCoordinator, request: ScriptRequest) -> ScriptResult
         }
         ScriptRequest::CloseTab { tab } => {
             let (tab, _) = existing_tab(&state, &tab)?;
-            coordinator.dispatch_quietly(Action::CloseTabs {
-                tabs: vec![tab],
-                last_closes_window: false,
-            });
-            coordinator.mark_dirty();
+            coordinator
+                .dispatch_action(Action::CloseTabs {
+                    tabs: vec![tab],
+                    last_closes_window: false,
+                })
+                .map_err(|problem| ScriptError::Failed(problem.to_string()))?;
             Ok(ScriptReply::Done)
         }
         ScriptRequest::CloseWindow { window } => {
@@ -794,6 +795,53 @@ mod tests {
 
     fn first_tab(app: &AppCoordinator, window: &WindowId) -> TabId {
         window_tabs(&app.store().snapshot(), window.as_str())[0].clone()
+    }
+
+    #[test]
+    fn nightly3_scripted_close_waits_for_a_playing_pins_answer() {
+        let (app, engine, window) = app();
+        let tab = first_tab(&app, &window);
+        app.dispatch_action(Action::SetPin {
+            tab: tab.clone(),
+            pin: Some(ardia_state::model::TabPin::Row),
+        })
+        .unwrap();
+        let live = app.engine_tab(&tab).unwrap();
+        engine.set_asks_before_leaving(live, true).unwrap();
+        engine
+            .simulate_page_message(
+                live,
+                "nowPlaying",
+                r#"{"title":"Song","playbackState":"playing","controllable":true}"#,
+                "frame",
+                true,
+            )
+            .unwrap();
+        app.pump();
+        let close = || {
+            ask(
+                &app,
+                ScriptRequest::CloseTab {
+                    tab: tab.to_string(),
+                },
+            )
+        };
+        assert_eq!(close(), Ok(ScriptReply::Done));
+        assert_eq!(engine.leave_prompts(), [live]);
+        assert!(engine.answer_leave_prompt(live, false));
+        app.poll_parked();
+        app.pump();
+        assert_eq!(app.engine_tab(&tab), Some(live));
+        assert!(app.media_session_of(&tab).is_some());
+        assert!(!app.store().snapshot().tabs[&tab].page.is_asleep());
+
+        assert_eq!(close(), Ok(ScriptReply::Done));
+        assert!(engine.answer_leave_prompt(live, true));
+        app.poll_parked();
+        app.pump();
+        assert_eq!(app.engine_tab(&tab), None);
+        assert!(app.media_session_of(&tab).is_none());
+        assert!(app.store().snapshot().tabs[&tab].page.is_asleep());
     }
 
     #[test]

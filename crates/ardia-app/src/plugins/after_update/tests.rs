@@ -45,7 +45,12 @@ fn a_command_gives_its_exit_code_and_what_it_left_running_is_ended() {
     let left = dir.path().join("left");
     let child = shell(
         &runs,
-        &format!("sleep 30 & echo $! > {}; exit 0", left.display()),
+        &format!(
+            "sleep 30 & echo $! > {}.tmp && mv {}.tmp {}; exit 0",
+            left.display(),
+            left.display(),
+            left.display()
+        ),
     );
     let started = Instant::now();
     assert_eq!(
@@ -81,13 +86,21 @@ fn a_command_past_its_deadline_is_killed_and_fails() {
 #[test]
 fn quitting_ends_running_groups_counts_how_and_refuses_new_ones() {
     let runs: &'static Runs = Box::leak(Box::new(Runs::default()));
+    let dir = tempfile::tempdir().unwrap();
+    let ready = dir.path().join("ready");
     let polite = shell(runs, "sleep 30");
-    let stubborn = shell(runs, "trap '' TERM; while true; do sleep 1; done");
+    let stubborn = shell(
+        runs,
+        &format!(
+            "trap '' TERM; : > {}; while true; do sleep 1; done",
+            ready.display()
+        ),
+    );
     let waiters: Vec<_> = [polite, stubborn]
         .into_iter()
         .map(|child| std::thread::spawn(move || runs.wait(child, STEP_DEADLINE, STEP_GRACE)))
         .collect();
-    std::thread::sleep(Duration::from_millis(100));
+    assert!(until(Duration::from_secs(5), || ready.exists()));
     let started = Instant::now();
     let stops = runs.stop_for_quit(Duration::from_millis(300), QUIT_BUDGET);
     assert_eq!(
@@ -239,7 +252,7 @@ fn a_live_claim_holds_the_version_and_a_stale_one_is_taken_over() {
 
 #[test]
 fn quit_stops_reach_the_next_launch_only_under_the_same_consent() {
-    let _started = crate::telemetry::test_client::start(true);
+    let _started = crate::telemetry::test_client::start_isolated(true);
     let dir = tempfile::tempdir().unwrap();
     let stops = QuitStops {
         exited_on_term: 2,
@@ -304,7 +317,7 @@ fn quitting_ends_what_a_leader_left_behind_after_it_exits_on_term() {
     let child = shell(
         runs,
         &format!(
-            "(trap '' TERM; exec sleep 30) & echo $! > {}; wait",
+            "sh -c 'trap \"\" TERM; echo $$ > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"; exec sleep 30' _ {} & wait",
             left.display()
         ),
     );

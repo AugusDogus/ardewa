@@ -165,6 +165,12 @@ pub fn field_name(name: &str) -> String {
     name.replace('.', "_")
 }
 
+impl Span {
+    pub const fn is_main_work(self) -> bool {
+        !matches!(self, Span::EngineReply | Span::WebkitReply)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

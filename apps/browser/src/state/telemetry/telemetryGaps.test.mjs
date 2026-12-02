@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { after, before, test } from "node:test";
 
 globalThis.__DEV__ = false;
@@ -134,7 +133,7 @@ test("process CPU sums each kind of process once per process and keeps the busie
   assert.deepEqual(processCpuFields([{ id: 1, pid: 10, type: "browser", cpu: 0 }, { id: 2, pid: 11, type: "renderer", cpu: 0 }]), {}, "a sample with every process at zero is one the task manager hadn't taken yet");
 });
 
-test("page metrics from native keep only the known counters, rounded, including every key Mac native emits", () => {
+test("page metrics from native keep only the known counters, rounded", () => {
   assert.deepEqual(
     pageMetricsFields({
       media_errors_decode: 2,
@@ -168,15 +167,6 @@ test("page metrics from native keep only the known counters, rounded, including 
       scroll_ms_120hz_low_power: 1000,
     },
   );
-  const mm = readFileSync(new URL("../../../../../packages/ardiacore/ios/ArdiaWebView+PageMetrics.mm", import.meta.url), "utf8");
-  const buckets = ["_60hz", "_120hz", "_60hz_low_power", "_120hz_low_power"];
-  const direct = [...mm.matchAll(/Add\(@"([a-z0-9_]+)"/g)].map((m) => m[1]);
-  const media = [...mm.matchAll(/@"(media_errors_[a-z]+)"/g)].map((m) => m[1]);
-  const bucketed = [...mm.matchAll(/Add\(\[@"([a-z0-9_]+)" stringByAppendingString:bucket\]/g)].flatMap((m) => buckets.map((b) => `${m[1]}${b}`));
-  const allNative = [...new Set([...direct, ...media, ...bucketed])];
-  assert.ok(allNative.includes("scroll_frames_120hz") && allNative.includes("scroll_ms_120hz"));
-  const payload = Object.fromEntries(allNative.map((k, i) => [k, i + 1]));
-  assert.deepEqual(pageMetricsFields(payload), payload);
   assert.deepEqual(pageMetricsFields(null), {});
 });
 

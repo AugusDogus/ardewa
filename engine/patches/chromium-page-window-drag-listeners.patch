@@ -1,0 +1,138 @@
+diff --git a/third_party/blink/renderer/core/exported/web_node.cc b/third_party/blink/renderer/core/exported/web_node.cc
+--- a/third_party/blink/renderer/core/exported/web_node.cc
++++ b/third_party/blink/renderer/core/exported/web_node.cc
+@@ -30,6 +30,8 @@
+
+ #include "third_party/blink/public/web/web_node.h"
+
++#include <cmath>
++
+ #include <ostream>
+
+ #include "base/functional/callback_helpers.h"
+@@ -40,6 +42,7 @@
+ #include "third_party/blink/public/web/web_element.h"
+ #include "third_party/blink/public/web/web_element_collection.h"
+ #include "third_party/blink/renderer/bindings/core/v8/to_v8_traits.h"
++#include "third_party/blink/renderer/bindings/core/v8/js_event_listener.h"
+ #include "third_party/blink/renderer/bindings/core/v8/v8_node.h"
+ #include "third_party/blink/renderer/core/accessibility/ax_object_cache.h"
+ #include "third_party/blink/renderer/core/display_lock/display_lock_utilities.h"
+@@ -54,15 +57,21 @@
+ #include "third_party/blink/renderer/core/dom/node_list.h"
+ #include "third_party/blink/renderer/core/dom/static_node_list.h"
+ #include "third_party/blink/renderer/core/dom/tag_collection.h"
++#include "third_party/blink/renderer/core/dom/tree_scope.h"
+ #include "third_party/blink/renderer/core/editing/editing_utilities.h"
+ #include "third_party/blink/renderer/core/editing/serializers/serialization.h"
+ #include "third_party/blink/renderer/core/execution_context/execution_context.h"
+ #include "third_party/blink/renderer/core/exported/web_plugin_container_impl.h"
++#include "third_party/blink/renderer/core/frame/local_dom_window.h"
+ #include "third_party/blink/renderer/core/html/html_collection.h"
+ #include "third_party/blink/renderer/core/html/html_element.h"
+ #include "third_party/blink/renderer/core/layout/layout_box.h"
++#include "third_party/blink/renderer/core/layout/hit_test_request.h"
++#include "third_party/blink/renderer/core/layout/hit_test_result.h"
+ #include "third_party/blink/renderer/core/paint/paint_layer_scrollable_area.h"
++#include "third_party/blink/renderer/platform/bindings/dom_wrapper_world.h"
+ #include "third_party/blink/renderer/platform/bindings/exception_state.h"
++#include "third_party/blink/renderer/platform/bindings/script_state.h"
+ #include "third_party/blink/renderer/platform/bindings/script_regexp.h"
+ #include "third_party/blink/renderer/platform/heap/persistent.h"
+ #include "third_party/blink/renderer/platform/wtf/wtf.h"
+@@ -103,6 +112,95 @@
+
+ }  // namespace
+
++namespace {
++
++bool IsBundledMouseObserver(EventTarget& target,
++                            const AtomicString& type,
++                            v8::Isolate* isolate,
++                            v8::Local<v8::Function> callback) {
++  if (type != event_type_names::kMousedown || !IsA<Document>(target.ToNode())) {
++    return false;
++  }
++  v8::Local<v8::Context> context;
++  if (!callback->GetCreationContext(isolate).ToLocal(&context)) {
++    return false;
++  }
++  const auto* state = ScriptState::MaybeFrom(isolate, context);
++  if (!state || !state->World().IsIsolatedWorld() ||
++      state->World().NonMainWorldStableId() != "fajbdaomknpkicfjcpipdmcpoamdmilh") {
++    return false;
++  }
++  const auto name = callback->GetDebugName();
++  const auto resource = callback->GetScriptOrigin().ResourceName();
++  return !name.IsEmpty() && !resource.IsEmpty() &&
++         name->StrictEquals(v8::String::NewFromUtf8Literal(isolate, "onMouseClick")) &&
++         resource->StrictEquals(v8::String::NewFromUtf8Literal(
++             isolate, "chrome-extension://fajbdaomknpkicfjcpipdmcpoamdmilh/js/contentscript.js"));
++}
++
++bool HasPageDragListener(EventTarget& target,
++                         v8::Isolate* isolate,
++                         int app_script_id) {
++  const AtomicString* types[] = {
++      &event_type_names::kClick,       &event_type_names::kDragstart,
++      &event_type_names::kMousedown,   &event_type_names::kMousemove,
++      &event_type_names::kMouseup,     &event_type_names::kPointerdown,
++      &event_type_names::kPointermove, &event_type_names::kPointerrawupdate,
++      &event_type_names::kPointerup,
++  };
++  for (const AtomicString* type : types) {
++    auto* listeners = target.GetEventListeners(*type);
++    if (!listeners) {
++      continue;
++    }
++    for (const auto& registration : *listeners) {
++      auto* listener = DynamicTo<JSEventListener>(registration->Callback());
++      if (!listener || app_script_id < 0) {
++        return true;
++      }
++      auto callback = listener->GetListenerObject(target);
++      if (callback.IsEmpty() || !callback->IsFunction()) {
++        return true;
++      }
++      auto function = callback.As<v8::Function>();
++      if (function->ScriptId() != app_script_id &&
++          !IsBundledMouseObserver(target, *type, isolate, function)) {
++        return true;
++      }
++    }
++  }
++  return false;
++}
++
++}
++
++BLINK_EXPORT bool ArdiaAllowsPageWindowDrag(const WebNode& hit,
++                                            v8::Isolate* isolate,
++                                            int app_script_id,
++                                            double x,
++                                            double y) {
++  Node* node = hit;
++  if (!node || !node->isConnected() || node->IsInShadowTree() ||
++      !std::isfinite(x) || !std::isfinite(y)) {
++    return false;
++  }
++  Document& document = node->GetDocument();
++  if (HitTestInDocument(&document, x, y).GetScrollbar() ||
++      document.HitTestPoint(x, y,
++                            HitTestRequest::kReadOnly | HitTestRequest::kActive |
++                                HitTestRequest::kIgnorePointerEventsNone) != node) {
++    return false;
++  }
++  for (Node* ancestor = node; ancestor; ancestor = ancestor->parentNode()) {
++    if ((IsA<Element>(ancestor) && To<Element>(ancestor)->GetShadowRoot()) ||
++        HasPageDragListener(*ancestor, isolate, app_script_id)) {
++      return false;
++    }
++  }
++  auto* window = node->GetDocument().domWindow();
++  return window && !HasPageDragListener(*window, isolate, app_script_id);
++}
++
+ WebNode::WebNode(cppgc::SourceLocation loc) : private_(loc) {}
+
+ WebNode::WebNode(const WebNode& n) {

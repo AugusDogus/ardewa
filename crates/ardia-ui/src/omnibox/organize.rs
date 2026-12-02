@@ -412,7 +412,16 @@ pub fn run(state: &BrowserState, window: &str, id: &str) -> Option<Run> {
                 })
                 .unwrap_or_default(),
         ),
-        "profile:edit" => Run::Msgs(vec![Msg::SettingsAt(crate::settings::rows::Pane::Profiles)]),
+        "profile:edit" => Run::Msgs(
+            state
+                .window(window)
+                .map(|w| {
+                    vec![Msg::SettingsTo(
+                        crate::settings::SettingsDestination::profile(w.profile_id.clone()),
+                    )]
+                })
+                .unwrap_or_default(),
+        ),
         _ => return None,
     })
 }

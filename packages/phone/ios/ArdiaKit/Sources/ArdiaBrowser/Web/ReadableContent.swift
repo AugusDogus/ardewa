@@ -30,6 +30,22 @@ public struct ReadableContent: Codable, Equatable, Sendable {
     return try JSONDecoder().decode(ReadableContent.self, from: data)
   }
 
+  @MainActor
+  public static func extract(html: String, url: URL, in webView: WKWebView) async throws -> ReadableContent {
+    let wrapped = """
+    const parsed = new DOMParser().parseFromString(html, "text/html");
+    const base = parsed.createElement("base");
+    base.href = pageUrl;
+    parsed.head.prepend(base);
+    return ((document, location) => {
+    \(script)
+    })(parsed, new URL(pageUrl));
+    """
+    let raw = try await webView.callAsyncJavaScript(wrapped, arguments: ["html": html, "pageUrl": url.absoluteString], in: nil, contentWorld: world)
+    guard let json = raw as? String, let data = json.data(using: .utf8) else { throw ReadableContentError.notReadable }
+    return try JSONDecoder().decode(ReadableContent.self, from: data)
+  }
+
   static let script = #"""
   const MAX_CHARS = 200000;
   const POSITIVE = /article|body|content|entry|main|page|post|text|blog|story|prose|recipe|instructions|ingredients/i;
@@ -223,7 +239,20 @@ public struct ReadableContent: Codable, Equatable, Sendable {
   });
   let blocks = kept.filter((e) => e.kind !== "image").map((e) => e.text);
   if (blocks.join(" ").split(/\s+/).length < 60) {
-    const fallback = (document.body ? document.body.innerText || "" : "").split(/\n\s*\n/).map(clean).filter((t) => t.length > 30 && !seen.has(t.toLowerCase()));
+    let rawFallback = "";
+    if (document.body) {
+      if (document.defaultView) {
+        rawFallback = document.body.innerText || "";
+      } else {
+        const clone = document.body.cloneNode(true);
+        clone.querySelectorAll("script, style, noscript, template, svg, [hidden]").forEach((n) => n.remove());
+        clone.querySelectorAll("p, div, li, h1, h2, h3, h4, h5, h6, br, tr, blockquote, section, article, header, footer").forEach((n) => {
+          n.insertAdjacentText("beforebegin", "\n\n");
+        });
+        rawFallback = clone.textContent || "";
+      }
+    }
+    const fallback = rawFallback.split(/\n\s*\n/).map(clean).filter((t) => t.length > 30 && !seen.has(t.toLowerCase()));
     if (fallback.join(" ").length > blocks.join(" ").length * 2) {
       blocks = fallback.slice(0, 400);
       kept.length = 0;

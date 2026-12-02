@@ -8,7 +8,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -36,12 +38,15 @@ class ContentBlocker(
     private val installLock = Mutex()
     private var prepared = false
     private var installedRevision = -1L
+    private val engineRevision = MutableStateFlow(0L)
 
     @Volatile
     var engine: FilterEngine = FilterEngine.build(seeds)
         private set
 
     val state: StateFlow<ContentBlockerState> = mutableState.asStateFlow()
+
+    val scriptletChanges: Flow<Unit> = combine(settings.revision, engineRevision) { _, _ -> }
 
     val isRefreshing: Boolean get() = filterLists.state.value.isUpdating
 
@@ -107,6 +112,18 @@ class ContentBlocker(
         return listOf(BlockingScripts.consent)
     }
 
+    fun scriptletsAtDocumentStart(pageUrl: String, isPrivate: Boolean): String? {
+        val host = hostOf(pageUrl)
+        if (host != null && settings.isExempt(host, isPrivate)) return null
+        return engine.scriptlets(settings.snapshot.categoryMask).script
+    }
+
+    fun hasScriptlets(pageUrl: String, isPrivate: Boolean): Boolean {
+        val host = hostOf(pageUrl) ?: return false
+        if (settings.isExempt(host, isPrivate)) return false
+        return engine.scriptlets(settings.snapshot.categoryMask).table.bodies(host).isNotEmpty()
+    }
+
     fun blockersEnabled(pageUrl: String?, isPrivate: Boolean = false): Boolean = !settings.isExempt(hostOf(pageUrl), isPrivate)
 
     fun setBlockersEnabled(pageUrl: String?, enabled: Boolean, isPrivate: Boolean = false): String? {
@@ -144,6 +161,7 @@ class ContentBlocker(
         }
         if (next != null) {
             engine = next
+            engineRevision.value += 1
             runCatching { onEngineInstalled?.invoke() }
         }
         installedRevision = latest.revision
@@ -198,4 +216,8 @@ class PageFilter internal constructor(
     fun scriptsAtDocumentStart(pageUrl: String): List<String> = blocker.scriptsAtDocumentStart(pageUrl, isPrivate)
 
     fun scriptsAtDocumentEnd(pageUrl: String): List<String> = blocker.scriptsAtDocumentEnd(pageUrl, isPrivate)
+
+    fun scriptletsAtDocumentStart(pageUrl: String): String? = blocker.scriptletsAtDocumentStart(pageUrl, isPrivate)
+
+    fun hasScriptlets(pageUrl: String): Boolean = blocker.hasScriptlets(pageUrl, isPrivate)
 }

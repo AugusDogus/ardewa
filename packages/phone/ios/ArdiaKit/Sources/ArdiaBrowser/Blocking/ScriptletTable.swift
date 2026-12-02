@@ -52,11 +52,11 @@ public struct ScriptletTable: Codable, Equatable, Sendable {
   }
 
   var script: String? {
-    guard !isEmpty else { return nil }
+    guard !isEmpty, let source = BlockingScripts.scriptlets else { return nil }
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
     guard let data = try? encoder.encode(self) else { return nil }
-    return BlockingScripts.scriptlets + "(" + String(decoding: data, as: UTF8.self) + ");"
+    return source + "(" + String(decoding: data, as: UTF8.self) + ");"
   }
 
   static func parse(_ line: String, trusted: Bool) -> Filter? {

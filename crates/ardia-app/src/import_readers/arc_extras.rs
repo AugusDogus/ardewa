@@ -27,6 +27,7 @@ pub const ROUTING_BYTES: u64 = 4 << 20;
 pub const ARCHIVE_BYTES: u64 = 64 << 20;
 const PREFERENCES_BYTES: u64 = 4 << 20;
 const APPLE_EPOCH_SECONDS: f64 = 978_307_200.0;
+const MAXIMUM_MILLIS: f64 = 9.0e15;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DestinationKind {
@@ -221,6 +222,10 @@ fn archived(entry: &Value, spaces: &HashMap<String, String>) -> Option<ArchivedT
         .as_str()
         .filter(|u| u.len() <= MAXIMUM_URL && is_web_url(u))?;
     let at = entry.get("archivedAt")?.as_f64()?;
+    let archived_at = (at + APPLE_EPOCH_SECONDS) * 1000.0;
+    if !archived_at.is_finite() || archived_at.abs() >= MAXIMUM_MILLIS {
+        return None;
+    }
     let id = entry
         .get("source")
         .and_then(|s| s.get("space"))
@@ -241,7 +246,7 @@ fn archived(entry: &Value, spaces: &HashMap<String, String>) -> Option<ArchivedT
             .and_then(Value::as_str)
             .filter(|t| !t.is_empty())
             .map(|t| prefix(t, MAXIMUM_TITLE)),
-        archived_at: (at + APPLE_EPOCH_SECONDS) * 1000.0,
+        archived_at,
         space_name: id.as_ref().and_then(|id| spaces.get(id).cloned()),
         space_id: id,
         auto: entry.get("reason").and_then(Value::as_str) == Some("auto"),
@@ -802,5 +807,33 @@ mod tests {
         assert!(parse_theme("{}").is_none());
         assert_eq!(glyph_emoji("star"), "⭐");
         assert_eq!(glyph_emoji("nope"), UNKNOWN_GLYPH_EMOJI);
+    }
+
+    #[test]
+    fn archive_drops_overflowing_timestamps_and_malformed_entries() {
+        let doc = json!({
+            "items": [
+                {
+                    "archivedAt": 1e308,
+                    "sidebarItem": { "data": { "tab": { "savedURL": "https://huge.example/", "savedTitle": "Huge" } } }
+                },
+                {
+                    "archivedAt": 1e20,
+                    "sidebarItem": { "data": { "tab": { "savedURL": "https://far.example/", "savedTitle": "Far" } } }
+                },
+                {
+                    "archivedAt": 700000000.0,
+                    "sidebarItem": { "data": { "tab": { "savedURL": "https://ok.example/", "savedTitle": "Ok" } } }
+                },
+                "not-an-object",
+                null
+            ]
+        });
+        let parsed = archive(Some(&serde_json::to_vec(&doc).unwrap()), None, &spaces()).unwrap();
+        assert_eq!(parsed.tabs.len(), 1);
+        assert_eq!(parsed.tabs[0].url, "https://ok.example/");
+        assert!(parsed.tabs[0].archived_at.is_finite());
+        assert!(archive(Some(b"{"), None, &spaces()).is_err());
+        assert!(routing(b"{", &spaces()).is_err());
     }
 }

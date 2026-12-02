@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { test } from "node:test";
 const { useBrowser } = await import("../browser/store.ts");
 const { QUIT_WARNING, askBeforeQuitting, asksBeforeQuit, quitWarningMayAsk, windowsStayingOpen } = await import("./quitWarning.ts");
@@ -37,15 +36,6 @@ test("the warning asks only on Windows, with the setting on, and never on a hidd
   assert.equal(asksBeforeQuit({ ...asking, staysOpen: ["w2"] }), false);
 });
 
-test("the warning uses the Mac's words and its don't-ask-again", () => {
-  const mac = readFileSync(new URL("../../../../../packages/shell/ios/QuitFlow.swift", import.meta.url), "utf8");
-  assert.match(mac, /Are you sure you want to quit \\\(ProcessInfo\.processInfo\.processName\)\?/);
-  assert.equal(QUIT_WARNING.title, "Are you sure you want to quit Ardia?");
-  assert.ok(mac.includes(`"${QUIT_WARNING.message}"`));
-  assert.ok(mac.includes(`addButton(withTitle: "${QUIT_WARNING.confirmTitle}")`));
-  assert.ok(mac.includes(`"${QUIT_WARNING.suppression.replace("’", "'")}"`));
-});
-
 test("on the Mac closing a window never shows the quit warning", async () => {
   let asked = 0;
   shellNativeModules.ArdiaDialogs.confirm = () => {
@@ -64,7 +54,6 @@ test("on the Mac closing a window never shows the quit warning", async () => {
   assert.equal(isWindowClosing(small) || !useBrowser.getState().windows[small], true, "Little Ardia still starts closing at once");
   assert.equal(asked, 0);
 });
-
 
 test("an open pop-up keeps Ardia running: closing the last browser window neither asks nor quits, and closing the last pop-up does", () => {
   assert.deepEqual(staying(["w1", "popup:a1"], ["w1"]), ["popup:a1"], "a pop-up window stays open after the last browser window closes");

@@ -53,6 +53,268 @@ test("profiles that share data show the same Top Apps; pinning or unpinning one 
   assert.deepEqual(topApps(w, work), ["https://docs.com"], "unpinned in Personal, gone from Work");
 });
 
+for (const missing of [9, 1, 2]) test(`pinned group edits preserve shared Top Apps when a window is missing ${missing}`, () => {
+  reset();
+  const shared = ["Work", "Home", "School", "Lazy"].map((name) => S().createProfile({ name, shareWith: "default", shareTopApps: true }));
+  const independent = S().createProfile({ name: "Independent", shareWith: "default" });
+  const main = S().createWindow({});
+  const other = S().createWindow({});
+  for (const p of [...shared.slice(0, 3), independent]) S().switchProfile(main, p);
+  const pin = (url) => {
+    const tab = S().newTab(main, { url });
+    S().pinTabs([tab], true);
+    return tab;
+  };
+  for (let n = 0; n < 4; n++) pin(`https://independent-${n}.example/`);
+  const independentTiles = topApps(main, independent);
+  S().switchProfile(main, "default");
+  const sourceTiles = Array.from({ length: 9 }, (_, n) => pin(`https://shared-${n === 4 && missing === 1 ? 0 : n}.example/`));
+  useBrowser.setState(folders.newTileFolder(S(), sourceTiles.slice(0, 4), "Apps").state);
+  const tabs = Array.from({ length: 6 }, (_, n) => S().newTab(main, { url: `https://sidebar-${n}.example/` }));
+  const layout = (w, p) => view(w, p).map((id) => S().tabs[id]).filter((t) => t.pin?.as === "tile").map((t) => [model.pinKeyOf(t), t.pin]);
+  const expected = layout(other, "default");
+  assert.equal(expected.length, 9);
+  assert.equal(expected.filter(([, pin]) => pin.folder).length, 4);
+  assert.equal(S().parkedPins[shared[3]].tabs.length, 9);
+  for (const p of shared.slice(0, 3)) assert.deepEqual(layout(main, p), expected);
+
+  if (missing === 2) {
+    const keys = new Set(expected.slice(6).map(([key]) => key));
+    const absent = view(other, "default").filter((id) => keys.has(model.pinKeyOf(S().tabs[id])));
+    assert.equal(absent.length, 3);
+    S().windows[other].tabIds = S().windows[other].tabIds.filter((id) => !absent.includes(id));
+    for (const id of absent) delete S().tabs[id];
+  }
+  const absent = sourceTiles.slice(0, missing);
+  S().windows[main].tabIds = S().windows[main].tabIds.filter((id) => !absent.includes(id));
+  for (const id of absent) delete S().tabs[id];
+
+  const group = S().groupTabs(tabs, { pinned: true });
+  assert.equal(S().groups[group].pinKey ?? null, null);
+  const checkTiles = () => {
+    assert.deepEqual(layout(other, "default"), expected);
+    assert.deepEqual(layout(main, "default"), expected);
+    for (const p of shared.slice(0, 3)) assert.deepEqual(layout(main, p), expected);
+    assert.deepEqual(topApps(main, independent), independentTiles);
+  };
+  checkTiles();
+  assert.equal(S().parkedPins[shared[3]].tabs.length, 9);
+  S().updateGroup(group, { name: "Renamed" });
+  checkTiles();
+  assert.ok(Object.values(S().groups).some((g) => g.windowId === other && g.name === "Renamed"));
+  S().switchProfile(main, shared[3]);
+  assert.deepEqual(layout(main, shared[3]), expected);
+  S().switchProfile(main, "default");
+  const withKey = (w, key) => view(w, "default").find((id) => model.pinKeyOf(S().tabs[id]) === key);
+  S().setFocusedWindow(other);
+  const missingInOther = [0, 8].map((i) => withKey(other, expected[i][0]));
+  S().windows[other].tabIds = S().windows[other].tabIds.filter((id) => !missingInOther.includes(id));
+  for (const id of missingInOther) delete S().tabs[id];
+  S().togglePin(withKey(main, expected[8][0]));
+  assert.deepEqual(layout(main, "default"), expected.slice(0, 8));
+  assert.deepEqual(layout(other, "default"), expected.slice(0, 8));
+  for (const p of shared) assert.deepEqual(layout(main, p), expected.slice(0, 8));
+  S().pinTabs(view(main, "default").filter((id) => S().tabs[id].pin?.as === "tile"), false);
+  for (const p of ["default", ...shared]) assert.deepEqual(layout(main, p), []);
+  assert.deepEqual(layout(other, "default"), []);
+  assert.deepEqual(topApps(main, independent), independentTiles);
+});
+
+test("repairing one profile's replica does not restore a tile another profile unpinned through Sync", () => {
+  reset();
+  const { w: main, work } = spaces();
+  const other = S().createWindow({});
+  const groupTab = S().newTab(main, { url: "https://sidebar.example/" });
+  syncRemoves(tileOf(main, work, "https://mail.com"));
+  assert.deepEqual(topApps(main, work), []);
+  const incomplete = tileOf(main, "default", "https://mail.com");
+  S().windows[main].tabIds = S().windows[main].tabIds.filter((id) => id !== incomplete);
+  delete S().tabs[incomplete];
+  S().groupTabs([groupTab], { pinned: true });
+  assert.deepEqual(topApps(main, "default"), ["https://mail.com"]);
+  assert.deepEqual(topApps(other, "default"), ["https://mail.com"]);
+  assert.deepEqual(topApps(main, work), []);
+});
+
+for (const stale of ["title", "row"]) test(`repairing a stale ${stale} does not rewrite another profile's Top App`, () => {
+  reset();
+  const { w: main, work } = spaces();
+  const other = S().createWindow({});
+  const groupTab = S().newTab(main, { url: "https://sidebar.example/" });
+  const workTile = tileOf(main, work, "https://mail.com");
+  writes.fromSync(() => S().updateTab(workTile, { customTitle: "Work renamed through Sync" }));
+  const from = tileOf(main, "default", "https://mail.com");
+  const donor = tileOf(other, "default", "https://mail.com");
+  if (stale === "row") S().tabs[from] = { ...S().tabs[from], pin: { as: "row" } };
+  else S().tabs[donor] = { ...S().tabs[donor], customTitle: "Old replica name" };
+  S().groupTabs([groupTab], { pinned: true });
+  assert.deepEqual(topApps(main, "default"), ["https://mail.com"]);
+  assert.deepEqual(topApps(other, "default"), ["https://mail.com"]);
+  assert.deepEqual(topApps(main, work), ["https://mail.com"]);
+  assert.equal(S().tabs[workTile].customTitle, "Work renamed through Sync");
+});
+
+test("one Sync commit can edit different tiles in separate windows", () => {
+  reset();
+  const a = S().createWindow({});
+  const b = S().createWindow({});
+  for (const name of ["a", "b"]) {
+    S().pinTabs([S().newTab(a, { url: `https://${name}.example/` })], true);
+  }
+  const first = tileOf(a, "default", "https://a.example/");
+  const second = tileOf(b, "default", "https://b.example/");
+  const missing = tileOf(b, "default", "https://a.example/");
+  S().setFocusedWindow(b);
+  S().windows[b].tabIds = S().windows[b].tabIds.filter((id) => id !== missing);
+  delete S().tabs[missing];
+  writes.fromSync(() => useBrowser.setState((s) => ({ tabs: {
+    ...s.tabs,
+    [first]: { ...s.tabs[first], customTitle: "First" },
+    [second]: { ...s.tabs[second], customTitle: "Second" },
+  } })));
+  for (const w of [a,b]) {
+    assert.equal(S().tabs[tileOf(w, "default", "https://a.example/")].customTitle, "First");
+    assert.equal(S().tabs[tileOf(w, "default", "https://b.example/")].customTitle, "Second");
+  }
+});
+
+test("a sidebar edit preserves the combined order of three compatible partial tile copies", () => {
+  reset();
+  const windows = Array.from({ length: 3 }, () => S().createWindow({}));
+  const [main] = windows;
+  const pin = (name) => S().pinTabs([S().newTab(main, { url: `https://${name}.example/` })], true);
+  for (const name of ["a", "c", "b", "d"]) pin(name);
+  const sidebar = S().newTab(main, { url: "https://sidebar.example/" });
+  S().setFocusedWindow(main);
+  windows.forEach((w, i) => {
+    const absent = ["b", "c", "ad"][i];
+    const missing = [...absent].map((name) => tileOf(w, "default", `https://${name}.example/`));
+    S().windows[w].tabIds = S().windows[w].tabIds.filter((id) => !missing.includes(id));
+    for (const id of missing) delete S().tabs[id];
+  });
+  S().groupTabs([sidebar], { pinned: true });
+  for (const w of windows) assert.deepEqual(topApps(w, "default"), ["a", "c", "b", "d"].map((name) => `https://${name}.example/`));
+});
+
+test("moving an existing row into a pinned group wins over a stale tile copy", () => {
+  reset();
+  const main = S().createWindow({});
+  const other = S().createWindow({});
+  const row = S().newTab(main, { url: "https://mail.example/" });
+  const second = S().newTab(main, { url: "https://sidebar.example/" });
+  S().placeTabs([row], { pinned: true, row: true });
+  S().setFocusedWindow(main);
+  const stale = tileOf(other, "default", "https://mail.example/");
+  S().tabs[stale] = { ...S().tabs[stale], pin: model.TILE_PIN };
+  S().groupTabs([row, second], { name: "Both", pinned: true });
+  for (const w of [main, other]) {
+    assert.deepEqual(topApps(w, "default"), []);
+    const group = Object.values(S().groups).find((g) => g.windowId === w && g.name === "Both");
+    assert.equal(group?.tabIds.length, 2);
+  }
+});
+
+test("a renamed pinned group keeps its member when the other window has a stale tile", () => {
+  reset();
+  const main = S().createWindow({});
+  const other = S().createWindow({});
+  const mail = S().newTab(main, { url: "https://mail.example/" });
+  const group = S().groupTabs([mail], { name: "Original", pinned: true });
+  const staleGroup = Object.values(S().groups).find((g) => g.windowId === other && g.name === "Original");
+  const [stale] = staleGroup.tabIds;
+  S().tabs[stale] = { ...S().tabs[stale], pin: model.TILE_PIN };
+  delete S().groups[staleGroup.id];
+  S().setFocusedWindow(main);
+  S().updateGroup(group, { name: "Renamed" });
+  for (const w of [main, other]) {
+    assert.deepEqual(topApps(w, "default"), []);
+    const g = Object.values(S().groups).find((g) => g.windowId === w && g.name === "Renamed");
+    assert.equal(g?.tabIds.length, 1);
+  }
+});
+
+for (const method of ["placeTabs", "moveTab"]) {
+  test(`reordering rows through ${method} keeps their pin type when the other window has a stale tile`, () => {
+    reset();
+    const main = S().createWindow({});
+    const other = S().createWindow({});
+    const mail = S().newTab(main, { url: "https://mail.example/" });
+    const wiki = S().newTab(main, { url: "https://wiki.example/" });
+    S().placeTabs([mail, wiki], { pinned: true, row: true });
+    S().setFocusedWindow(main);
+    const stale = tileOf(other, "default", "https://mail.example/");
+    S().tabs[stale] = { ...S().tabs[stale], pin: model.TILE_PIN };
+    if (method === "moveTab") S().moveTab(mail, 1);
+    else S().placeTabs([mail], { pinned: true, row: true, beforeId: null });
+    for (const w of [main, other]) {
+      assert.deepEqual(topApps(w, "default"), []);
+      assert.deepEqual(rows(w, "default"), ["https://wiki.example/", "https://mail.example/"]);
+    }
+  });
+}
+
+for (const edit of ["group", "reorder"]) {
+  test(`an unrelated ${edit} across a stale row preserves its Top App`, () => {
+    reset();
+    const main = S().createWindow({});
+    const other = S().createWindow({});
+    const a = S().newTab(main, { url: "https://a.example/" });
+    const mail = S().newTab(main, { url: "https://mail.example/" });
+    const b = S().newTab(main, { url: "https://b.example/" });
+    S().placeTabs([a, mail, b], { pinned: true, row: true });
+    S().setFocusedWindow(main);
+    const tile = tileOf(other, "default", "https://mail.example/");
+    S().tabs[tile] = { ...S().tabs[tile], pin: model.TILE_PIN };
+    if (edit === "group") S().groupTabs([a, b], { name: "Both", pinned: true });
+    else S().placeTabs([b], { pinned: true, row: true, beforeId: a });
+    for (const w of [main, other]) {
+      assert.deepEqual(topApps(w, "default"), ["https://mail.example/"]);
+      if (edit === "group") {
+        const group = Object.values(S().groups).find((g) => g.windowId === w && g.name === "Both");
+        assert.deepEqual(group?.tabIds.map((id) => S().tabs[id].url), ["https://a.example/", "https://b.example/"]);
+      } else {
+        assert.deepEqual(rows(w, "default"), ["https://b.example/", "https://a.example/"]);
+      }
+    }
+  });
+}
+
+test("unpinning a row removes its stale tile replica without removing other Top Apps", () => {
+  reset();
+  const main = S().createWindow({});
+  const other = S().createWindow({});
+  const mail = S().newTab(main, { url: "https://mail.example/" });
+  const docs = S().newTab(main, { url: "https://docs.example/" });
+  S().placeTabs([mail], { pinned: true, row: true });
+  S().placeTabs([docs], { pinned: true, row: false });
+  S().activate(mail);
+  S().setFocusedWindow(main);
+  const stale = tileOf(other, "default", "https://mail.example/");
+  S().tabs[stale] = { ...S().tabs[stale], pin: model.TILE_PIN };
+
+  S().placeTabs([mail], { pinned: false });
+
+  assert.equal(shown(main), mail);
+  assert.equal(S().tabs[mail].pin, null);
+  for (const window of [main, other]) {
+    assert.deepEqual(rows(window, "default"), []);
+    assert.deepEqual(topApps(window, "default"), ["https://docs.example/"]);
+  }
+});
+
+test("converting a row to a tile keeps its metadata over stale tile copies", () => {
+  reset();
+  const main = S().createWindow({});
+  const other = S().createWindow({});
+  const tab = S().newTab(main, { url: "https://mail.example/" });
+  S().placeTabs([tab], { pinned: true, row: true });
+  S().updateTab(tab, { customTitle: "Current row name" });
+  const copy = tileOf(other, "default", "https://mail.example/");
+  S().tabs[copy] = { ...S().tabs[copy], pin: model.TILE_PIN, customTitle: "Older tile name" };
+  S().placeTabs([tab], { pinned: true, row: false });
+  assert.deepEqual([main, other].map((w) => S().tabs[tileOf(w, "default", "https://mail.example/")].customTitle), ["Current row name", "Current row name"]);
+});
+
 test("one live page per Top App: opening it in the other profile takes the same tab, no reload", () => {
   reset();
   const { w, mail, work } = spaces();

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 import ts from "typescript";
 import { DESKTOP_ROUTES, MANIFEST, ROOT } from "./generate.mjs";
@@ -63,13 +63,6 @@ export function linuxEventNames(header) {
     at = separator.lastIndex;
     if (next[0] !== ",") return new Set(names);
   }
-}
-
-export function macForwarding(bridgeSource) {
-  const source = stripComments(bridgeSource);
-  const topics = [...between(source, "*ForwardedTopics() {", "];").matchAll(/@"([^"]+)"/g)].map((match) => match[1]);
-  const renamed = new Map([...between(source, "NSString *AppEventOfTopic(", "\n}").matchAll(/isEqualToString:@"([^"]+)"\] \? @"([^"]+)"/g)].map((match) => [match[1], match[2]]));
-  return { topics, renamed };
 }
 
 const linuxContract = stripComments(read("engine/ardiacore-linux/src/ardia/linux/ac_linux_contract.h"));
@@ -138,16 +131,12 @@ export function linuxServed(read) {
 }
 
 const linuxEvents = linuxEventNames(linuxContract);
-const { topics: macTopics, renamed: macRenamed } = macForwarding(read("packages/ardiacore/ios/ArdiaEngineBridge.mm"));
-const generatedEvent = (name) => domains.some(([domain]) => name.startsWith(`${domain}.`));
 const eventsOf = (host, binding) => domains.flatMap(([domain, entry]) => Object.entries(entry.events).filter(([, event]) => event[host] === binding).map(([event, row]) => ({ name: `${domain}.${event}`, topic: row.topic })));
 
 test("the scans find the hosts' tables", () => {
   assert.ok(domains.length > 0);
   assert.ok(linuxRoutes.length > 30);
   assert.ok(linuxEvents.size > 3);
-  assert.ok(macTopics.length > 3);
-  assert.ok(macRenamed.size > 0);
 });
 
 test("the kRoutes scan reads rows however they're wrapped and refuses what it can't read or a name routed twice", () => {
@@ -244,12 +233,6 @@ test("the EventName scan reads every topic however it's spelled and refuses what
   const extra = contract.replace('"downloads.removed"}', '"downloads.removed", "downloads.test-extra"}');
   assert.notEqual(extra, contract);
   assert.ok(linuxEventNames(extra).has("downloads.test-extra"));
-  const bridgeSource = read("packages/ardiacore/ios/ArdiaEngineBridge.mm");
-  const commented = bridgeSource.replace('@"extensions.action", ', '/* @"extensions.action", */ ');
-  assert.notEqual(commented, bridgeSource);
-  assert.ok(macForwarding(bridgeSource).topics.includes("extensions.action"));
-  assert.ok(!macForwarding(commented).topics.includes("extensions.action"));
-  assert.ok(!macForwarding(bridgeSource.replace('@"extensions.action", ', '\n// @"extensions.action",\n')).topics.includes("extensions.action"));
 });
 
 test("the desktop UI's request deadlines are the generated maps, looked up by the engine call's or host method's own name", () => {
@@ -305,38 +288,9 @@ test("the Linux host forwards exactly the desktop-forwarded events and its own L
 });
 
 test("each host forwards an engine topic as one event only", () => {
-  for (const host of ["mac", "desktop"]) {
+  for (const host of ["desktop"]) {
     const topics = eventsOf(host, "forward").map(({ topic }) => topic);
     assert.deepEqual(topics.filter((topic, index) => topics.indexOf(topic) !== index), [], `${host} forwards a topic twice`);
-  }
-});
-
-test("the Mac forwards exactly each generated domain's Mac-forwarded engine topics, under the event's name", () => {
-  const forwarded = eventsOf("mac", "forward");
-  const generatedTopics = macTopics.filter((topic) => generatedEvent(macRenamed.get(topic) ?? topic));
-  assert.deepEqual([...generatedTopics].sort(), forwarded.map(({ topic }) => topic).sort());
-  for (const { name, topic } of forwarded) assert.equal(macRenamed.get(topic) ?? topic, name, `the Mac emits topic ${topic} as ${name}`);
-});
-
-test("the Mac's call table for each domain is the generated one: each service-backed call passes to its service and each custom one to its module's handler", () => {
-  for (const [domain, entry] of domains) {
-    const swift = read(entry.swift);
-    assert.match(swift, new RegExp(`CallTable\\(domain: "${domain}"`));
-    for (const [verb, call] of Object.entries(entry.calls)) {
-      const row = { service: `"${verb}": EngineCall.passing("${call.service}"),`, custom: `"${verb}": ${verb}Handler,` }[call.mac];
-      if (row) assert.ok(swift.includes(row), `${domain}.${verb}`);
-      else assert.ok(!swift.includes(`"${verb}": `), `${domain}.${verb} is absent on the Mac`);
-    }
-  }
-});
-
-test("a domain the Mac serves partly or wholly by hand builds its module's table from the generated one", () => {
-  const mixed = domains.filter(([, entry]) => entry.swift.endsWith("Calls.swift"));
-  assert.deepEqual(mixed.map(([domain]) => domain).sort(), ["autofill", "bookmarks", "contentBlocker", "downloads", "engine", "extensions", "favicons", "media", "passwords", "permissions", "profiles", "search", "sites", "tabs", "webKit", "webView", "windows"]);
-  for (const [domain, entry] of mixed) {
-    const module = read(entry.swift.replace(/Calls\.swift$/, "Module.swift"));
-    assert.match(module, new RegExp(`static let calls = ${domain}CallTable\\(`), `${domain}'s module`);
-    assert.doesNotMatch(module, /CallTable\(domain:/, `${domain}'s module lists no rows of its own`);
   }
 });
 
@@ -541,74 +495,6 @@ export function linuxModuleDispatch(sources) {
   return { methods, events };
 }
 
-export function swiftBlock(text, open) {
-  const end = closing(text, open);
-  return { start: open, end: end + 1, body: text.slice(open + 1, end) };
-}
-
-const SWIFT_CONTINUES = /(?:[=:,([{+\-*/%&|^<>?!.]|->|\b(?:return|in|as|is|try|await|throw|let|var|where))\s*$/;
-const SWIFT_CONTINUATION = /^(?:[.?:=+\-*/%&|^<>,]|->|(?:as|is|in|where)\b)/;
-
-export function topLevelStatements(body) {
-  const statements = [];
-  let current = "";
-  const lineEnds = () => {
-    const statement = current.trim();
-    if (!statement) return;
-    if (SWIFT_CONTINUES.test(statement)) return;
-    statements.push(statement);
-    current = "";
-  };
-  for (let at = 0; at < body.length; at++) {
-    const char = body[at];
-    if (char === '"' || "({[".includes(char)) {
-      const end = char === '"' ? skipQuoted(body, at) : closing(body, at);
-      current += body.slice(at, end + 1);
-      at = end;
-    } else if (char === ";") {
-      if (current.trim()) statements.push(current.trim());
-      current = "";
-    } else if (char === "\n") {
-      const rest = body.slice(at + 1).trimStart();
-      if (current.trim() && SWIFT_CONTINUATION.test(rest)) current += "\n";
-      else {
-        lineEnds();
-        if (current) current += "\n";
-      }
-    } else current += char;
-  }
-  if (current.trim()) statements.push(current.trim());
-  return statements;
-}
-
-export function swiftRegistrations(source, className) {
-  const declared = new RegExp(`\\bclass ${className}\\b[^{]*\\{`).exec(source);
-  if (!declared) throw new Error(`the source declares no class ${className}`);
-  const classBody = swiftBlock(source, declared.index + declared[0].length - 1).body;
-  const definition = /\bfunc definition\(\)\s*->\s*ModuleDefinition\s*\{/.exec(classBody);
-  if (!definition) throw new Error(`${className} has no definition()`);
-  let body = swiftBlock(classBody, definition.index + definition[0].length - 1).body;
-  for (let view = /\bView\s*\([^)]*\)\s*\{/.exec(body); view; view = /\bView\s*\([^)]*\)\s*\{/.exec(body)) {
-    const { end } = swiftBlock(body, view.index + view[0].length - 1);
-    body = body.slice(0, view.index) + body.slice(end);
-  }
-  const statements = topLevelStatements(body);
-  const name = statements.filter((statement) => /^Name\s*\(\s*Self\s*\.\s*moduleName\s*\)$/.test(statement));
-  const rest = statements.filter((statement) => !name.includes(statement));
-  const generatedMember = (kind) => rest.map((statement) => new RegExp(`^(?:(?:Self|self)\\s*\\.\\s*)?([a-z]\\w*)${kind}$`).exec(statement)?.[1]).filter(Boolean);
-  return {
-    generated: generatedMember("Function"),
-    constants: generatedMember("Constant"),
-    events: rest.some((statement) => /^Self\s*\.\s*eventsDefinition$/.test(statement)),
-    name: name.length === 1,
-    handWritten: [
-      ...[...rest.join("\n").matchAll(/\b(Name|Function|AsyncFunction|Events|Property|Constant|Constants)\s*\(/g)].map((match) => match[1]),
-      ...name.slice(1).map(() => "Name"),
-      ...rest.filter((statement) => /\b(?:Self|self)\s*\.\s*(?:\w+(?:Function|Constant)|eventsDefinition)\b/.test(statement) && !/^(?:(?:Self|self)\s*\.\s*)?(?:\w+(?:Function|Constant))$|^Self\s*\.\s*eventsDefinition$/.test(statement)),
-    ],
-  };
-}
-
 const parseTs = (path, text) => ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true, path.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
 const isWrapper = (node) => ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isSatisfiesExpression(node) || ts.isTypeAssertionExpression(node) || ts.isNonNullExpression(node);
 const unwrap = (node) => {
@@ -731,7 +617,6 @@ export function nativeModuleTypingProblems(source, domain, modules, path = "sour
   return { problems, typed };
 }
 
-const exists = (path) => existsSync(ROOT + path);
 const linuxSources = () => ["engine/ardiacore-linux/src/", "engine/ardiacore-desktop/src/"].flatMap((dir) => filesUnder(dir, /\.(cc|h|mm)$/)).map(read);
 
 test("the module-domain scans find the shaders pilot and read the hosts' real tables", () => {
@@ -740,75 +625,6 @@ test("the module-domain scans find the shaders pilot and read the hosts' real ta
   const linux = linuxModuleDispatch(linuxSources());
   for (const name of ["ArdiaCalendar.status", "ArdiaConfig.watch", "ArdiaConfig.readFile", "ArdiaAutomation.start"]) assert.ok(linux.methods.has(name), name);
   assert.ok(linux.events.has("ArdiaShell.shell"));
-});
-
-export function macModuleProblems(domain, entry, read, swiftFiles) {
-  const problems = [];
-  const generated = entry.swift === null ? null : read(entry.swift);
-  const sources = swiftFiles.filter((path) => path !== entry.swift).map((path) => [path, stripComments(read(path))]);
-  let listed;
-  const registeredModules = () => (listed ??= JSON.parse(read(`${entry.package}/expo-module.config.json`)).apple?.modules ?? []);
-  for (const [module, row] of Object.entries(entry.modules)) {
-    const onMac = (binding) => binding.mac === "custom";
-    const functions = Object.keys(row.functions).filter((fn) => onMac(row.functions[fn]));
-    const constants = Object.keys(row.constants ?? {}).filter((constant) => onMac(row.constants[constant]));
-    const events = Object.keys(row.events).filter((event) => onMac(row.events[event]));
-    const conforming = sources.flatMap(([path, text]) => [...text.matchAll(new RegExp(`\\bclass (\\w+)\\s*:\\s*Module\\s*,\\s*${row.native}\\b`, "g"))].map((match) => ({ path, text, name: match[1] })));
-    for (const [path, text] of sources) if (new RegExp(`Name\\s*\\(\\s*"${module}"\\s*\\)`).test(text)) problems.push(`${path} names ${module} itself instead of Name(Self.moduleName)`);
-    if (!functions.length && !constants.length && !events.length) {
-      if (conforming.length) problems.push(`${module} has nothing on the Mac, yet ${conforming.map(({ name }) => name).join(", ")} conforms to ${row.native}`);
-      continue;
-    }
-    if (generated === null) {
-      problems.push(`${domain} ${module} has Mac functions or events, but the manifest names no generated Swift for the domain`);
-      continue;
-    }
-    if (!new RegExp(`protocol ${row.native}\\b`).test(generated)) problems.push(`${entry.swift} doesn't declare ${row.native}`);
-    if (conforming.length !== 1) {
-      problems.push(`${conforming.length} Mac modules in ${entry.package}/ios conform to ${row.native}, not exactly one`);
-      continue;
-    }
-    const [{ path, text, name }] = conforming;
-    if (!registeredModules().includes(name)) problems.push(`${entry.package}/expo-module.config.json doesn't register ${name}`);
-    const registered = swiftRegistrations(text, name);
-    if (!registered.name) problems.push(`${path}: ${name} doesn't take its name from ${row.native}`);
-    if (registered.generated.sort().join() !== [...functions].sort().join()) problems.push(`${path}: ${name} registers ${registered.generated.join(", ") || "no"} generated functions, not ${functions.join(", ")}`);
-    if (registered.constants.sort().join() !== [...constants].sort().join()) problems.push(`${path}: ${name} registers ${registered.constants.join(", ") || "no"} generated constants, not ${constants.join(", ")}`);
-    if (registered.events !== events.length > 0) problems.push(`${path}: ${name} ${events.length ? "doesn't declare" : "declares"} its events from ${row.native}`);
-    if (registered.handWritten.length) problems.push(`${path}: ${name} registers ${registered.handWritten.join(", ")} by hand`);
-  }
-  return problems;
-}
-
-test("each Mac module of a module domain conforms to its generated protocol and registers exactly its generated name, events and functions, with no hand-written ones beside its views", () => {
-  for (const [domain, entry] of moduleDomains) {
-    const swiftFiles = exists(`${entry.package}/ios`) ? filesUnder(`${entry.package}/ios/`, /\.swift$/) : [];
-    assert.deepEqual(macModuleProblems(domain, entry, read, swiftFiles), [], domain);
-  }
-});
-
-test("a module domain with nothing on the Mac has no generated Swift, and the Mac check reads that instead of a file named null", () => {
-  const entry = { package: "packages/quiet", swift: null, modules: { ArdiaQuiet: { native: "QuietNative", functions: { probe: { args: [], async: true, mac: "absent", desktop: "custom", windows: "absent" } }, events: {} } } };
-  const files = { "packages/quiet/expo-module.config.json": '{"apple":{"modules":[]}}', "packages/quiet/ios/Other.swift": "public class OtherModule: Module {}\n" };
-  const readFile = (path) => {
-    if (!Object.hasOwn(files, path)) throw new Error(`ENOENT ${path}`);
-    return files[path];
-  };
-  assert.deepEqual(macModuleProblems("quiet", entry, readFile, []), []);
-  assert.deepEqual(macModuleProblems("quiet", entry, readFile, ["packages/quiet/ios/Other.swift"]), []);
-  files["packages/quiet/ios/Quiet.swift"] = "public class QuietModule: Module, QuietNative {}\n";
-  assert.match(macModuleProblems("quiet", entry, readFile, ["packages/quiet/ios/Quiet.swift"]).join("\n"), /has nothing on the Mac, yet QuietModule conforms to QuietNative/);
-  const onMac = { ...entry, modules: { ArdiaQuiet: { ...entry.modules.ArdiaQuiet, functions: { probe: { ...entry.modules.ArdiaQuiet.functions.probe, mac: "custom" } } } } };
-  assert.match(macModuleProblems("quiet", onMac, readFile, []).join("\n"), /names no generated Swift/);
-  delete files["packages/quiet/expo-module.config.json"];
-  assert.deepEqual(macModuleProblems("quiet", entry, readFile, ["packages/quiet/ios/Other.swift"]), [], "a Windows-only package with no expo-module.config.json is never read for one");
-  const constantOnly = { ...entry, swift: "packages/quiet/ios/QuietNative.swift", modules: { ArdiaQuiet: { ...entry.modules.ArdiaQuiet, constants: { level: { mac: "custom", desktop: "absent", windows: "absent" } } } } };
-  files["packages/quiet/ios/QuietNative.swift"] = "protocol QuietNative {\n  static var level: Int { get }\n}\n";
-  files["packages/quiet/expo-module.config.json"] = '{"apple":{"modules":["QuietModule"]}}';
-  files["packages/quiet/ios/Quiet.swift"] = "public class QuietModule: Module, QuietNative {\n  static var level: Int { 1 }\n  public func definition() -> ModuleDefinition {\n    Name(Self.moduleName)\n  }\n}\n";
-  assert.match(macModuleProblems("quiet", constantOnly, readFile, ["packages/quiet/ios/Quiet.swift"]).join("\n"), /registers no generated constants, not level/);
-  files["packages/quiet/ios/Quiet.swift"] = files["packages/quiet/ios/Quiet.swift"].replace("Name(Self.moduleName)\n", "Name(Self.moduleName)\n    Self.levelConstant\n");
-  assert.deepEqual(macModuleProblems("quiet", constantOnly, readFile, ["packages/quiet/ios/Quiet.swift"]), []);
 });
 
 test("a module domain's package reaches each of its Expo modules only through the generated types", () => {
@@ -888,31 +704,6 @@ test("the Linux event scan reads a module event sent by name through SendEvent o
   assert.deepEqual([...linuxModuleDispatch([source]).events].sort(), ["ArdiaImport.onImportEvent", "ArdiaShell.onOpenURLs", "ArdiaShell.shell"]);
 });
 
-test("the Mac registration scan counts only a generated definition that stands as its own statement, across lines, and sees a hand-written registration however it's spaced", () => {
-  const module = (definition) => `public class DemoModule: Module, DemoNative {\n  static func hold(_ on: Bool) {}\n\n  public func definition() -> ModuleDefinition {\n${definition}\n  }\n}\n`;
-  assert.deepEqual(swiftRegistrations(module('    Name(Self.moduleName)\n    Self.holdFunction\n    View(DemoView.self) {\n      Prop("on") { (view: DemoView, on: Bool) in view.on = on }\n      Events("onTone")\n    }'), "DemoModule"), { generated: ["hold"], constants: [], events: false, name: true, handWritten: [] });
-  assert.deepEqual(swiftRegistrations(module('    Name(Self.moduleName)\n    Self.holdFunction\n    AsyncFunction("extra") { () in }'), "DemoModule").handWritten, ["AsyncFunction"]);
-  assert.deepEqual(swiftRegistrations(module('    Name(Self.moduleName)\n    Events("tone")\n    Self.holdFunction'), "DemoModule").handWritten, ["Events"]);
-  assert.deepEqual(swiftRegistrations(module('    Name("ArdiaDemo")\n    Self.holdFunction'), "DemoModule"), { generated: ["hold"], constants: [], events: false, name: false, handWritten: ["Name"] });
-  const assigned = swiftRegistrations(module('    Name(Self.moduleName)\n    let _ = Self.holdFunction\n    Function ("extra") { 1 }'), "DemoModule");
-  assert.deepEqual(assigned, { generated: [], constants: [], events: false, name: true, handWritten: ["Function", "let _ = Self.holdFunction"] });
-  const split = swiftRegistrations(module("    Name(Self.moduleName)\n    let _ =\n      Self.holdFunction"), "DemoModule");
-  assert.deepEqual(split.generated, []);
-  assert.deepEqual(split.handWritten, ["let _ =\n      Self.holdFunction"]);
-  for (const lead of ["let held:\n      AnyDefinition =", "_ = [", "print(", "return"]) {
-    const found = swiftRegistrations(module(`    Name(Self.moduleName)\n    ${lead}\n      Self.holdFunction${lead.endsWith("[") ? "]" : lead.endsWith("(") ? ")" : ""}`), "DemoModule");
-    assert.deepEqual(found.generated, [], lead);
-  }
-  const chained = swiftRegistrations(module("    Name(Self.moduleName)\n    Self.holdFunction\n      .runOnQueue(.main)\n    Self.peekFunction"), "DemoModule");
-  assert.deepEqual(chained.generated, ["peek"]);
-  assert.deepEqual(swiftRegistrations(module("    Name (Self.moduleName)\n    Self.holdFunction; Self.eventsDefinition\n    AsyncFunction\n      (\"late\") { () in }"), "DemoModule"), { generated: ["hold"], constants: [], events: true, name: true, handWritten: ["AsyncFunction"] });
-  assert.deepEqual(swiftRegistrations(module("    Name(Self.moduleName)\n    Name(Self.moduleName)\n    Self.holdFunction"), "DemoModule").handWritten, ["Name"]);
-  const instance = swiftRegistrations(module("    Name(Self.moduleName)\n    claimFunction\n    self.watchFunction\n    Self.apiVersionConstant\n    let _ = claimFunction\n    _ = self.coreConstant"), "DemoModule");
-  assert.deepEqual(instance.generated, ["claim", "watch"]);
-  assert.deepEqual(instance.constants, ["apiVersion"]);
-  assert.deepEqual(instance.handWritten, ["_ = self.coreConstant"]);
-});
-
 test("the typing scan reads the TypeScript syntax tree: it refuses a wrapper typed any, a hand-typed literal, and any cast past the generated type however it's wrapped or spread", () => {
   const modules = { ArdiaDemo: { native: "DemoNative" } };
   const problems = (source) => nativeModuleTypingProblems(source, "demo", modules).problems.length;
@@ -989,11 +780,3 @@ test("the typing scan follows a block-bodied wrapper, a function declaration or 
   assert.equal(problems(twice).length, 2);
 });
 
-test("the Mac registration scan takes Self and its generated member split across lines, and still refuses one that is assigned or discarded", () => {
-  const module = (definition) => `public class DemoModule: Module, DemoNative {\n  public func definition() -> ModuleDefinition {\n${definition}\n  }\n}\n`;
-  assert.deepEqual(swiftRegistrations(module("    Name(\n      Self\n        .moduleName\n    )\n    Self\n      .holdFunction\n    Self\n      .eventsDefinition"), "DemoModule"), { generated: ["hold"], constants: [], events: true, name: true, handWritten: [] });
-  const discarded = swiftRegistrations(module("    Name(Self.moduleName)\n    let _ =\n      Self\n      .holdFunction\n    _ = Self\n      .eventsDefinition"), "DemoModule");
-  assert.deepEqual(discarded.generated, []);
-  assert.equal(discarded.events, false);
-  assert.equal(discarded.handWritten.length, 2);
-});

@@ -94,15 +94,13 @@ class ExtensionSync : public ProfileState,
   void Intent(const std::string& id, const std::string& kind);
   void SettleSoon(const std::string& id);
   void Settle(const std::string& id);
-  void GrantApproved(const extensions::Extension* extension);
   base::DictValue Cancel(const std::string& id);
   void PresetPrefs(const std::string& id, const base::DictValue& record);
-  base::DictValue Install(const std::string& id,
-                          const base::DictValue& record,
-                          const base::DictValue* approval);
+  base::DictValue Install(const std::string& id, const base::DictValue& record);
   base::DictValue Reconcile(const extensions::Extension* extension,
                             const base::DictValue& record,
-                            const base::DictValue* approval_dict);
+                            bool no_enable_on,
+                            bool no_enable_inc);
 
   std::set<std::string> settling_;
   std::map<std::string, std::string> intents_;

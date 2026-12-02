@@ -17,6 +17,13 @@
 #include "extensions/browser/install/crx_install_error.h"
 #include "extensions/browser/install_prompt_data.h"
 #include "ardia/core/ac_browser.h"
+#import "ardia/core/ardiacore_api_internal.h"
+
+@protocol ACDroppedExtensionHost <NSObject>
+- (void)engine:(ArdiaCoreEngine*)engine
+    extensionFilesDropped:(NSArray<NSString*>*)paths
+                      tab:(ArdiaCoreTab*)tab;
+@end
 
 namespace ardiacore {
 
@@ -36,11 +43,60 @@ std::vector<base::FilePath> ExtensionFiles(const content::DropData& drop) {
 void Installed(base::WeakPtr<content::WebContents> contents,
                const std::optional<extensions::CrxInstallError>& error) {
   if (!error ||
-      error->detail() == extensions::CrxInstallErrorDetail::USER_CANCELED ||
-      error->detail() == extensions::CrxInstallErrorDetail::USER_ABORTED) {
+      (error->type() == extensions::CrxInstallErrorType::OTHER &&
+       (error->detail() == extensions::CrxInstallErrorDetail::USER_CANCELED ||
+        error->detail() == extensions::CrxInstallErrorDetail::USER_ABORTED))) {
     return;
   }
   HostExtensionInstallFailed(contents.get(), error->message());
+}
+
+bool HostInstallsDroppedFiles(content::WebContents* contents,
+                              const std::vector<base::FilePath>& files) {
+  id<ACDroppedExtensionHost> host = (id<ACDroppedExtensionHost>)g_delegate;
+  if (![host respondsToSelector:@selector(engine:extensionFilesDropped:tab:)]) {
+    return false;
+  }
+  constexpr size_t kMaxFiles = 16;
+  constexpr size_t kMaxPathBytes = 128 * 1024;
+  if (files.size() > kMaxFiles) {
+    return true;
+  }
+  size_t bytes = 0;
+  NSMutableArray<NSString*>* paths =
+      [NSMutableArray arrayWithCapacity:files.size()];
+  for (const base::FilePath& file : files) {
+    bytes += file.value().size();
+    NSString* path = NS(file.value());
+    if (bytes > kMaxPathBytes || !path) {
+      return true;
+    }
+    [paths addObject:path];
+  }
+  [host engine:g_engine
+      extensionFilesDropped:paths
+                        tab:TabBridge::GetOrCreate(contents)->tab()];
+  return true;
+}
+
+void InstallInEngine(content::WebContents* contents,
+                     Profile* profile,
+                     const std::vector<base::FilePath>& files) {
+  for (const base::FilePath& file : files) {
+    scoped_refptr<extensions::CrxInstaller> installer =
+        extensions::CrxInstaller::Create(
+            profile, std::make_unique<ExtensionInstallPrompt>(
+                         contents,
+                         std::make_unique<extensions::InstallPromptData>(
+                             extensions::InstallPromptData::UNSET_PROMPT_TYPE)));
+    installer->set_error_on_unsupported_requirements(true);
+    installer->set_off_store_install_allow_reason(
+        extensions::CrxInstaller::OffStoreInstallAllowedFromSettingsPage);
+    installer->set_install_immediately(true);
+    installer->AddInstallerCallback(
+        base::BindOnce(&Installed, contents->GetWeakPtr()));
+    installer->InstallCrx(file);
+  }
 }
 
 }
@@ -57,20 +113,8 @@ bool InstallDroppedExtensions(content::WebContents* contents,
           ->BlocklistedByDefault()) {
     return false;
   }
-  for (const base::FilePath& file : files) {
-    scoped_refptr<extensions::CrxInstaller> installer =
-        extensions::CrxInstaller::Create(
-            profile, std::make_unique<ExtensionInstallPrompt>(
-                         contents,
-                         std::make_unique<extensions::InstallPromptData>(
-                             extensions::InstallPromptData::UNSET_PROMPT_TYPE)));
-    installer->set_error_on_unsupported_requirements(true);
-    installer->set_off_store_install_allow_reason(
-        extensions::CrxInstaller::OffStoreInstallAllowedFromSettingsPage);
-    installer->set_install_immediately(true);
-    installer->AddInstallerCallback(
-        base::BindOnce(&Installed, contents->GetWeakPtr()));
-    installer->InstallCrx(file);
+  if (!HostInstallsDroppedFiles(contents, files)) {
+    InstallInEngine(contents, profile, files);
   }
   return true;
 }

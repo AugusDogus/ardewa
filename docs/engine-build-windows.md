@@ -321,6 +321,7 @@ a Windows build needs.
 | `chromium-drag-start-event-id.patch` | applies | OS-neutral | Shared; nothing more |
 | `chromium-devtools-control-token.patch` | applies | OS-neutral | Shared; nothing more |
 | `chromium-capture-wake-lock-awake-only.patch` | applies | OS-neutral | Shared; nothing more |
+| `chromium-fullscreen-ignores-own-capture.patch` | applies | OS-neutral | Shared; nothing more |
 | `chromium-devtools-find-detach-keeps-selection.patch` | applies | OS-neutral | Shared; nothing more |
 | `chromium-extension-install-prompt-hook.patch` | applies | OS-neutral | Shared; for ArdiaCore's windows and hooks, inert until a Windows ArdiaCore uses them |
 | `chromium-webstore-direct.patch` | applies | OS-neutral | Shared; nothing more |
@@ -362,12 +363,15 @@ a Windows build needs.
 | `chromium-keep-old-frame-on-swap.patch` | applies | Mac only | Counterpart if the Windows host shows the same blank frame on a tab swap |
 | `chromium-freeze-spares-live-connections.patch` | applies | OS-neutral | Shared; nothing more |
 | `chromium-embedder-discard-veto.patch` | **skipped** (`series-win`) | OS-neutral | Only the Mac layer registers its veto (`ac_discard_veto.mm`), so on Windows it would change the key and do nothing; Windows already keeps pages through `chromium-win-discard-asks-the-host.patch` (`g_ardia_keeps_page`). Folding the two seams into one is a follow-up |
+| `chromium-mac-discard-keeps-pagehide.patch` | **skipped** (`series-win`) | OS-neutral | The Mac engine lets pagehide run before non-urgent renderer shutdown |
 | `chromium-profile-acquired-hook.patch` | **skipped** (`series-win`) | OS-neutral | Only the Mac layer sets its hook (`InstallChromeHooks`, for the GPUI app, which shares its profile with the React Native app); on Windows it would do nothing but move the engine key |
+| `chromium-page-window-drag-listeners.patch` | **skipped** (`series-win`) | OS-neutral | The macOS GPUI shell uses this Blink listener check to classify blank page-header presses |
 | `chromium-session-ending-hook.patch` | **skipped** (`series-win`) | OS-neutral | Only the Mac layer sets its hook (`InstallChromeHooks`), so the GPUI app drains its writers when SIGTERM ends the session; on Windows it would do nothing but move the engine key |
 | `chromium-mac-async-root-frame-sink-teardown.patch` | **skipped** (`series-win`) | Mac only | Its change in `viz_process_transport_factory.cc` is inside `#elif BUILDFLAG(IS_MAC)`, so on Windows it would only move the engine key; Windows keeps its own DirectComposition rule for the same wait |
 | `chromium-mac-soft-navigation-time-origin.patch` | **skipped** (`series-win`) | Mac only | Its change in `soft_navigation_heuristics.cc` is an `#if BUILDFLAG(IS_FUCHSIA) \|\| BUILDFLAG(IS_MAC)` early return, so on Windows it would only move the engine key; a Windows renderer still has Chromium's `CHECK_GT` until the Chromium we build has upstream's fix |
 | `chromium-temporary-tab-restore-hook.patch` | applies | OS-neutral | Shared; for ArdiaCore's windows and hooks, inert until a Windows ArdiaCore uses them |
 | `chromium-hosted-browsers-no-session-service.patch` | applies | OS-neutral | Shared; for ArdiaCore's windows and hooks, inert until a Windows ArdiaCore uses them |
+| `chromium-favicon-peek-without-recovery.patch` | applies | OS-neutral | Shared; the shared layer's `ac_favicons.cc` (compiled on Windows) calls the function it adds |
 | `chromium-auto-pip-global-switch.patch` | applies | OS-neutral | Shared; nothing more |
 | `chromium-media-session-main-frame-handler.patch` | applies | OS-neutral | Shared; nothing more |
 | `chromium-pip-user-agent-ignores-page-opt-out.patch` | applies | OS-neutral | Shared; nothing more |
@@ -380,6 +384,8 @@ a Windows build needs.
 | `chromium-apple-passwords-host-skipped.patch` | applies | OS-neutral | None: `launch_context_posix.cc` isn't built on Windows |
 | `chromium-extension-tab-move-closing-window.patch` | applies | OS-neutral | Shared; nothing more |
 | `chromium-enterprise-context-info.patch` | applies | OS-neutral | Shared; `getContextInfo` answers with the device's context in a build without cloud content analysis, which Windows is too (`enterprise_cloud_content_analysis` defaults to false in its tree), so Endpoint Verification gets an answer there as well. Applies strictly to the Windows tree's copy of the file (checked 2026-11-16) |
+| `chromium-password-store-conditional-writes.patch` | applies | OS-neutral | Shared; `chromium-win-strict-login-list.patch` lands after it in two of the same files, at an offset |
+| `chromium-mac-passkey-configured-cached.patch` | **skipped** (`series-win`) | Mac only | Its only change is in `chrome_authenticator_request_delegate_mac.mm`, which Windows doesn't build |
 | `chromium-ardia-layer.patch` | applies | OS-neutral | It links `chrome/browser/ardia` into the Mac framework only; Windows needs the same link once the `ac_*` layer builds there |
 
 The current plan (`series_win.py`) selects the 94 shared lines a Windows tree takes (untagged and `mac`), skips 8 of
@@ -404,9 +410,12 @@ fails when a line has no row here, a row's Line doesn't match it, a Removable wh
 | `chromium-pref-hash-new-mac-waits-for-safe-storage.patch` | skip | It changes `pref_hash_filter.{h,cc}`, which Windows builds, but the drop it fixes is the Mac's: a migrated Mac keeps its Safe Storage key in the login keychain, and Windows' DPAPI key doesn't move to another PC, so on Windows nothing set aside would verify and the patch would only move the engine key | When Windows profiles carry a key that moves between PCs |
 | `chromium-extension-state-mirror-hooks.patch` | skip | Its hooks feed the WebKit replica of each extension, which is Mac only; BUILD.gn's `if (!is_win)` list keeps the replica's engine calls out of the Windows engine | With the Mac patch |
 | `chromium-embedder-discard-veto.patch` | skip | Its callback seam in `DiscardEligibilityPolicy` is registered only by the Mac layer (`ac_discard_veto.mm`), so on Windows it would do nothing but move the engine key; Windows keeps pages through `chromium-win-discard-asks-the-host.patch` (`g_ardia_keeps_page`) | When Windows takes the Mac's discard veto in place of its own hook (#3860) |
+| `chromium-mac-discard-keeps-pagehide.patch` | skip | The Mac discard change preserves pagehide before non-urgent renderer shutdown. | When Windows adopts the same discard policy |
 | `chromium-profile-acquired-hook.patch` | skip | Its `g_ardia_profile_acquired` call in `ChromeMainDelegate::PostEarlyInitialization` is set only by the Mac layer, where the GPUI app snapshots and opens the profile it shares with the React Native app once its engine holds it; Windows has no second app sharing a profile, so the patch would do nothing but move the engine key | When a Windows embedder needs to act the moment it holds a profile |
+| `chromium-page-window-drag-listeners.patch` | skip | The macOS GPUI shell uses this Blink listener check to classify blank page-header presses | When the Mac patch is removed |
 | `chromium-session-ending-hook.patch` | skip | Its `g_ardia_session_ending` call at the top of `BrowserProcessImpl::EndSession()` is set only by the Mac layer, for the GPUI app's drain when the session ends; Windows has no such app, so the patch would do nothing but move the engine key | When a Windows embedder needs to finish writes when the session ends |
 | `chromium-mac-async-root-frame-sink-teardown.patch` | skip | Its only change, the root frame sink's `maybe_wait_on_destruction` (#3688), is compiled for macOS alone, so taking it would move the Windows engine key and change nothing | With the Mac patch |
+| `chromium-mac-passkey-configured-cached.patch` | skip | Its only change is in `chrome_authenticator_request_delegate_mac.mm`, which Windows doesn't build, so it would only move the engine key | With the Mac patch |
 | `chromium-mac-soft-navigation-time-origin.patch` | skip | Its only change widens `soft_navigation_heuristics.cc`'s `#if BUILDFLAG(IS_FUCHSIA)` to the Mac (#4318), so on Windows it would only move the engine key | With the Mac patch |
 | `chromium-extension-renderer-relaunch.patch` | skip | Its only change is an `#elif BUILDFLAG(IS_MAC)` branch in `RendererStartupHelper::OnRenderProcessLaunched`, so on Windows it would do nothing but move the engine key; Windows keeps Chromium's CHECK there | With the Mac patch, or when Windows needs the same restart-race handling (a Windows-only patch or a shared line then) |
 | `chromium-linux-action-popup-hook.patch` | take | `g_ardia_open_action_popup`, a null hook in `extension_action_api.cc` the desktop host sets to open an extension popup in its shell; inert until then | When `series.py` reads platform sets and its line in `engine/patches/series` becomes `linux,win` |

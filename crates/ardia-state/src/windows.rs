@@ -67,7 +67,7 @@ pub enum Popover {
     Downloads,
     Extensions,
     Share,
-    Cast,
+    Cast(TabId, i32),
     History,
     BlockedPopups,
     Prompt { index: usize },

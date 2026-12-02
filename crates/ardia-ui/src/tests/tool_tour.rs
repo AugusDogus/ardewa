@@ -284,7 +284,7 @@ fn to_last_stop(browser: &Browser, cx: &mut TestAppContext) {
     new_tab_page(browser, cx);
     let stops = take_tour(browser, cx);
     for _ in 1..stops.len() {
-        browser.click(cx, "tour-next");
+        cx.update(|cx| tour::step(1, cx));
         browser.redraw(cx);
     }
     assert_eq!(shown(cx).map(|s| s.index), Some(stops.len() - 1));

@@ -45,8 +45,7 @@ deployed with the new entry by the time the update reaches people.
 Ardia is one app with two Sparkle channels. A stable item in the appcast has no channel; a nightly item carries
 `<sparkle:channel>nightly</sparkle:channel>` (`generate_appcast --channel nightly`). Sparkle skips items on a channel the
 app doesn't allow, and allows none by default, so every shipped build (all on Sparkle 2.9.6, which has channels) and
-every copy on Stable sees only stable items. A copy on Nightly allows `nightly` (`allowedChannels(for:)` in
-`packages/shell/ios/AppUpdater.swift`) and so gets the newest of both.
+every copy on Stable sees only stable items. A copy on Nightly allows `nightly` (`crates/ardia-app/src/updater.rs`) and so gets the newest of both.
 
 - **Which channel a copy is on.** Settings › General › "Update channel" (Stable / Nightly), kept in the defaults key
   `ACUpdateChannel`. Until the user picks, it's the channel of the build that first ran: the `ACUpdateChannel` key in
@@ -78,7 +77,7 @@ every copy on Stable sees only stable items. A copy on Nightly allows `nightly` 
   every nightly's own item.
 - **Switching.** Leaving Nightly drops a nightly Sparkle holds (staged for install on quit, downloading, or shown in
   its window) through Sparkle itself: the app answers Skip, and Sparkle's installer cancels and clears its own folder
-  (`ChannelSwitch` in `packages/shell/ios/UpdaterCore`, tested by `swift test` in `packages/shell`). Ardia never moves
+  (`crates/ardia-app/src/updater.rs`). Ardia never moves
   or deletes anything in Sparkle's folder or its cache. Quit waits for the drop, also while a switch is still in flight
   with Sparkle busy, and for a staged entry it can't read, which it asks Sparkle to resume so a live installer still
   gets the Skip; whatever happens, quit goes by 8 s. A copy nothing drops in time (a leftover with no installer, or
@@ -155,7 +154,7 @@ stays up. That's GPL-3.0 §6(d) for the GPL parts (uBlock Origin today), and it'
   appcast.sh stop without it and never read the login keychain, where a lookup puts a password prompt on the screen
   (`scripts/release/sparkle-key.test.mjs` fails on any script that runs `generate_keys` or `sign_update`, or
   `generate_appcast` without `--ed-key-file`; test scripts sign with a throwaway key from a temp file). Its public half
-  is `SUPublicEDKey` in `apps/browser/macos/Ardia-macOS/Info.plist`. Every update must be signed with it, so keep a
+  is `SUPublicEDKey` in `crates/ardia-app/resources/release/Info.plist`. Every update must be signed with it, so keep a
   backup of the file.
 - For notarization, an App Store Connect API key (Team Keys, Developer role). Keep `AuthKey_<id>.p8`
   outside the repo (e.g. `~/.private_keys/`, mode 600) and point `scripts/.notary.env` (untracked) at it:
@@ -166,16 +165,15 @@ stays up. That's GPL-3.0 §6(d) for the GPL parts (uBlock Origin today), and it'
   app-specific password). Without either, release.sh stops before building unless `ALLOW_UNNOTARIZED=1` is set; then
   it builds and signs, but the release is unnotarized and Gatekeeper blocks the first launch.
 - The engine: ArdiaCore's `Chromium Framework.framework` built in `~/chromium-build` (`scripts/agent/engine-build`;
-  `docs/engine-build.md`), and `pod install` in `apps/browser/macos`. A framework built elsewhere goes in through
+  `docs/engine-build.md`), or the published prebuilt engine for the tree's key. A framework built elsewhere goes in through
   `ARDIACORE_FRAMEWORK`. That skips the tree checks and ships no engine archive, unless `ARDIACORE_FRAMEWORK_ENGINE`
   names the macOS engine key it was built from (`engine/engine-key.sh --platform macos`: one hash of what the macOS engine is built from, `engine/` but for Linux's lines of the series and the offline game it packs, checked against HEAD). Then the
   release packs that engine, and its source when it's Helium, as a build from the tree would.
 
 ## Cutting a release
 
-1. Bump `MARKETING_VERSION` (the version) and `CURRENT_PROJECT_VERSION` (the build number, which Sparkle
-   compares: it must go up every release) in both configurations of the `Ardia-macOS` target in
-   `apps/browser/macos/Ardia.xcodeproj`. The helpers and the Dock tile plug-in take the same values.
+1. Bump `ARDIA_VERSION` (the version) and `ARDIA_BUILD` (the build number, which Sparkle compares: it must go up
+   every release) in `version.env`. Linux, Windows, the phone and the Mac app all release from that version.
 2. Write `docs/release-notes/<version>.md` from `git log v<previous>..HEAD` (`docs/release-notes/README.md`)
    and check it on the site: `pnpm -C apps/site build && pnpm -C apps/site preview`, then
    `http://localhost:4321/release-notes#<version>`.
@@ -183,9 +181,9 @@ stays up. That's GPL-3.0 §6(d) for the GPL parts (uBlock Origin today), and it'
    below), which runs the rest. Or run it here: `scripts/release.sh <version>` (a `-nightly.<n>`
    version is a nightly). It starts with `scripts/release/preflight.mjs <version>` (about a second, one request for the
    published appcast, which release.sh then builds the new feed on): it stops if the version fits no channel, the notes
-   file is missing, empty or lacks its `date` and `headline`, `MARKETING_VERSION` or `CURRENT_PROJECT_VERSION` has more
-   than one value across the project's configurations or the version isn't `<version>`, `Info.plist` doesn't take
-   `$(MARKETING_VERSION)` and `$(CURRENT_PROJECT_VERSION)`, the Arch `pkgver` that `update-pkgbuild.sh` derives isn't
+   file is missing, empty or lacks its `date` and `headline`, `version.env` sets `ARDIA_VERSION`, `ARDIA_BUILD` or `ARDIA_MIN_MACOS` other than
+   exactly once or the version isn't `<version>`, the GPUI app's `Info.plist` template doesn't take `@VERSION@` and
+   `@BUILD@`, the Arch `pkgver` that `update-pkgbuild.sh` derives isn't
    right or the committed `.SRCINFO` drifted, the feed can't be read or is empty (only `APPCAST_BASE=none`, or a 404
    with `RELEASE_FEED_MAY_BE_MISSING=1`, means there's no feed yet), the version is already in it, a stable isn't above the latest
    stable in it (`publish.sh` would refuse it), or the build number isn't above every other build in it, stable or
@@ -194,15 +192,12 @@ stays up. That's GPL-3.0 §6(d) for the GPL parts (uBlock Origin today), and it'
    minimum macOS from the values it checked. Then it stops if the tree under `apps/browser`, `plugins`, `packages`, `engine` or `scripts/dmg` has uncommitted changes, or if the engine
    framework is older than the tree's ArdiaCore sources or the Chromium tree differs from `engine/ardiacore`
    (`apply.sh --check`), or (outside `--rc`) if `prebuilt-engines.tsv` lists no
-   published engine for HEAD's `engine/` tree. Then it runs the stages in `scripts/release/` (`archive.sh`,
+   published engine for HEAD's `engine/` tree. Then it runs the stages in `scripts/release/` (`gpui-archive.sh`,
    `export-sign.sh`, `verify.sh`, `launch-check.sh`, `notarize.sh`, `package.sh`, `notes.sh`, `appcast.sh`; each
    prints its usage and runs alone). It writes `dist/<version>/`:
-   - archives the Release configuration of `apps/browser/macos` for arm64, staging the engine into its own derived
-     data so a development build restaging can't change it mid-build, and exports it with Developer ID. Here the export is Xcode's
-     (`-allowProvisioningUpdates`, which needs Xcode signed in to the team); with `RELEASE_PROVISIONING_PROFILE` set (CI)
-     the archive is signed ad hoc (`AdHoc.xcconfig`) and `scripts/lib/export-developer-id.sh` does the export: it embeds
-     that profile and re-signs inside out with Developer ID, the same identifiers, entitlements, flags and designated
-     requirements Xcode's export gives (`xcodebuild -exportArchive` refuses an Xcode-managed profile with manual signing),
+   - builds the GPUI app with `scripts/release/gpui-archive.sh` (below) and exports it with Developer ID through
+     `RELEASE_PROVISIONING_PROFILE`: `scripts/lib/export-developer-id.sh` embeds that profile and re-signs inside out
+     with Developer ID, the entitlements in `crates/ardia-app/resources/release/`,
    - leaves out what Ardia never loads (`packages/ardiacore/scripts/prune-bundle.sh`, after `strip-engine.sh`): Chrome's
      locales other than the ones the app declares (Chrome takes its locale from the app bundle's localizations, so
      `Info.plist`'s `CFBundleLocalizations` lists Chromium's 55 desktop locales, and the script stops when one has no
@@ -321,7 +316,7 @@ The first stable release after that creates `ardia-bin` on the AUR. To create it
 `scripts/linux/arch/publish-aur.sh <the latest stable> --package <its tarball>` with `AUR_SSH_KEY_FILE` set to the key.
 
 The script refuses what `release.sh` refuses: a missing notes file or one whose frontmatter doesn't read, a
-`MARKETING_VERSION` other than `<version>`, and uncommitted changes (here under `apps/browser`, `apps/desktop`,
+`version.env`'s `ARDIA_VERSION` other than `<version>`, and uncommitted changes (here under `apps/browser`, `apps/desktop`,
 `plugins`, `packages`, `engine` or `scripts/linux`). It uses the exact Linux engine for HEAD's Linux engine key
 (`engine/engine-key.sh --platform linux`), published in ardia-browser/ardia. Without one the `linux` job fails and the macOS release
 ships alone; build the engine, then run `scripts/linux/release.sh <version>` on a Linux machine at the release commit
@@ -543,7 +538,7 @@ id, executable, Developer ID team, designated requirement, feed and key), so Spa
 macOS keeps its permissions, keychain items and passkeys.
 
 Nothing is migrated. A release build without `ARDIA_DATA_DIR` opens the CEF build's data where it is
-(`InstalledDataDirectory` in `packages/ardiacore/ios/ArdiaProfiles.mm`): Chrome's user data dir
+(the React Native app's `InstalledDataDirectory`; the GPUI app keeps the same folder): Chrome's user data dir
 `~/Library/Application Support/com.ardia.browser/Chromium` (profiles `Default` and `Profile <id>`), with the app's
 own documents (session, settings) in the folder above. Both engines are Chromium 154.0.8037.58, so every store keeps its
 format, and both read the same "Ardia Safe Storage" keychain item, which trusts the app by its designated
@@ -589,36 +584,32 @@ good (`infra/site/hexclave.deploy.ts`).
 
 ## The GPUI app as the nightly
 
-The GPUI rewrite (`crates/ardia-app`, built by the port's `scripts/build-gpui-macos.sh`) ships as the Mac nightly; the
-stable channel stays on the React Native app until the owner moves it, and Linux and Windows don't change. To macOS
-and Sparkle it is the same app: `com.ardia.browser`, executable `Ardia`, the same Developer ID team, designated
-requirement, provisioning profile, entitlements, feed and EdDSA key, and a higher build number. So Sparkle updates
-a React Native copy on the nightly channel in place, and macOS keeps its permissions, keychain items and passkeys.
+The Mac app is the GPUI app (`crates/ardia-app`, built by `scripts/build-gpui-macos.sh`). It ships as nightlies only
+until a GPUI perf gate exists and the owner moves stable to it: `release.sh` refuses a stable. To macOS and Sparkle it
+is the same app the React Native releases were: `com.ardia.browser`, executable `Ardia`, the same Developer ID team,
+designated requirement, provisioning profile, entitlements, feed and EdDSA key, and a higher build number. So Sparkle
+updates a React Native copy in place, and macOS keeps its permissions, keychain items and passkeys.
 
-**Cutting one.** Dispatch the Release workflow with `mac_app: gpui` and, while `crates/ardia-app` isn't on the release
-commit, `gpui_ref` set to the port's full 40-character commit SHA. The preflight refuses anything else, a SHA with a
-failed or unfinished check, and one whose `GPUI crates` check (the port's `gpui.yml`: format, clippy with
-`-D warnings` and the tests of the GPUI crates, then a bundle without Chromium, on a Blacksmith Mac) didn't pass;
-skipped and neutral checks don't count. So the dry run and the release build the same reviewed, tested code. The port
-gets that check from its draft pull request into main. The version is an ordinary
-nightly (`<next stable>-nightly.<n>`, notes, `MARKETING_VERSION` and the build number bumped as usual): `release.sh`
-refuses `--app gpui` for a stable. Locally it is `GPUI_TREE=<port checkout> scripts/release.sh <version> --app gpui`
-with `RELEASE_PROVISIONING_PROFILE` set (the GPUI app has no Xcode archive, so it is always exported through the
-profile).
+**Cutting one.** Dispatch the Release workflow with the version (an ordinary nightly, `<next stable>-nightly.<n>`, with
+its notes and `version.env` bumped) and `dry_run`. `gpui_ref` defaults to the dispatched commit. The preflight
+requires a successful full GPUI run from a push to main or a release tag, with all crate tests, Clippy, formatting,
+the schema, the bundle and platform harnesses. A failed or unfinished check on the commit blocks the release.
+Use the same tested commit for the dry run and release. Locally, run `scripts/release.sh <version>` with
+`RELEASE_PROVISIONING_PROFILE` set.
 
 **What changes in the pipeline.** Only the build phase: `scripts/release/gpui-archive.sh` builds the port with
 `build-gpui-macos.sh --release` against the prebuilt engine of the *port's* engine key (with `ARDIA_RELEASE_VERSION`
 set, so `--version`, diagnostics and plugin compatibility report the release version), and lays the result out as
-the `Ardia.xcarchive` the React Native build makes. It renames the executable to `Ardia` and the plugin host to
+an `Ardia.xcarchive`, the layout the sign phase takes. It renames the executable to `Ardia` and the plugin host to
 `ArdiaPluginHost`, adds Sparkle 2.9.6 (pinned SHA-256), stamps the version, build, channel, `ArdiaMacApp=gpui` and
 `ArdiaGpuiCommit`, and copies the update and app keys (`SUFeedURL`, `SUPublicEDKey`, the `SU*` defaults,
-`ACReleaseNotesURL`, the feedback keys, the calendar usage string, `CFBundleLocalizations`) from the React Native
-`Info.plist`, so the two can't drift. It writes `dSYMs/Ardia.app.dSYM` (cargo's packed debug info, renamed) and
+`ACReleaseNotesURL`, the feedback keys, the calendar usage string, `CFBundleLocalizations`) from
+`crates/ardia-app/resources/release/Info.plist`. It writes `dSYMs/Ardia.app.dSYM` (cargo's packed debug info, renamed) and
 checks its UUID against the executable. It refuses:
 
 - a port whose compiled-in `official-plugins.json` isn't this release's pin;
-- entitlements the React Native app isn't signed with (the main executable has no `allow-jit`; the renderer and GPU
-  helpers carry their own);
+- entitlements the release isn't signed with (`crates/ardia-app/resources/release/Ardia.entitlements`; the main
+  executable has no `allow-jit`; the renderer and GPU helpers carry their own);
 - a bundler without the flags it uses;
 - an engine whose Chromium version isn't the port's `env.sh`.
 
@@ -713,7 +704,8 @@ until a stable with a higher build ships (the next stable does: the build number
 back, from the least to the most work:
 
 1. **For everyone (the kill switch).** Release the React Native app again as the next nightly
-   (`<next stable>-nightly.<n+1>`, `mac_app: react-native`): its higher build is offered to every GPUI nightly user,
+   (`<next stable>-nightly.<n+1>`) from a branch off the `mac-rn-final` tag, the last commit that has it, with
+   `version.env`'s build number above the GPUI nightly's: its higher build is offered to every GPUI nightly user,
    and it opens the same folder. `gpui-smoke` checks that way back before it publishes. Use it for a bug that reaches
    people's data.
 2. **For one person.** Quit Ardia, download a React Native release whose Chromium isn't older than the GPUI nightly's

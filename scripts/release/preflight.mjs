@@ -13,9 +13,9 @@ const USAGE = `usage: scripts/release/preflight.mjs <version> [--mode release|dr
 Checks in a few seconds what would stop the release of <version> later, with one
 network request (the published appcast):
   the version fits a channel; docs/release-notes/<version>.md exists, has a body
-  and its frontmatter reads; MARKETING_VERSION, CURRENT_PROJECT_VERSION and
-  MACOSX_DEPLOYMENT_TARGET each have exactly one value in the macOS project and
-  MARKETING_VERSION is <version>; Info.plist takes both from the build settings;
+  and its frontmatter reads; ARDIA_VERSION, ARDIA_BUILD and ARDIA_MIN_MACOS each
+  have exactly one value in version.env and ARDIA_VERSION is <version>; the GPUI
+  app's Info.plist template takes both from the build;
   the Arch package update-pkgbuild.sh writes for <version> has the right pkgver
   and tarball, and the committed .SRCINFO matches its PKGBUILD; the build number
   is above every build in the feed, stable and nightly.
@@ -25,7 +25,7 @@ network request (the published appcast):
                      still the newest build (publish.sh --dry-run takes that one; it
                      refuses a stable that isn't above the latest stable)
   --mode candidate   release.sh --rc: the version already being released only warns,
-                     the notes may be missing and MARKETING_VERSION may differ (the
+                     the notes may be missing and ARDIA_VERSION may differ (the
                      candidate then takes the next build number)
   --feed             the published appcast: a URL, a file or none (default
                      $APPCAST_BASE, else the latest release's appcast.xml)
@@ -57,10 +57,10 @@ export function compareVersions(a, b) {
   return 0;
 }
 
-export function pbxSettings(text, name) {
+export function versionSettings(text, name) {
   const values = [];
-  const pattern = new RegExp(`^\\s*${name} = "?([^";]*)"?;\\s*$`, "gm");
-  for (const match of text.matchAll(pattern)) values.push(match[1]);
+  const pattern = new RegExp(`^${name}=(.*)$`, "gm");
+  for (const match of text.matchAll(pattern)) values.push(match[1].trim());
   return { count: values.length, distinct: [...new Set(values)] };
 }
 
@@ -209,44 +209,42 @@ export async function preflight({ version, mode = "release", feed, feedOut, valu
     }
   }
 
-  const pbxPath = join(root, "apps/browser/macos/Ardia.xcodeproj/project.pbxproj");
-  const pbx = readFileSync(pbxPath, "utf8");
-  const marketing = pbxSettings(pbx, "MARKETING_VERSION");
-  const build = pbxSettings(pbx, "CURRENT_PROJECT_VERSION");
-  const deployment = pbxSettings(pbx, "MACOSX_DEPLOYMENT_TARGET");
+  const versionPath = join(root, "version.env");
+  const versionText = existsSync(versionPath) ? readFileSync(versionPath, "utf8") : "";
+  const marketing = versionSettings(versionText, "ARDIA_VERSION");
+  const build = versionSettings(versionText, "ARDIA_BUILD");
+  const deployment = versionSettings(versionText, "ARDIA_MIN_MACOS");
   let releaseBuild = null;
   const single = (setting, name) => {
-    if (setting.count === 0) fail(`the macOS project sets no ${name}`);
-    else if (setting.distinct.length > 1) fail(`the macOS project's configurations disagree on ${name}: ${setting.distinct.join(", ")}`);
+    if (setting.count === 0) fail(`version.env sets no ${name}`);
+    else if (setting.count > 1) fail(`version.env sets ${name} ${setting.count} times: ${setting.distinct.join(", ")}`);
     else return setting.distinct[0];
     return null;
   };
-  const projectVersion = single(marketing, "MARKETING_VERSION");
-  const projectBuild = single(build, "CURRENT_PROJECT_VERSION");
-  const minMacos = single(deployment, "MACOSX_DEPLOYMENT_TARGET");
-  if (marketing.count && build.count && marketing.count !== build.count) {
-    fail(`the macOS project sets MARKETING_VERSION in ${marketing.count} configurations but CURRENT_PROJECT_VERSION in ${build.count}`);
-  }
-  if (minMacos !== null && !/^[1-9]\d*\.0$/.test(minMacos)) fail(`MACOSX_DEPLOYMENT_TARGET isn't one whole macOS version: ${minMacos}`);
-  if (projectBuild !== null && !/^[1-9]\d*$/.test(projectBuild)) fail(`CURRENT_PROJECT_VERSION is ${projectBuild}, not a whole number`);
+  const projectVersion = single(marketing, "ARDIA_VERSION");
+  const projectBuild = single(build, "ARDIA_BUILD");
+  const minMacos = single(deployment, "ARDIA_MIN_MACOS");
+  if (minMacos !== null && !/^[1-9]\d*\.0$/.test(minMacos)) fail(`ARDIA_MIN_MACOS isn't one whole macOS version: ${minMacos}`);
+  if (projectBuild !== null && !/^[1-9]\d*$/.test(projectBuild)) fail(`ARDIA_BUILD is ${projectBuild}, not a whole number`);
   if (projectVersion !== null && projectBuild !== null && /^[1-9]\d*$/.test(projectBuild)) {
     if (projectVersion === version) {
       releaseBuild = Number(projectBuild);
-      pass(`MARKETING_VERSION ${projectVersion}, CURRENT_PROJECT_VERSION ${projectBuild}, in all ${marketing.count} configurations`);
+      pass(`version.env: ARDIA_VERSION ${projectVersion}, ARDIA_BUILD ${projectBuild}`);
     } else if (mode === "candidate") {
       releaseBuild = Number(projectBuild) + 1;
-      note(`MARKETING_VERSION is ${projectVersion}: the candidate builds as ${version}, build ${releaseBuild}`);
+      note(`ARDIA_VERSION is ${projectVersion}: the candidate builds as ${version}, build ${releaseBuild}`);
     } else {
-      fail(`MARKETING_VERSION is ${projectVersion}: commit the bump to ${version} (and CURRENT_PROJECT_VERSION) first`);
+      fail(`ARDIA_VERSION is ${projectVersion}: commit the bump to ${version} (and ARDIA_BUILD) in version.env first`);
     }
   }
 
-  const plist = readFileSync(join(root, "apps/browser/macos/Ardia-macOS/Info.plist"), "utf8");
+  const plistPath = join(root, "crates/ardia-app/resources/Info.plist");
+  const plist = existsSync(plistPath) ? readFileSync(plistPath, "utf8") : "";
   const shortVersion = plistString(plist, "CFBundleShortVersionString");
   const bundleVersion = plistString(plist, "CFBundleVersion");
-  if (shortVersion !== "$(MARKETING_VERSION)") fail(`Info.plist's CFBundleShortVersionString is ${shortVersion}, not $(MARKETING_VERSION)`);
-  if (bundleVersion !== "$(CURRENT_PROJECT_VERSION)") fail(`Info.plist's CFBundleVersion is ${bundleVersion}, not $(CURRENT_PROJECT_VERSION)`);
-  if (shortVersion === "$(MARKETING_VERSION)" && bundleVersion === "$(CURRENT_PROJECT_VERSION)") pass("Info.plist takes its version and build from the build settings");
+  if (shortVersion !== "@VERSION@") fail(`the GPUI app's Info.plist has CFBundleShortVersionString ${shortVersion}, not @VERSION@`);
+  if (bundleVersion !== "@BUILD@") fail(`the GPUI app's Info.plist has CFBundleVersion ${bundleVersion}, not @BUILD@`);
+  if (shortVersion === "@VERSION@" && bundleVersion === "@BUILD@") pass("the GPUI app's Info.plist takes its version and build from the build");
 
   const arch = archFacts(root, version);
   const pkgver = version.replace("-nightly", "nightly");
@@ -279,7 +277,7 @@ export async function preflight({ version, mode = "release", feed, feedOut, valu
       if (facts.newestOther === null || releaseBuild > facts.newestOther) {
         pass(`build ${releaseBuild} is above every other build in the feed (${facts.items} items, newest other ${facts.newestOther ?? "none"})`);
       } else {
-        fail(`the build number (${releaseBuild}) must be above every build in the feed, nightly or stable (newest: ${facts.newestOther}): bump CURRENT_PROJECT_VERSION`);
+        fail(`the build number (${releaseBuild}) must be above every build in the feed, nightly or stable (newest: ${facts.newestOther}): bump ARDIA_BUILD in version.env`);
       }
       if (channel === "stable" && facts.latestStable && compareVersions(version, facts.latestStable) <= 0) {
         const message = `${version} isn't above the latest stable release in the feed (${facts.latestStable}): publish.sh refuses it, publishing it as latest would move every download and feed backward`;

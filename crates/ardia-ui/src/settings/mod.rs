@@ -1,5 +1,6 @@
 pub mod automations;
 pub mod data;
+pub mod destination;
 pub mod engines;
 pub mod extras;
 pub mod general_subpages;
@@ -22,6 +23,7 @@ const RESULTS_LIST: &str = "settings:results";
 use std::sync::Arc;
 
 use crate::scale::px;
+use ardia_state::ctrl_tab_keys::{SWITCHER_BACKWARD, SWITCHER_FORWARD};
 use ardia_state::shortcuts::{Key, Modifiers, Shortcut};
 use ardia_state::{Action, BrowserState, Interest, Topics};
 use ardia_theme::layout::lights;
@@ -86,6 +88,17 @@ fn bold() -> gpui::HighlightStyle {
 }
 const REVEAL_COMMAND: &str = "settings:reveal:";
 const FILTER_COMMAND: &str = "settings:shortcutFilter:";
+
+fn listed_shortcut(id: &str) -> Option<(&'static str, bool)> {
+    match id {
+        SWITCHER_FORWARD => Some((SWITCHER_FORWARD, true)),
+        SWITCHER_BACKWARD => Some((SWITCHER_BACKWARD, true)),
+        _ => ardia_state::commands::COMMANDS
+            .iter()
+            .find(|spec| spec.command.id() == id)
+            .map(|spec| (spec.command.id(), !spec.keys.is_empty())),
+    }
+}
 pub const SETTINGS_SIZE: [f32; 2] = [820.0, 640.0];
 pub const SETTINGS_MIN_SIZE: [f32; 2] = [720.0, 480.0];
 
@@ -136,59 +149,18 @@ pub fn shortcut_of(keystroke: &Keystroke) -> Option<Shortcut> {
     ))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RequestedPane(pub Pane);
-
-impl gpui::Global for RequestedPane {}
+pub use destination::{SettingsDestination, request};
 
 pub fn request_pane(pane: Pane, cx: &mut App) {
-    cx.set_global(RequestedPane(pane));
+    request(SettingsDestination::pane(pane), cx);
 }
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RequestedProfile(pub ardia_state::ProfileId);
-
-impl gpui::Global for RequestedProfile {}
 
 pub fn request_profile_settings(profile: ardia_state::ProfileId, cx: &mut App) {
-    cx.set_global(RequestedProfile(profile));
-    request_pane(Pane::Profiles, cx);
+    request(SettingsDestination::profile(profile), cx);
 }
-
-fn take_requested_profile(cx: &mut App) -> Option<ardia_state::ProfileId> {
-    let profile = cx
-        .try_global::<RequestedProfile>()
-        .map(|requested| requested.0.clone())?;
-    cx.remove_global::<RequestedProfile>();
-    Some(profile)
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RequestedDetail(pub String);
-
-impl gpui::Global for RequestedDetail {}
 
 pub fn request_plugin_page(name: &str, cx: &mut App) {
-    request_pane(Pane::Plugins, cx);
-    cx.set_global(RequestedDetail(
-        subpages::Detail::Plugin(name.to_owned()).key(),
-    ));
-}
-
-fn take_requested_detail(cx: &mut App) -> Option<subpages::Detail> {
-    let key = cx
-        .try_global::<RequestedDetail>()
-        .map(|requested| requested.0.clone())?;
-    cx.remove_global::<RequestedDetail>();
-    subpages::Detail::parse(&key)
-}
-
-fn take_requested(cx: &mut App) -> Option<Pane> {
-    let pane = cx
-        .try_global::<RequestedPane>()
-        .map(|requested| requested.0)?;
-    cx.remove_global::<RequestedPane>();
-    Some(pane)
+    request(SettingsDestination::plugin(name), cx);
 }
 
 pub struct SettingsWindowView {
@@ -206,6 +178,7 @@ pub struct SettingsWindowView {
     pub(crate) sync: sync_sheets::SyncUi,
     pub(crate) scale_menu: bool,
     pub(crate) system: rows::System,
+    app_icons: std::cell::OnceCell<Vec<crate::host::AppIconChoice>>,
     pub(crate) login: Option<crate::host::LoginItemState>,
     pub(crate) menu: Option<SharedString>,
     pub(crate) profile: Option<ardia_state::ProfileId>,
@@ -326,28 +299,13 @@ impl SettingsWindowView {
             cx.observe_global_in::<crate::look::SystemContrast>(window, |this, window, cx| {
                 this.sync(Topics::ALL, window, cx)
             }),
-            cx.observe_global::<RequestedPane>(|this, cx| {
-                if let Some(pane) = take_requested(cx) {
-                    this.drop_search(cx);
-                    this.go_to(pane, cx);
-                }
-                if let Some(profile) = take_requested_profile(cx) {
-                    ardia_telemetry::counts::count("settings_profile_menu_opens");
-                    this.profile = Some(profile);
-                    cx.notify();
-                }
-            }),
-            cx.observe_global_in::<RequestedDetail>(window, |this, window, cx| {
-                if let Some(detail) = take_requested_detail(cx) {
-                    subpages::open_detail(this, Some(detail), window, cx);
+            cx.observe_global_in::<SettingsDestination>(window, |this, window, cx| {
+                if let Some(destination) = destination::take_requested(cx) {
+                    this.arrive(destination, window, cx);
                 }
             }),
         ];
-        let requested = take_requested(cx);
-        let requested_profile = take_requested_profile(cx);
-        if requested_profile.is_some() {
-            ardia_telemetry::counts::count("settings_profile_menu_opens");
-        }
+        let requested = destination::take_requested(cx);
         let store = StoreLink::new(
             host.store(),
             Interest::Topics(
@@ -378,16 +336,17 @@ impl SettingsWindowView {
             focus: cx.focus_handle(),
             search,
             query: String::new(),
-            pane: requested.unwrap_or(Pane::General),
+            pane: requested.as_ref().map_or(Pane::General, |d| d.pane),
             sections: section_telemetry::SectionsSeen::new(section_telemetry::claim_open_asked()),
             recording: None,
             sync_status,
             sync: sync_sheets::SyncUi::default(),
             scale_menu: false,
             system: rows::System::default(),
+            app_icons: std::cell::OnceCell::new(),
             login: None,
             menu: None,
-            profile: requested_profile,
+            profile: requested.as_ref().and_then(|d| d.profile.clone()),
             selected_result: 0,
             shortcut_search,
             hovered_shortcut: None,
@@ -444,10 +403,81 @@ impl SettingsWindowView {
         view.refresh_system();
         sync_sheets::start(&mut view, cx);
         window.focus(&view.focus, cx);
-        if let Some(detail) = take_requested_detail(cx) {
-            subpages::open_detail(&mut view, Some(detail), window, cx);
+        if let Some(destination) = requested {
+            view.land(destination, window, cx);
         }
         view
+    }
+
+    fn arrive(
+        &mut self,
+        destination: SettingsDestination,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.stop_recording(cx);
+        self.drop_search(cx);
+        if self.automations.has_sheet() {
+            automations::close_sheet(self, cx);
+            window.focus(&self.focus, cx);
+        }
+        if self.rename_sheet.is_some() || self.site_sheet.is_some() || self.clean_up_sheet.is_some()
+        {
+            self.close_sheets(window, cx);
+        }
+        let current_profile = panes::selected_profile(self);
+        let profile_changed = match &destination.profile {
+            Some(profile) => current_profile.as_ref() != Some(profile),
+            None => false,
+        };
+        let place_changed = destination.pane != self.pane || destination.detail != self.sub.detail;
+        if place_changed || profile_changed {
+            if destination.pane == Pane::General && self.pane != Pane::General {
+                self.host.refresh_sync_status();
+            }
+            self.save_new_tab_edit();
+            self.history.visit(
+                Place {
+                    pane: self.pane,
+                    profile: current_profile,
+                    detail: self.sub.detail.take(),
+                },
+                self.scroll.offset(),
+            );
+            if let Some(profile) = destination.profile {
+                self.profile = Some(profile);
+            }
+            self.pane = destination.pane;
+            self.menu = None;
+            self.scroll.set_offset(gpui::point(px(0.), px(0.)));
+            subpages::prepare_detail(self, destination.detail.as_ref(), window, cx);
+            self.sub.detail = destination.detail;
+        } else {
+            if let Some(profile) = destination.profile {
+                self.profile = Some(profile);
+            }
+            self.sub.sheet = None;
+            self.menu = None;
+        }
+        if let Some(row) = destination.reveal {
+            self.reveal(row, cx);
+        }
+        cx.notify();
+    }
+
+    fn land(
+        &mut self,
+        destination: SettingsDestination,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if destination.detail.is_some() {
+            subpages::open_detail(self, destination.detail, window, cx);
+        }
+        if let Some(row) = destination.reveal {
+            self.reveal(row, cx);
+        }
+        cx.notify();
     }
 
     pub fn pane(&self) -> Pane {
@@ -497,8 +527,14 @@ impl SettingsWindowView {
         }
         if pane != self.pane || self.sub.detail.is_some() {
             self.save_new_tab_edit();
-            self.history
-                .visit((self.pane, self.sub.detail.take()), self.scroll.offset());
+            self.history.visit(
+                Place {
+                    pane: self.pane,
+                    profile: panes::selected_profile(self),
+                    detail: self.sub.detail.take(),
+                },
+                self.scroll.offset(),
+            );
             self.sub.sheet = None;
             self.menu = None;
             self.scroll.set_offset(gpui::point(px(0.), px(0.)));
@@ -507,8 +543,12 @@ impl SettingsWindowView {
         cx.notify();
     }
 
-    fn step_history(&mut self, back: bool, cx: &mut Context<Self>) {
-        let current = (self.pane, self.sub.detail.clone());
+    fn step_history(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let current = Place {
+            pane: self.pane,
+            profile: panes::selected_profile(self),
+            detail: self.sub.detail.clone(),
+        };
         let offset = self.scroll.offset();
         let target = if back {
             self.history.back(current, offset)
@@ -516,7 +556,12 @@ impl SettingsWindowView {
             self.history.forward(current, offset)
         };
         if let Some(Stop {
-            place: (pane, detail),
+            place:
+                Place {
+                    pane,
+                    profile,
+                    detail,
+                },
             scroll,
         }) = target
         {
@@ -524,8 +569,11 @@ impl SettingsWindowView {
                 self.host.refresh_sync_status();
             }
             self.pane = pane;
+            if let Some(profile) = profile.filter(|id| self.state.profile(id.as_str()).is_some()) {
+                self.profile = Some(profile);
+            }
+            subpages::prepare_detail(self, detail.as_ref(), window, cx);
             self.sub.detail = detail;
-            self.sub.sheet = None;
             self.menu = None;
             self.restoring_scroll =
                 (scroll.y != px(0.)).then(|| (scroll.y, ardia_telemetry::consent_now()));
@@ -557,8 +605,14 @@ impl SettingsWindowView {
         if detail == self.sub.detail {
             return;
         }
-        self.history
-            .visit((self.pane, self.sub.detail.take()), self.scroll.offset());
+        self.history.visit(
+            Place {
+                pane: self.pane,
+                profile: panes::selected_profile(self),
+                detail: self.sub.detail.take(),
+            },
+            self.scroll.offset(),
+        );
         self.sub.detail = detail;
         self.menu = None;
         self.scroll.set_offset(gpui::point(px(0.), px(0.)));
@@ -567,11 +621,15 @@ impl SettingsWindowView {
 
     pub(crate) fn leave_detail(&mut self, cx: &mut Context<Self>) {
         if self.sub.detail.take().is_some() {
-            self.history.back.retain(|stop| stop.place.1.is_none());
+            self.history.back.retain(|stop| stop.place.detail.is_none());
             self.history.forward.clear();
             self.scroll.set_offset(gpui::point(px(0.), px(0.)));
             cx.notify();
         }
+    }
+
+    pub(crate) fn app_icons(&self) -> &[crate::host::AppIconChoice] {
+        self.app_icons.get_or_init(|| self.host.app_icons())
     }
 
     pub fn detail(&self) -> Option<&subpages::Detail> {
@@ -833,12 +891,14 @@ impl SettingsWindowView {
                 cx.notify();
             }
             InputEvent::Cancel => {
-                input.update(cx, |input, cx| input.set_text("", false, cx));
-                self.query.clear();
-                self.previewing = false;
-                self.preview_task = None;
-                window.focus(&self.focus, cx);
-                cx.notify();
+                if !self.dismiss_overlays_if_open(window, cx) {
+                    input.update(cx, |input, cx| input.set_text("", false, cx));
+                    self.query.clear();
+                    self.previewing = false;
+                    self.preview_task = None;
+                    window.focus(&self.focus, cx);
+                    cx.notify();
+                }
             }
             InputEvent::Up | InputEvent::Down => {
                 let count = panes::result_rows(self).len() + panes::key_hits(self).len();
@@ -883,7 +943,7 @@ impl SettingsWindowView {
     ) {
         match event {
             InputEvent::Submit(_) => self.add_kept_site(window, cx),
-            InputEvent::Cancel => self.close_sheets(window, cx),
+            InputEvent::Cancel => self.dismiss_top(window, cx),
             InputEvent::Changed { .. } => {
                 self.site_typed = input.read(cx).text().to_owned();
                 if let Some(error) = self.site_sheet.as_mut() {
@@ -944,7 +1004,7 @@ impl SettingsWindowView {
     ) {
         match event {
             InputEvent::Submit(_) => self.rename_profile(window, cx),
-            InputEvent::Cancel => self.close_sheets(window, cx),
+            InputEvent::Cancel => self.dismiss_top(window, cx),
             _ => {}
         }
     }
@@ -1129,6 +1189,9 @@ impl SettingsWindowView {
                 window.focus(&self.focus, cx);
             }
             InputEvent::Cancel => {
+                if self.dismiss_overlays_if_open(window, cx) {
+                    return;
+                }
                 self.new_tab_saved = None;
                 self.sync_new_tab_url(cx);
                 window.focus(&self.focus, cx);
@@ -1186,11 +1249,7 @@ impl SettingsWindowView {
     ) {
         match event {
             InputEvent::Submit(_) => self.save_clean_up(window, cx),
-            InputEvent::Cancel => {
-                self.clean_up_sheet = None;
-                window.focus(&self.focus, cx);
-                cx.notify();
-            }
+            InputEvent::Cancel => self.dismiss_top(window, cx),
             InputEvent::Changed { .. } => {
                 if let Some((_, invalid)) = self.clean_up_sheet.as_mut() {
                     *invalid = false;
@@ -1250,6 +1309,9 @@ impl SettingsWindowView {
                 window.focus(&self.focus, cx);
             }
             InputEvent::Cancel => {
+                if self.dismiss_overlays_if_open(window, cx) {
+                    return;
+                }
                 self.profile_name_for = None;
                 self.sync_profile_name(cx);
                 window.focus(&self.focus, cx);
@@ -1326,6 +1388,9 @@ impl SettingsWindowView {
                 cx.notify();
             }
             InputEvent::Cancel => {
+                if self.dismiss_overlays_if_open(window, cx) {
+                    return;
+                }
                 input.update(cx, |input, cx| input.set_text("", false, cx));
                 self.shortcut_query.clear();
                 self.keyword_settle = None;
@@ -1349,6 +1414,7 @@ impl SettingsWindowView {
                 }
                 cx.notify();
             }
+            Msg::OpenSettingsUrl { url, profile } => self.open_url(url, profile, cx),
             Msg::Recording(id) => self.record(id, window, cx),
             Msg::Command(id) => self.run_command(&id, window, cx),
             Msg::People(msg) => self
@@ -1515,7 +1581,7 @@ impl SettingsWindowView {
             other if other.starts_with("settings:syncAllTabs:") => {
                 self.host.set_open_tabs_synced(other.ends_with(":true"));
             }
-            "std:closeWindow:" | "closeTab" => {
+            "std:closeWindow:" | "closeWindow" | "closeTab" => {
                 if !self.query.trim().is_empty() {
                     ardia_telemetry::counts::count("settings_searches_closed");
                 }
@@ -1535,10 +1601,7 @@ impl SettingsWindowView {
             other if other.starts_with("settings:hoverShortcut:") => {
                 let rest = &other["settings:hoverShortcut:".len()..];
                 let next = match rest.split_once(':') {
-                    Some(("in", id)) => ardia_state::commands::COMMANDS
-                        .iter()
-                        .map(|spec| spec.command.id())
-                        .find(|known| *known == id),
+                    Some(("in", id)) => listed_shortcut(id).map(|(id, _)| id),
                     Some(("out", id)) if self.hovered_shortcut == Some(id) => None,
                     _ => self.hovered_shortcut,
                 };
@@ -1659,15 +1722,12 @@ impl SettingsWindowView {
                 if self.hide_tabs_keys_here(id).flatten().is_some() {
                     ardia_telemetry::counts::count("auto_hide_tabs_keys_cleared");
                 }
-                if let Some(spec) = ardia_state::commands::COMMANDS
-                    .iter()
-                    .find(|spec| spec.command.id() == id)
-                {
+                if let Some((id, has_default)) = listed_shortcut(id) {
                     let id = id.to_owned();
-                    self.host.dispatch(if spec.keys.is_empty() {
-                        Action::ResetShortcut { id }
-                    } else {
+                    self.host.dispatch(if has_default {
                         Action::SetShortcut { id, shortcut: None }
+                    } else {
+                        Action::ResetShortcut { id }
                     });
                 }
             }
@@ -1720,8 +1780,8 @@ impl SettingsWindowView {
                 self.host
                     .set_download_settings(profiles, None, Some(id.ends_with(":true")));
             }
-            "settings:back" => self.step_history(true, cx),
-            "settings:forward" => self.step_history(false, cx),
+            "settings:back" => self.step_history(true, window, cx),
+            "settings:forward" => self.step_history(false, window, cx),
             other if other.starts_with(automations::COMMAND) => {
                 automations::run(self, other, window, cx);
             }
@@ -1742,6 +1802,10 @@ impl SettingsWindowView {
                     self.profile = Some(ardia_state::ProfileId::from(id.to_owned()));
                     cx.notify();
                 }
+            }
+            other if other.starts_with(panes::OPEN_URL_COMMAND) => {
+                let url = other[panes::OPEN_URL_COMMAND.len()..].to_owned();
+                self.open_url(url, None, cx);
             }
             other if other.starts_with(subpages::COMMAND) => {
                 subpages::run(self, other, window, cx);
@@ -1767,7 +1831,23 @@ impl SettingsWindowView {
                     cx.notify();
                 }
             }
-            "openSettings" => window.focus(&self.focus, cx),
+            other
+                if ardia_state::commands::Command::parse_id(other).is_some_and(|(cmd, arg)| {
+                    SettingsDestination::from_command(cmd, arg, panes::selected_profile(self))
+                        .is_some()
+                }) =>
+            {
+                let Some((cmd, arg)) = ardia_state::commands::Command::parse_id(other) else {
+                    return;
+                };
+                if let Some(Some(destination)) =
+                    SettingsDestination::from_command(cmd, arg, panes::selected_profile(self))
+                {
+                    ardia_telemetry::counts::count(destination.count_name());
+                    self.arrive(destination, window, cx);
+                }
+                window.focus(&self.focus, cx);
+            }
             "findInPage" | "focusCommandBar" | "searchTabs" => {
                 crate::primitives::text_input::focus_input(&self.search, window, cx);
             }
@@ -1793,6 +1873,57 @@ impl SettingsWindowView {
         }
     }
 
+    fn open_url(
+        &self,
+        url: String,
+        profile: Option<ardia_state::ProfileId>,
+        cx: &mut Context<Self>,
+    ) {
+        let state = self.host.store().snapshot();
+        if let Some(target) = &profile
+            && state.profile(target.as_str()).is_none()
+        {
+            return;
+        }
+        let main = match &profile {
+            Some(target) => state
+                .main_window_for(Some(target))
+                .filter(|id| {
+                    state
+                        .window(id.as_str())
+                        .is_some_and(|w| &w.profile_id == target)
+                })
+                .cloned(),
+            None => state.main_window_for(None).cloned(),
+        };
+        match main {
+            Some(main) => {
+                self.host.dispatch(Action::NewTab {
+                    window: main.clone(),
+                    tab: ardia_state::actions::NewTab {
+                        url: Some(url),
+                        profile,
+                        ..ardia_state::actions::NewTab::default()
+                    },
+                });
+                self.host.dispatch(Action::FocusWindow {
+                    window: main.clone(),
+                });
+                if let Some(handle) = crate::window::WindowRegistry::get(&main, cx) {
+                    let _ = handle.update(cx, |_, window, _| window.activate_window());
+                }
+            }
+            None => {
+                self.host.dispatch(Action::OpenWindow {
+                    kind: ardia_state::windows::WindowKind::Main,
+                    profile,
+                    url: Some(url),
+                    frame: None,
+                });
+            }
+        }
+    }
+
     fn on_run_command(&mut self, action: &RunCommand, window: &mut Window, cx: &mut Context<Self>) {
         self.run_command(&action.id, window, cx);
     }
@@ -1807,18 +1938,37 @@ impl SettingsWindowView {
     }
 
     fn on_dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
-        if self.sync.sheet.is_some() && self.menu.is_none() {
+        self.dismiss_top(window, cx);
+    }
+
+    pub(crate) fn dismiss_overlays_if_open(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.recording.is_some() || self.menu.is_some() || self.scale_menu {
+            self.handle(Msg::CloseOverlays, window, cx);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn dismiss_top(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sync.sheet.is_some() && self.menu.is_none() && !self.scale_menu {
             sync_sheets::close(self, window, cx);
-        } else if self.automations.has_sheet() && self.menu.is_none() {
+        } else if self.automations.has_sheet() && self.menu.is_none() && !self.scale_menu {
             automations::close_sheet(self, cx);
-        } else if self.clean_up_sheet.is_some()
+        } else if (self.clean_up_sheet.is_some()
             || self.site_sheet.is_some()
-            || self.rename_sheet.is_some()
+            || self.rename_sheet.is_some())
+            && self.menu.is_none()
+            && !self.scale_menu
         {
             self.close_sheets(window, cx);
-        } else if self.sub.sheet_open() && self.menu.is_none() {
+        } else if self.sub.sheet_open() && self.menu.is_none() && !self.scale_menu {
             subpages::close_sheet(self, window, cx);
-        } else if self.recording.is_some() || self.menu.is_some() {
+        } else if self.recording.is_some() || self.menu.is_some() || self.scale_menu {
             self.handle(Msg::CloseOverlays, window, cx);
         } else if !self.query.is_empty() {
             self.search
@@ -2375,7 +2525,12 @@ struct PaneHistory {
     forward: Vec<Stop>,
 }
 
-type Place = (Pane, Option<subpages::Detail>);
+#[derive(Clone, Debug)]
+struct Place {
+    pane: Pane,
+    profile: Option<ardia_state::ProfileId>,
+    detail: Option<subpages::Detail>,
+}
 
 #[derive(Clone, Debug)]
 struct Stop {

@@ -799,6 +799,7 @@ impl ThemeEditor {
         preview: Option<AnyElement>,
         appearance: Option<AnyElement>,
     ) -> AnyElement {
+        let full = preview.is_some();
         let look = &self.theme.look;
         let start = self.start.as_ref().map(|s| s.look.clone());
         let menu = self.on_texture_menu.clone();
@@ -812,6 +813,7 @@ impl ThemeEditor {
         .on_click(move |_, window, cx| menu(window, cx))
         .into_any_element();
         let stops = div()
+            .when(full, |this| this.flex_none())
             .flex()
             .flex_col()
             .gap(px(8.))
@@ -820,6 +822,8 @@ impl ThemeEditor {
             .child(self.stop_row());
         let controls = div()
             .flex_1()
+            .min_w_0()
+            .when(full, |this| this.flex_basis(px(256.)))
             .flex()
             .flex_col()
             .gap(px(if self.stacked { 16.0 } else { 12.0 }))
@@ -854,6 +858,9 @@ impl ThemeEditor {
             .id(self.id.clone())
             .flex()
             .flex_row()
+            .when(full, |this| {
+                this.flex_wrap().debug_selector(|| "theme-editor".into())
+            })
             .gap(px(16.))
             .text_color(self.p.text)
             .font_weight(FontWeight::NORMAL)

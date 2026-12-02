@@ -372,7 +372,8 @@ fn parse_keystroke(native_event: &NSEvent) -> Keystroke {
 
     let control = modifiers.contains(NSEventModifierFlags::Control);
     let alt = modifiers.contains(NSEventModifierFlags::Option);
-    let mut shift = modifiers.contains(NSEventModifierFlags::Shift);
+    let physical_shift = modifiers.contains(NSEventModifierFlags::Shift);
+    let mut shift = physical_shift;
     let command = modifiers.contains(NSEventModifierFlags::Command);
     let function = modifiers.contains(NSEventModifierFlags::Function)
         && first_char
@@ -514,6 +515,7 @@ fn parse_keystroke(native_event: &NSEvent) -> Keystroke {
         },
         key,
         key_char,
+        shift_consumed: physical_shift && !shift,
     }
 }
 

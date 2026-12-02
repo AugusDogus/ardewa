@@ -171,7 +171,7 @@ def seed_content_blocker(runtime, blocker):
                    check=True, stdout=subprocess.DEVNULL)
 
 
-def package(output, ui, destination, content_blocker=None, version=None, cli=None, deb=None, appimage=None, ubo_seed=False, update_verify=None, rpm=None):
+def package(output, ui, destination, content_blocker=None, version=None, cli=None, deb=None, appimage=None, ubo_seed=False, update_verify=None, rpm=None, xz_level=6):
     if version is not None:
         check_version(version)
     if deb is not None:
@@ -255,7 +255,7 @@ def package(output, ui, destination, content_blocker=None, version=None, cli=Non
         if update_verify is not None:
             check_update_verify(runtime / 'ardia-update-verify')
         normalize_modes(root)
-        write_archive(root, destination)
+        write_archive(root, destination, xz_level)
         if deb is not None:
             linux_formats.build_deb(root, deb, version)
         if appimage is not None:
@@ -265,10 +265,10 @@ def package(output, ui, destination, content_blocker=None, version=None, cli=Non
     return destination
 
 
-def write_archive(root, destination):
+def write_archive(root, destination, xz_level=6):
     with destination.open('xb') as handle:
         try:
-            xz = subprocess.Popen(['xz', '-T0', '-6', '-c'], stdin=subprocess.PIPE, stdout=handle)
+            xz = subprocess.Popen(['xz', '-T0', f'-{xz_level}', '-c'], stdin=subprocess.PIPE, stdout=handle)
         except OSError:
             destination.unlink(missing_ok=True)
             raise
@@ -292,6 +292,7 @@ def main():
     parser.add_argument('--out', type=pathlib.Path, required=True)
     parser.add_argument('--ui', type=pathlib.Path, required=True)
     parser.add_argument('--destination', type=pathlib.Path, required=True)
+    parser.add_argument('--xz-level', type=int, choices=range(10), default=6)
     parser.add_argument('--content-blocker', type=pathlib.Path)
     parser.add_argument('--version', help='the Ardia version, written to lib/ardia/VERSION')
     parser.add_argument('--cli', type=pathlib.Path, help=f'the ardia-cli-<version>-{CLI_PLATFORM}.tar.gz to bundle in lib/ardia/cli (needs --version)')
@@ -316,7 +317,7 @@ def main():
             print('package.py: no --update-verify, so this package has no lib/ardia/ardia-update-verify and its kind is "unsupported noVerifier": it never updates itself', file=sys.stderr)
         rpm = args.rpm.resolve() if args.rpm else None
         print(package(args.out.resolve(), args.ui.resolve(), args.destination.resolve(), blocker, args.version, cli, deb, appimage, ubo_seed=not args.no_ubo_seed,
-                      update_verify=update_verify, rpm=rpm))
+                      update_verify=update_verify, rpm=rpm, xz_level=args.xz_level))
     except (ValueError, OSError, json.JSONDecodeError, subprocess.CalledProcessError) as error:
         parser.error(str(error))
 

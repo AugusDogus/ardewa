@@ -765,6 +765,23 @@ pub fn note_closes(window: &str, closed: &[TabId]) {
     if closed.is_empty() {
         return;
     }
+    if closed.len() > 1 {
+        SNAPS.with(|snaps| {
+            let mut snaps = snaps.borrow_mut();
+            for tab in closed {
+                snaps.remove(&(window.to_owned(), tab.clone()));
+            }
+        });
+        PLACES.with(|places| {
+            let mut places = places.borrow_mut();
+            for tab in closed {
+                places.remove(&(window.to_owned(), tab.clone()));
+            }
+        });
+        GHOSTS.with(|ghosts| ghosts.borrow_mut().remove(window));
+        ardia_telemetry::counts::count("sidebar_bulk_closes_without_ghosts");
+        return;
+    }
     let now = motion_clock::now();
     let found: Vec<Ghost> = closed
         .iter()

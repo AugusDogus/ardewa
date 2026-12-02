@@ -119,88 +119,6 @@ test("a type may come from a package the generated client's package depends on, 
   ].join("\n"));
 });
 
-test("a domain no host passes any call of straight to the engine gets a call table of handlers only", () => {
-  const custom = { mac: "custom", desktop: "absent", windows: "absent", service: undefined };
-  const files = outputs({ quiet: domain({ list: call(custom), dev: call({ ...custom, desktop: "custom" }) }) });
-  assert.equal(files.has("packages/ardiacore/ios/QuietModule.swift"), false);
-  assert.equal(files.get("packages/ardiacore/ios/QuietCalls.swift"), [
-    "import ExpoModulesCore",
-    "",
-    "func quietCallTable(list listHandler: @escaping CallHandler, dev devHandler: @escaping CallHandler) -> CallTable {",
-    '  CallTable(domain: "quiet", handlers: [',
-    '    "list": listHandler,',
-    '    "dev": devHandler,',
-    "  ])",
-    "}",
-    "",
-  ].join("\n"));
-  const manifest = JSON.parse(files.get(MANIFEST)).domains.quiet;
-  assert.deepEqual(manifest.calls.list, { mac: "custom", desktop: "absent", windows: "absent" });
-});
-
-test("a domain the Mac serves straight from the engine gets its whole Swift module, and a mixed one a call table its module fills with its own handlers", () => {
-  const files = outputs({
-    demo: domain({ watch: call() }),
-    mixed: domain({ watch: call({ service: "ac_mixed_watch" }), open: call({ mac: "custom", service: "ac_mixed_open" }), import: call({ mac: "custom", service: undefined, desktop: "custom", windows: "custom" }), probe: call({ mac: "absent", service: "ac_mixed_probe" }) }),
-  });
-  assert.equal(files.get("packages/ardiacore/ios/DemoModule.swift").includes('"watch": EngineCall.passing("ac_demo_watch"),'), true);
-  assert.equal(files.get("packages/ardiacore/ios/DemoModule.swift").includes("Events("), false);
-  assert.equal(files.has("packages/ardiacore/ios/MixedModule.swift"), false);
-  assert.equal(
-    files.get("packages/ardiacore/ios/MixedCalls.swift"),
-    [
-      "import ExpoModulesCore",
-      "",
-      "func mixedCallTable(open openHandler: @escaping CallHandler, import importHandler: @escaping CallHandler) -> CallTable {",
-      '  CallTable(domain: "mixed", handlers: [',
-      '    "watch": EngineCall.passing("ac_mixed_watch"),',
-      '    "open": openHandler,',
-      '    "import": importHandler,',
-      "  ])",
-      "}",
-      "",
-    ].join("\n"),
-  );
-  const manifest = JSON.parse(files.get(MANIFEST)).domains;
-  assert.equal(manifest.demo.swift, "packages/ardiacore/ios/DemoModule.swift");
-  assert.equal(manifest.mixed.swift, "packages/ardiacore/ios/MixedCalls.swift");
-  assert.equal("service" in manifest.mixed.calls.import, false);
-});
-
-test("the generated Swift parses, with an empty table written as [:] and verbs Swift won't take as a bare label escaped", () => {
-  const files = outputs({
-    quiet: domain({ probe: call({ mac: "absent", service: "ac_quiet_probe" }), keep: call({ mac: "custom", service: "ac_quiet_keep" }) }),
-    hollow: domain({ probe: call({ mac: "absent", service: "ac_hollow_probe" }) }),
-    empty: domain({}),
-    words: domain({ inout: call({ mac: "custom", service: "ac_words_inout" }), var: call({ mac: "custom", service: "ac_words_var" }), let: call({ mac: "custom", service: "ac_words_let" }), import: call({ mac: "custom", service: "ac_words_import" }) }),
-  });
-  assert.match(files.get("packages/ardiacore/ios/HollowCalls.swift"), /func hollowCallTable\(\) -> CallTable \{\n {2}CallTable\(domain: "hollow", handlers: \[:\]\)\n\}/);
-  assert.match(files.get("packages/ardiacore/ios/EmptyModule.swift"), /static let calls = CallTable\(domain: "empty", handlers: \[:\]\)/);
-  assert.match(files.get("packages/ardiacore/ios/WordsCalls.swift"), /\(`inout` inoutHandler: @escaping CallHandler, `var` varHandler: @escaping CallHandler, `let` letHandler: @escaping CallHandler, import importHandler: @escaping CallHandler\)/);
-  const swiftc = spawnSync("swiftc", ["--version"], { encoding: "utf8" });
-  if (swiftc.status !== 0) return;
-  const dir = mkdtempSync(join(tmpdir(), "hostapi-swift-"));
-  try {
-    const stubs = join(dir, "Stubs.swift");
-    writeFileSync(stubs, [
-      "typealias CallHandler = (String, String) -> Void",
-      "enum EngineCall { static func passing(_ name: String) -> CallHandler { { _, _ in } } }",
-      "struct CallTable { let domain: String; let handlers: [String: CallHandler]; var function: Int { 0 } }",
-      "struct Module {}",
-      "",
-    ].join("\n"));
-    const sources = [...files].filter(([path]) => path.endsWith(".swift")).map(([path, text]) => {
-      const at = join(dir, path.split("/").at(-1));
-      writeFileSync(at, text.replace("import ExpoModulesCore\n", ""));
-      return at;
-    });
-    const parsed = spawnSync("swiftc", ["-parse", stubs, ...sources], { encoding: "utf8" });
-    assert.equal(parsed.status, 0, parsed.stderr);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
 test("a call may leave out its service only when every host serves it with its own code", () => {
   const custom = { mac: "custom", desktop: "custom", windows: "custom", service: undefined };
   assert.doesNotThrow(() => validate("demo", domain({ fetch: call(custom) })));
@@ -396,53 +314,6 @@ test("a module domain's TypeScript gives each Expo module a *Native type with it
   ].join("\n"));
 });
 
-test("a module domain's Swift gives each Mac module a protocol of its custom functions and the Expo definitions that call them, and leaves out what the Mac doesn't serve", () => {
-  const files = outputs({}, { demo: richModules() });
-  assert.equal(files.get("packages/shaders/ios/DemoNative.swift"), [
-    "import ExpoModulesCore",
-    "",
-    "protocol DemoNative {",
-    "  static func hold(_ on: Bool)",
-    "  static func snapshot(_ dir: String, _ scale: Double) -> [[String: Any]]",
-    "  static func size() -> Double",
-    "  static func evaluate(_ script: String, _ tones: [String], _ promise: Promise)",
-    "}",
-    "",
-    "extension DemoNative {",
-    '  static var moduleName: String { "ArdiaDemo" }',
-    "",
-    "  static var eventsDefinition: AnyDefinition {",
-    '    Events("tone")',
-    "  }",
-    "",
-    "  static var holdFunction: AnyDefinition {",
-    '    AsyncFunction("hold") { (on: Bool) in Self.hold(on) }.runOnQueue(.main)',
-    "  }",
-    "",
-    "  static var snapshotFunction: AnyDefinition {",
-    '    AsyncFunction("snapshot") { (dir: String, scale: Double) -> [[String: Any]] in Self.snapshot(dir, scale) }.runOnQueue(.main)',
-    "  }",
-    "",
-    "  static var sizeFunction: AnyDefinition {",
-    '    Function("size") { () -> Double in Self.size() }',
-    "  }",
-    "",
-    "  static var evaluateFunction: AnyDefinition {",
-    '    AsyncFunction("evaluate") { (script: String, tones: [String], promise: Promise) in Self.evaluate(script, tones, promise) }',
-    "  }",
-    "}",
-    "",
-    "extension DemoNative where Self: Module {",
-    '  func sendTone(_ payload: [String: Any?]) { sendEvent("tone", payload) }',
-    "}",
-    "",
-  ].join("\n"));
-  const nothingOnMac = outputs({}, { demo: moduleDomain({ ArdiaQuiet: { functions: { probe: fn({ mac: "absent" }) }, events: {} } }) });
-  assert.equal([...nothingOnMac.keys()].some((path) => path.endsWith(".swift")), false);
-  assert.equal(JSON.parse(nothingOnMac.get(MANIFEST)).modules.demo.swift, null);
-  assert.deepEqual(Object.keys(JSON.parse(nothingOnMac.get(MANIFEST)).modules.demo.sha256), ["types"]);
-});
-
 test("the manifest lists each module domain's functions and events with every host's binding, after the engine domains, which it leaves as they were", () => {
   const engine = { demo: domain({ watch: call() }) };
   const alone = JSON.parse(outputs(engine).get(MANIFEST));
@@ -454,8 +325,7 @@ test("the manifest lists each module domain's functions and events with every ho
     kind: "module",
     package: "packages/shaders",
     types: "packages/shaders/src/generated/native.ts",
-    swift: "packages/shaders/ios/ShadedNative.swift",
-    sha256: { types: sha256(files.get("packages/shaders/src/generated/native.ts")), swift: sha256(files.get("packages/shaders/ios/ShadedNative.swift")) },
+    sha256: { types: sha256(files.get("packages/shaders/src/generated/native.ts")) },
     modules: {
       ArdiaDemo: {
         native: "DemoNative",
@@ -535,107 +405,6 @@ test("a module domain names a real package, Expo modules by their Ardia names, t
   assert.throws(() => validateModuleNames({}, { one: moduleDomain(), two: moduleDomain({ ArdiaOther: { functions: {}, events: {} } }) }), /already holds module domain one/);
 });
 
-const SWIFT_EXPO_STUBS = [
-  "import Dispatch",
-  "protocol AnyDefinition {}",
-  "struct Definition: AnyDefinition { func runOnQueue(_ queue: DispatchQueue) -> Definition { self } }",
-  "final class Promise { func resolve(_ value: Any?) {} }",
-  "class Module { func sendEvent(_ name: String, _ body: [String: Any?] = [:]) {} }",
-  "func Events(_ names: String...) -> Definition { Definition() }",
-  "func Constant<R>(_ name: String, _ body: @escaping () -> R) -> Definition { Definition() }",
-  "func AsyncFunction<R>(_ name: String, _ body: @escaping () throws -> R) -> Definition { Definition() }",
-  "func AsyncFunction<R, A0, each A>(_ name: String, _ body: @escaping (A0, repeat each A) throws -> R) -> Definition { Definition() }",
-  "func AsyncFunction<R>(_ name: String, _ body: @escaping () async throws -> R) -> Definition { Definition() }",
-  "func AsyncFunction<R, A0, each A>(_ name: String, _ body: @escaping (A0, repeat each A) async throws -> R) -> Definition { Definition() }",
-  "func Function<R>(_ name: String, _ body: @escaping () throws -> R) -> Definition { Definition() }",
-  "func Function<R, A0, each A>(_ name: String, _ body: @escaping (A0, repeat each A) throws -> R) -> Definition { Definition() }",
-  "",
-].join("\n");
-
-const SWIFT_KNOWN_TYPES = new Set(["Any", "AnyDefinition", "Bool", "Definition", "DispatchQueue", "Double", "Int", "Promise", "Self", "String", "Void"]);
-const swiftTypeStubs = (swift) =>
-  [...new Set([...swift.matchAll(/^ {2}(?:static )?(?:func|var) .*$/gm)].flatMap(([line]) => [...line.replace(/\b(?:func|var) `?\w+`?/, "").matchAll(/\b[A-Z]\w*/g)].map(([name]) => name)))]
-    .filter((name) => !SWIFT_KNOWN_TYPES.has(name))
-    .sort()
-    .map((name) => `struct ${name} {}`)
-    .join("\n");
-
-const conformerLine = (line) => {
-  if (/^ {2}#(?:if|endif)\b/.test(line)) return line;
-  const property = /^( {2}static var .*) \{ get \}$/.exec(line);
-  return property ? `${property[1]} { fatalError() }` : `${line} { fatalError() }`;
-};
-
-const conformers = (swift) =>
-  [...swift.matchAll(/^protocol (\w+) \{\n((?: {2}.*\n)*)\}$/gm)]
-    .map(([, protocol, requirements]) => [
-      `final class ${protocol}Conformer: Module, ${protocol} {`,
-      ...requirements.trimEnd().split("\n").filter(Boolean).map(conformerLine),
-      "  func definitions() -> [AnyDefinition] { [Self.eventsDefinitionIfAny] }",
-      "}",
-    ].join("\n"))
-    .join("\n");
-
-test("the generated module Swift typechecks against Expo's shapes, and a module with the schema's signatures conforms to it", async () => {
-  const swiftc = spawnSync("swiftc", ["--version"], { encoding: "utf8" });
-  if (swiftc.status !== 0) return;
-  const real = (await realOutputs());
-  const sources = [
-    ...[...real].filter(([path]) => path.endsWith("Native.swift")),
-    ["packages/shaders/ios/DemoNative.swift", outputs({}, { demo: richModules() }).get("packages/shaders/ios/DemoNative.swift")],
-    ["packages/shaders/ios/FullerNative.swift", outputs({}, { fuller: fullerModules() }).get("packages/shaders/ios/FullerNative.swift")],
-  ];
-  assert.ok(sources.length >= 2, "the real schema has a module domain with Swift");
-  const dir = mkdtempSync(join(tmpdir(), "hostapi-module-swift-"));
-  try {
-    const files = sources.map(([path, text], index) => {
-      const at = join(dir, `${index}-${path.split("/").at(-1)}`);
-      const body = text.replace("import ExpoModulesCore\n", "import Dispatch\n");
-      const hasEvents = (protocol) => (body.split(`\nextension ${protocol} {\n`)[1] ?? "").split("\n}\n")[0].includes("static var eventsDefinition");
-      const shims = [...body.matchAll(/^protocol (\w+)/gm)].map(([, protocol]) => `extension ${protocol} { static var eventsDefinitionIfAny: AnyDefinition { ${hasEvents(protocol) ? "eventsDefinition" : "Definition()"} } }`).join("\n");
-      writeFileSync(at, `${body}\n${shims}\n${conformers(body)}\n${swiftTypeStubs(body)}\n`);
-      return at;
-    });
-    const stubs = join(dir, "Expo.swift");
-    writeFileSync(stubs, SWIFT_EXPO_STUBS);
-    const checked = spawnSync("swiftc", ["-typecheck", stubs, ...files], { encoding: "utf8" });
-    assert.equal(checked.status, 0, checked.stderr);
-    const drifted = join(dir, "Drifted.swift");
-    writeFileSync(drifted, `${readFileSync(files.at(-2), "utf8").replace("static func hold(_ on: Bool) { fatalError() }", "static func hold(_ on: String) { fatalError() }")}`);
-    const refused = spawnSync("swiftc", ["-typecheck", stubs, drifted], { encoding: "utf8" });
-    assert.notEqual(refused.status, 0, "a module whose signature drifts from the schema doesn't compile");
-    assert.match(refused.stderr, /does not conform to protocol 'DemoNative'/);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test("a module function named after a Swift keyword is declared and called with backticks, and still typechecks", () => {
-  const keywords = ["import", "default", "self", "init", "delete", "in"];
-  const files = outputs({}, { demo: moduleDomain({ ArdiaDemo: { functions: Object.fromEntries(keywords.map((name) => [name, fn({ args: [], result: "number", async: name !== "delete" })])), events: {} } }) });
-  const swift = files.get("packages/shaders/ios/DemoNative.swift");
-  assert.ok(swift.includes("  static func `import`() -> Double"));
-  assert.ok(swift.includes('    AsyncFunction("import") { () -> Double in Self.`import`() }'));
-  assert.ok(swift.includes("  static func delete() -> Double"));
-  assert.ok(swift.includes('    Function("delete") { () -> Double in Self.delete() }'));
-  assert.ok(swift.includes("  static var importFunction: AnyDefinition {"));
-  assert.ok(files.get("packages/shaders/src/generated/native.ts").includes("  import(): Promise<number>;"));
-  const swiftc = spawnSync("swiftc", ["--version"], { encoding: "utf8" });
-  if (swiftc.status !== 0) return;
-  const dir = mkdtempSync(join(tmpdir(), "hostapi-keyword-swift-"));
-  try {
-    const stubs = join(dir, "Expo.swift");
-    writeFileSync(stubs, SWIFT_EXPO_STUBS);
-    const body = swift.replace("import ExpoModulesCore\n", "");
-    const at = join(dir, "DemoNative.swift");
-    writeFileSync(at, `${body}\nextension DemoNative { static var eventsDefinitionIfAny: AnyDefinition { Definition() } }\n${conformers(body)}\n`);
-    const checked = spawnSync("swiftc", ["-typecheck", stubs, at], { encoding: "utf8" });
-    assert.equal(checked.status, 0, checked.stderr);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
 test("--write deletes or overwrites a module domain's file only when it still holds what the generator wrote, so a hand-written replacement is never lost", () => {
   const dir = mkdtempSync(join(tmpdir(), "hostapi-ownership-"));
   try {
@@ -647,7 +416,6 @@ test("--write deletes or overwrites a module domain's file only when it still ho
     const generator = join(dir, "packages/hostapi/generate.mjs");
     const at = (path) => join(dir, path);
     const write = () => runAt(generator, "--write");
-    const swift = "packages/shaders/ios/ShadersNative.swift";
     const types = "packages/shaders/src/generated/native.ts";
     assert.equal(write().status, 0);
     assert.equal(runAt(generator, "--check").status, 0);
@@ -656,28 +424,27 @@ test("--write deletes or overwrites a module domain's file only when it still ho
     const withoutShaders = withShaders.replace(/export const moduleDomains = \{ shaders, /, "export const moduleDomains = { ");
     assert.notEqual(withoutShaders, withShaders);
 
-    writeFileSync(at(swift), "import ExpoModulesCore\n\nprotocol AreaLightNative {}\n");
+    writeFileSync(at(types), "export type HandEdited = {};\n");
     const refused = write();
     assert.equal(refused.status, 1, "a hand-edited generated file isn't overwritten");
-    assert.match(refused.stderr, /would overwrite a file the generator didn't write: packages\/shaders\/ios\/ShadersNative\.swift/);
-    assert.equal(readFileSync(at(swift), "utf8"), "import ExpoModulesCore\n\nprotocol AreaLightNative {}\n");
+    assert.match(refused.stderr, /would overwrite a file the generator didn't write: packages\/shaders\/src\/generated\/native\.ts/);
+    assert.equal(readFileSync(at(types), "utf8"), "export type HandEdited = {};\n");
 
-    rmSync(at(swift));
+    rmSync(at(types));
     assert.equal(write().status, 0);
     writeFileSync(index, withoutShaders);
-    writeFileSync(at(swift), "import ExpoModulesCore\n\nprotocol HandWritten {}\n");
+    writeFileSync(at(types), "export type HandWritten = {};\n");
     const retiring = write();
     assert.equal(retiring.status, 0, retiring.stderr);
-    assert.equal(readFileSync(at(swift), "utf8"), "import ExpoModulesCore\n\nprotocol HandWritten {}\n", "the hand-written replacement survives the domain's removal");
-    assert.equal(existsSync(at(types)), false, "the untouched generated TypeScript is retired");
+    assert.equal(readFileSync(at(types), "utf8"), "export type HandWritten = {};\n", "the hand-written replacement survives the domain's removal");
     assert.equal(Object.hasOwn(JSON.parse(readFileSync(at(MANIFEST), "utf8")).modules, "shaders"), false);
 
-    rmSync(at(swift));
+    rmSync(at(types));
     writeFileSync(index, withShaders);
     assert.equal(write().status, 0);
     writeFileSync(index, withoutShaders);
     assert.equal(write().status, 0);
-    assert.equal(existsSync(at(swift)), false, "an untouched generated Swift file is retired with its domain");
+    assert.equal(existsSync(at(types)), false, "an untouched generated file is retired with its domain");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -771,97 +538,6 @@ test("a module domain's TypeScript marks optional args and members, lists consta
   ].join("\n"));
 });
 
-test("a module domain's Swift requires the module's queue and constants, holds the module strongly or weakly for instance functions, carries async and throws, and keeps debug-only functions under #if DEBUG", () => {
-  assert.equal(outputs({}, { fuller: fullerModules() }).get("packages/shaders/ios/FullerNative.swift"), [
-    "import ExpoModulesCore",
-    "",
-    "protocol FullerNative {",
-    "  static var queue: DispatchQueue { get }",
-    "  static var apiVersion: Int { get }",
-    "  static var core: String { get }",
-    "  static func record(_ windowId: String, _ fps: Double?) -> Bool",
-    "  func claim(_ tag: Int)",
-    "  func moved() -> Bool",
-    "  func watch(_ names: [String], _ promise: Promise)",
-    "  func pick(_ promise: Promise)",
-    "  static func seal(_ text: String) throws -> String",
-    "  static func translate(_ text: String) async throws -> String",
-    "  static func compress(_ path: String) -> Double",
-    "  #if DEBUG",
-    "  static func crash()",
-    "  static func counts() -> [String: Int]",
-    "  #endif",
-    "}",
-    "",
-    "extension FullerNative {",
-    '  static var moduleName: String { "ArdiaFuller" }',
-    "",
-    "  static var eventsDefinition: AnyDefinition {",
-    '    Events("onChange")',
-    "  }",
-    "",
-    "  static var apiVersionConstant: AnyDefinition {",
-    '    Constant("apiVersion") { () -> Int in Self.apiVersion }',
-    "  }",
-    "",
-    "  static var coreConstant: AnyDefinition {",
-    '    Constant("core") { () -> String in Self.core }',
-    "  }",
-    "",
-    "  static var recordFunction: AnyDefinition {",
-    '    AsyncFunction("record") { (windowId: String, fps: Double?) -> Bool in Self.record(windowId, fps) }.runOnQueue(.main)',
-    "  }",
-    "",
-    "  static var sealFunction: AnyDefinition {",
-    '    AsyncFunction("seal") { (text: String) throws -> String in try Self.seal(text) }.runOnQueue(Self.queue)',
-    "  }",
-    "",
-    "  static var translateFunction: AnyDefinition {",
-    '    AsyncFunction("translate") { (text: String) async throws -> String in try await Self.translate(text) }',
-    "  }",
-    "",
-    "  static var compressFunction: AnyDefinition {",
-    '    AsyncFunction("compress") { (path: String) -> Double in Self.compress(path) }.runOnQueue(DispatchQueue.global(qos: .utility))',
-    "  }",
-    "",
-    "  #if DEBUG",
-    "  static var crashFunction: AnyDefinition {",
-    '    AsyncFunction("crash") { () in Self.crash() }',
-    "  }",
-    "",
-    "  static var countsFunction: AnyDefinition {",
-    '    Function("counts") { () -> [String: Int] in Self.counts() }',
-    "  }",
-    "  #endif",
-    "}",
-    "",
-    "extension FullerNative where Self: Module {",
-    '  func sendOnChange(_ payload: [String: Any?]) { sendEvent("onChange", payload) }',
-    "",
-    "  var claimFunction: AnyDefinition {",
-    '    AsyncFunction("claim") { [weak self] (tag: Int) in self?.claim(tag) }.runOnQueue(.main)',
-    "  }",
-    "",
-    "  var movedFunction: AnyDefinition {",
-    '    Function("moved") { [weak self] () -> Bool in guard let self else { return true }; return self.moved() }',
-    "  }",
-    "",
-    "  var watchFunction: AnyDefinition {",
-    '    AsyncFunction("watch") { (names: [String], promise: Promise) in self.watch(names, promise) }',
-    "  }",
-    "",
-    "  var pickFunction: AnyDefinition {",
-    '    AsyncFunction("pick") { [weak self] (promise: Promise) in if let self { self.pick(promise) } else { promise.resolve(nil) } }.runOnQueue(.main)',
-    "  }",
-    "}",
-    "",
-  ].join("\n"));
-  const manifest = JSON.parse(outputs({}, { fuller: fullerModules() }).get(MANIFEST)).modules.fuller.modules.ArdiaFuller;
-  assert.deepEqual(manifest.constants, { apiVersion: { mac: "custom", desktop: "custom", windows: "absent" }, core: { mac: "custom", desktop: "adapted", windows: "absent" } });
-  assert.deepEqual(manifest.functions.record.args, ["windowId", "fps"]);
-  assert.equal(Object.hasOwn(JSON.parse(outputs({}, { demo: richModules() }).get(MANIFEST)).modules.demo.modules.ArdiaDemo, "constants"), false);
-});
-
 test("the richer module forms keep to shapes both languages and every host take", () => {
   const refused = (overrides, pattern) => assert.throws(() => validateModuleDomain("demo", moduleDomain({ ArdiaDemo: { functions: { hold: fn(overrides) }, events: {} } })), pattern, JSON.stringify(overrides));
   const accepted = (overrides) => assert.doesNotThrow(() => validateModuleDomain("demo", moduleDomain({ ArdiaDemo: { functions: { hold: fn(overrides) }, events: {} } })), JSON.stringify(overrides));
@@ -891,15 +567,6 @@ test("the richer module forms keep to shapes both languages and every host take"
   refused({ swiftAsync: true, promise: true, result: "unknown" }, /resolves a Promise itself, so its Swift body can't be async/);
   refused({ swiftAsync: true, queue: "main" }, /runs it concurrently without a queue/);
   refused({ args: [["label?", "string | null", "String?"]], promise: true, result: "unknown" }, /Expo requires every arg and none may be left out/);
-  const debugQueued = outputs({}, {
-    demo: moduleDomain({
-      ArdiaDemo: {
-        functions: { trace: fn({ queue: "module", debug: true }) },
-        events: {},
-      },
-    }),
-  }).get("packages/shaders/ios/DemoNative.swift");
-  assert.match(debugQueued, /protocol DemoNative \{\n {2}#if DEBUG\n {2}static var queue: DispatchQueue \{ get \}\n {2}#endif\n {2}#if DEBUG\n {2}static func trace/);
   assert.throws(() => validateModuleDomain("demo", moduleDomain({ ArdiaDemo: { functions: { sendOnChange: fn() }, events: { onChange: { payload: "void", mac: "custom", desktop: "absent", windows: "absent" } } } })), /event ArdiaDemo\.onChange generates the Swift member sendOnChange, which function ArdiaDemo\.sendOnChange already generates/);
   assert.doesNotThrow(() => validateModuleDomain("demo", moduleDomain({ ArdiaDemo: { functions: { sendOnChange: fn() }, events: { onChange: { payload: "void", mac: "absent", desktop: "custom", windows: "absent" } } } })));
 });

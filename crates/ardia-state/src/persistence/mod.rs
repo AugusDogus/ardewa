@@ -1,6 +1,7 @@
 pub mod documents;
 pub mod guard;
 pub mod migrations;
+pub mod pin_guard;
 pub mod session;
 
 use serde_json::Value;

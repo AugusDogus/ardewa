@@ -1,5 +1,5 @@
-use ardia_state::Action;
 use ardia_state::model::TabPin;
+use ardia_state::{Action, TabId};
 use gpui::AppContext as _;
 use gpui::TestAppContext;
 
@@ -60,6 +60,34 @@ fn leaving_a_playing_tab_shows_the_sidebar_player_and_going_back_ends_it(cx: &mu
             .any(|call| matches!(call, HostCall::MediaAction { .. })),
         "going back never touches playback"
     );
+}
+
+#[gpui::test]
+fn the_sidebar_player_has_room_above_it_with_new_tab_at_the_top(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    browser.act(
+        cx,
+        Action::UpdateSettings {
+            patch: ardia_state::settings::SettingsPatch::new().set("newTabButtonPosition", "top"),
+            from_sync: false,
+        },
+    );
+    let first = browser.active();
+    let music = browser.new_tab(cx, "https://music.example.com/play");
+    for n in 0..20 {
+        browser.new_tab(cx, &format!("https://example.com/{n}"));
+    }
+    browser.act(cx, Action::ActivateTab { tab: music.clone() });
+    browser
+        .host
+        .set_now_playing(&music, Some(playing()), crate::media::mini_player::now_ms());
+    browser.act(cx, Action::ActivateTab { tab: first });
+    browser.redraw(cx);
+
+    let list = browser.bounds(cx, "sidebar-list").expect("sidebar list");
+    let card = browser.bounds(cx, "sidebar-player").expect("media card");
+    let gap = crate::scale::points(card.top() - list.bottom());
+    assert!((gap - crate::media::sidebar_player::SLOT_PAD).abs() < 0.5);
 }
 
 #[gpui::test]
@@ -254,11 +282,143 @@ fn a_shared_tab_shows_the_share_bar_until_dismissed(cx: &mut TestAppContext) {
         browser.redraw(cx);
     }
     assert!(browser.bounds(cx, "share-bar").is_some());
-    browser.host.dismiss_share_bar(capturer, tab);
+    browser
+        .host
+        .dismiss_share_bar(capturer.clone(), tab.clone());
     browser.redraw(cx);
     std::thread::sleep(std::time::Duration::from_millis(200));
     browser.redraw(cx);
     assert!(browser.bounds(cx, "share-bar").is_none());
+    assert!(
+        badge_on(&browser, cx, &tab),
+        "dismissing the bar keeps the share going"
+    );
+    assert!(badge_on(&browser, cx, &capturer));
+}
+
+#[gpui::test]
+fn a_capture_badge_hides_the_peek_mark_it_would_share_a_corner_with(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    let shared = browser.active();
+    let capturer = browser.new_tab(cx, "https://meet.example/room");
+    let mark: &'static str = Box::leak(format!("peek-mark:{}", capturer.as_str()).into_boxed_str());
+    browser.act(
+        cx,
+        Action::OpenPeek {
+            window: browser.window.clone(),
+            url: "https://peek.example/page".into(),
+            source: Some(capturer.clone()),
+        },
+    );
+    assert!(browser.bounds(cx, mark).is_some());
+    share_into(&browser, cx, &shared, &capturer);
+    assert!(badge_on(&browser, cx, &capturer));
+    assert!(browser.bounds(cx, mark).is_none());
+}
+
+#[gpui::test]
+fn a_capture_badge_hides_the_engine_mark_it_would_share_a_corner_with(cx: &mut TestAppContext) {
+    let browser = Browser::open_with(cx, |host| host.set_webkit(true, false, false));
+    let shared = browser.active();
+    let capturer = browser.new_tab(cx, "https://app.example/call");
+    browser.act(
+        cx,
+        Action::UpdateSettings {
+            patch: ardia_state::settings::SettingsPatch::new().set(
+                "websiteEngines",
+                serde_json::json!({ "https://app.example": "webkit" }),
+            ),
+            from_sync: false,
+        },
+    );
+    browser.redraw(cx);
+    assert!(browser.bounds(cx, "engine-mark:safari").is_some());
+    share_into(&browser, cx, &shared, &capturer);
+    assert!(badge_on(&browser, cx, &capturer));
+    assert!(browser.bounds(cx, "engine-mark:safari").is_none());
+}
+
+fn share_into(
+    browser: &Browser,
+    cx: &mut TestAppContext,
+    shared: &ardia_state::TabId,
+    capturer: &ardia_state::TabId,
+) {
+    browser.host.set_share_bar(
+        shared,
+        capturer,
+        crate::media::share::TabShare {
+            captured: shared.clone(),
+            origin: "https://meet.example".into(),
+            dismissed: Default::default(),
+        },
+    );
+    for _ in 0..3 {
+        browser.redraw(cx);
+    }
+}
+
+fn badge_on(browser: &Browser, cx: &mut TestAppContext, tab: &ardia_state::TabId) -> bool {
+    let selector: &'static str =
+        Box::leak(format!("capture-badge:{}", tab.as_str()).into_boxed_str());
+    browser.bounds(cx, selector).is_some()
+}
+
+#[gpui::test]
+fn the_shared_tab_and_the_tab_sharing_it_carry_the_screen_share_badge_in_the_sidebar(
+    cx: &mut TestAppContext,
+) {
+    let browser = Browser::open(cx);
+    let shared = browser.active();
+    let capturer = browser.new_tab(cx, "https://meet.example/room");
+    let bystander = browser.new_tab(cx, "https://news.example/");
+    browser.act(
+        cx,
+        Action::ActivateTab {
+            tab: shared.clone(),
+        },
+    );
+    share_into(&browser, cx, &shared, &capturer);
+    assert!(badge_on(&browser, cx, &shared));
+    assert!(badge_on(&browser, cx, &capturer));
+    assert!(!badge_on(&browser, cx, &bystander));
+}
+
+#[gpui::test]
+fn a_pinned_tile_being_shared_carries_the_screen_share_badge(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    let shared = browser.new_tab(cx, "https://docs.example/");
+    browser.act(
+        cx,
+        Action::SetPin {
+            tab: shared.clone(),
+            pin: Some(TabPin::TILE),
+        },
+    );
+    let capturer = browser.new_tab(cx, "https://meet.example/room");
+    share_into(&browser, cx, &shared, &capturer);
+    assert!(badge_on(&browser, cx, &shared));
+}
+
+#[gpui::test]
+fn the_share_bar_says_who_sees_what_on_one_line(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    let tab = browser.active();
+    let capturer = browser.new_tab(cx, "https://meet.example/room");
+    browser.act(cx, Action::ActivateTab { tab: tab.clone() });
+    share_into(&browser, cx, &tab, &capturer);
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    browser.redraw(cx);
+    let bar = browser.bounds(cx, "share-bar").expect("the share bar");
+    let label = browser.bounds(cx, "share-bar-label").expect("its label");
+    assert!(
+        label.size.height < gpui::px(24.),
+        "the label wraps onto several lines: {label:?}"
+    );
+    assert!(
+        label.top() >= bar.top() && label.bottom() <= bar.bottom(),
+        "{label:?} spills out of {bar:?}"
+    );
 }
 
 #[gpui::test]
@@ -335,6 +495,58 @@ fn a_webkit_page_asking_to_share_is_offered_no_tabs(cx: &mut TestAppContext) {
     );
 }
 
+#[gpui::test]
+fn the_share_picker_offers_no_webkit_tab_to_share(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    let asking = browser.active();
+    let chromium = browser.new_tab(cx, "https://docs.example/notes");
+    let webkit = browser.new_tab(cx, "https://video.example/watch");
+    for tab in [&asking, &chromium, &webkit] {
+        browser.act(
+            cx,
+            Action::UpdatePage {
+                tab: tab.clone(),
+                update: ardia_state::PageUpdate {
+                    url: Some(
+                        browser
+                            .state()
+                            .tab(tab.as_str())
+                            .map(|t| t.url.clone())
+                            .filter(|url| url.starts_with("https:"))
+                            .unwrap_or_else(|| "https://meet.example/room".into()),
+                    ),
+                    ..Default::default()
+                },
+            },
+        );
+    }
+    browser.act(
+        cx,
+        Action::SetEngine {
+            tab: webkit.clone(),
+            engine: Some(ardia_state::model::PageEngine::Webkit),
+        },
+    );
+    browser.act(
+        cx,
+        Action::ActivateTab {
+            tab: asking.clone(),
+        },
+    );
+    browser.host.set_display_request(&asking, display_request());
+    browser.redraw(cx);
+    let card = |tab: &TabId| -> &'static str {
+        Box::leak(format!("share-card:tab:{tab}").into_boxed_str())
+    };
+    assert!(browser.bounds(cx, "share-picker").is_some());
+    assert!(browser.bounds(cx, card(&asking)).is_some());
+    assert!(browser.bounds(cx, card(&chromium)).is_some());
+    assert!(
+        browser.bounds(cx, card(&webkit)).is_none(),
+        "a tab whose page is in WebKit can't be captured, so it gets no card"
+    );
+}
+
 fn scratch_dir(tag: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("ardia-ui-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -384,16 +596,20 @@ fn a_drop_installs_nothing_unless_every_file_is_a_crx_on_disk(cx: &mut TestAppCo
     std::fs::write(&page, b"<p>").unwrap();
     let folder = root.join("folder.crx");
     std::fs::create_dir(&folder).unwrap();
-    let socket = root.join("socket.crx");
-    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-    let refused: [Vec<std::path::PathBuf>; 6] = [
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut refused: Vec<Vec<std::path::PathBuf>> = vec![
         vec![crx, page],
         vec![root.join("missing.crx")],
         vec![folder],
-        vec![socket],
         vec![std::path::PathBuf::from("relative.crx")],
         vec![],
     ];
+    #[cfg(unix)]
+    let socket = root.join("socket.crx");
+    #[cfg(unix)]
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    #[cfg(unix)]
+    refused.push(vec![socket]);
     for paths in refused {
         assert!(
             drop_paths(cx, &paths).is_empty(),
@@ -502,4 +718,186 @@ fn the_sidebar_players_close_button_sits_concentric_in_the_cards_corner(cx: &mut
         (top - want).abs() < 0.5 && (right - want).abs() < 0.5,
         "close button insets: top {top}, right {right}, want {want} on both"
     );
+}
+
+fn meet_call() -> NowPlaying {
+    NowPlaying::sanitized(&serde_json::json!({
+        "title": "Meet - abc-defg-hij",
+        "playbackState": "playing",
+        "position": 0.0,
+        "duration": null,
+        "playbackRate": 1.0,
+        "timestamp": crate::media::mini_player::now_ms(),
+        "hasVideo": true,
+        "actions": [],
+        "controllable": true,
+    }))
+    .expect("a report")
+}
+
+fn on_a_call(browser: &Browser, tab: &ardia_state::TabId) {
+    browser.host.set_media_access(
+        tab,
+        crate::host_data::MediaCapture {
+            camera: true,
+            microphone: true,
+            screen: false,
+        },
+    );
+}
+
+fn leaked(text: String) -> &'static str {
+    Box::leak(text.into_boxed_str())
+}
+
+#[gpui::test]
+fn a_call_card_trades_pause_and_skips_for_the_tabs_mute(cx: &mut TestAppContext) {
+    let sharing = super::page_chrome_counts::sharing_on("call-card");
+    let browser = Browser::open(cx);
+    let first = browser.active();
+    let meet = browser.new_tab(cx, "https://meet.google.com/abc-defg-hij");
+    browser.act(cx, Action::ActivateTab { tab: meet.clone() });
+    on_a_call(&browser, &meet);
+    browser.host.set_now_playing(
+        &meet,
+        Some(meet_call()),
+        crate::media::mini_player::now_ms(),
+    );
+    browser.act(cx, Action::ActivateTab { tab: first });
+    browser.redraw(cx);
+    assert!(browser.bounds(cx, "sidebar-player").is_some());
+    let profile = browser
+        .state()
+        .window(browser.window.as_str())
+        .expect("window")
+        .profile_id
+        .clone();
+    let key = format!("sidebar-player:{}:{}", browser.window, profile);
+    for gone in ["back", "ahead", "play:true", "play:false"] {
+        assert!(
+            browser
+                .bounds(cx, leaked(format!("{key}:{gone}")))
+                .is_none(),
+            "a call has no {gone} button"
+        );
+    }
+    browser.click(cx, leaked(format!("{key}:call-mute")));
+    let state = browser.state();
+    let tab = state.tab(meet.as_str()).expect("the call's tab");
+    assert!(
+        ardia_state::mute::silenced(&state, tab),
+        "the call card's button mutes the tab"
+    );
+    assert!(
+        !browser
+            .host
+            .calls()
+            .iter()
+            .any(|call| matches!(call, HostCall::MediaAction { .. })),
+        "the call is never paused or skipped"
+    );
+    let taken = super::page_chrome_counts::taken(&sharing);
+    assert_eq!(taken("media_card_call_mutes"), 1);
+}
+
+#[gpui::test]
+fn a_live_stream_sharing_the_screen_keeps_its_playback_controls(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    let first = browser.active();
+    let radio = browser.new_tab(cx, "https://radio.example.com/live");
+    browser.act(cx, Action::ActivateTab { tab: radio.clone() });
+    browser.host.set_media_access(
+        &radio,
+        crate::host_data::MediaCapture {
+            camera: false,
+            microphone: false,
+            screen: true,
+        },
+    );
+    let mut stream = meet_call();
+    stream.actions = vec!["play".into(), "pause".into()];
+    browser
+        .host
+        .set_now_playing(&radio, Some(stream), crate::media::mini_player::now_ms());
+    browser.act(cx, Action::ActivateTab { tab: first });
+    browser.redraw(cx);
+    let profile = browser
+        .state()
+        .window(browser.window.as_str())
+        .expect("window")
+        .profile_id
+        .clone();
+    let key = format!("sidebar-player:{}:{}", browser.window, profile);
+    for kept in ["play:true", "play:false", "back", "ahead"] {
+        assert!(
+            browser
+                .bounds(cx, leaked(format!("{key}:{kept}")))
+                .is_some(),
+            "a live stream keeps its {kept} button"
+        );
+    }
+    assert!(
+        browser
+            .bounds(cx, leaked(format!("{key}:call-mute")))
+            .is_none()
+    );
+}
+
+#[gpui::test]
+fn a_pinned_calls_hover_player_shows_mute_not_pause_or_skips(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    let meet = browser.new_tab(cx, "https://meet.google.com/abc-defg-hij");
+    browser.new_tab(cx, "https://example.org/");
+    browser.act(
+        cx,
+        Action::SetPin {
+            tab: meet.clone(),
+            pin: Some(TabPin::TILE),
+        },
+    );
+    on_a_call(&browser, &meet);
+    browser.host.set_now_playing(
+        &meet,
+        Some(meet_call()),
+        crate::media::mini_player::now_ms(),
+    );
+    browser.settle_rows(cx);
+    let tile = browser
+        .bounds(cx, leaked(format!("tile:{}", meet.as_str())))
+        .expect("the tile");
+    let mut visual = gpui::VisualTestContext::from_window(browser.handle.into(), cx);
+    visual.simulate_mouse_move(tile.center(), None, gpui::Modifiers::none());
+    visual.run_until_parked();
+    visual.simulate_mouse_move(
+        tile.center() + gpui::point(gpui::px(2.), gpui::px(0.)),
+        None,
+        gpui::Modifiers::none(),
+    );
+    let mut waited = 0;
+    while visual.debug_bounds("mini-player").is_none() {
+        visual
+            .executor()
+            .advance_clock(std::time::Duration::from_millis(10));
+        visual.run_until_parked();
+        waited += 10;
+        assert!(
+            waited < 3000,
+            "the hover player shows once the pointer rests"
+        );
+    }
+    let key = format!("mini:{}:{}", browser.window, meet);
+    assert!(
+        visual
+            .debug_bounds(leaked(format!("{key}:call-mute")))
+            .is_some(),
+        "the call's hover player offers the tab's mute"
+    );
+    for gone in ["back", "play", "ahead"] {
+        assert!(
+            visual
+                .debug_bounds(leaked(format!("{key}:{gone}")))
+                .is_none(),
+            "a call's hover player has no {gone} button"
+        );
+    }
 }

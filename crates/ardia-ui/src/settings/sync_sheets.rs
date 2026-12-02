@@ -224,7 +224,7 @@ fn phrase_input(
                 }
                 cx.notify();
             }
-            InputEvent::Cancel => close(view, window, cx),
+            InputEvent::Cancel => view.dismiss_top(window, cx),
             _ => {}
         },
     ));

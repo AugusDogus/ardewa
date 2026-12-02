@@ -4563,6 +4563,38 @@ impl ScrollHandle {
         self.0.borrow().bounds
     }
 
+    #[allow(missing_docs)]
+    pub fn bounds_snapshot(&self) -> (Bounds<Pixels>, Vec<Bounds<Pixels>>) {
+        let state = self.0.borrow();
+        (state.bounds, state.child_bounds.clone())
+    }
+
+    #[allow(missing_docs)]
+    pub fn set_bounds_translated(
+        &self,
+        bounds: Bounds<Pixels>,
+        child_bounds: &[Bounds<Pixels>],
+        offset: Point<Pixels>,
+    ) {
+        let mut state = self.0.borrow_mut();
+        state.bounds = Bounds {
+            origin: bounds.origin + offset,
+            size: bounds.size,
+        };
+        state.child_bounds = child_bounds
+            .iter()
+            .map(|child| Bounds {
+                origin: child.origin + offset,
+                size: child.size,
+            })
+            .collect();
+    }
+
+    #[allow(missing_docs)]
+    pub fn has_pending_scroll(&self) -> bool {
+        self.0.borrow().active_item.is_some()
+    }
+
     /// Get the bounds for a specific child.
     pub fn bounds_for_item(&self, ix: usize) -> Option<Bounds<Pixels>> {
         self.0.borrow().child_bounds.get(ix).cloned()

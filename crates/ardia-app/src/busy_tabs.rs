@@ -470,7 +470,7 @@ impl AppCoordinator {
         })
     }
 
-    pub(crate) fn tend_busy_tabs(&self, state: &BrowserState, now: Millis) {
+    pub(crate) fn begin_busy_tick(&self, state: &BrowserState, now: Millis) -> Option<u64> {
         let watching = self.watching_busy_tabs(state);
         {
             let mut bridge = self.bridge.lock();
@@ -479,17 +479,20 @@ impl AppCoordinator {
                 .get_or_insert(state.settings.busy_tab_warnings);
             let due = busy.last_tick_at.is_none_or(|at| now - at >= BUSY_TICK_MS);
             if !watching || busy.unsupported || busy.ticking || !due {
-                return;
+                return None;
             }
         }
         let shown = self.shown_family(state);
         if !self.has_hidden_loaded_tab(state, &shown) {
-            return;
+            return None;
         }
         let bound: Vec<TabId> = self.bridge.lock().tabs.lefts();
-        {
+        let generation = {
             let mut bridge = self.bridge.lock();
             let busy = &mut bridge.lifecycle.busy;
+            if busy.unsupported || busy.ticking {
+                return None;
+            }
             busy.ticking = true;
             busy.last_tick_at = Some(now);
             busy.hidden_since
@@ -506,9 +509,27 @@ impl AppCoordinator {
             }
             busy.quiet_until.retain(|_, until| *until > now);
             busy.kept_tabs.retain(|id| state.tab(id.as_str()).is_some());
-        }
+            busy.generation
+        };
+        Some(generation)
+    }
+
+    pub(crate) fn finish_busy_tick(
+        &self,
+        readings: Option<Vec<CpuReading>>,
+        now: Millis,
+        generation: u64,
+    ) {
         ardia_telemetry::counts::count("busy_tab_watch_ticks");
-        let generation = self.bridge.lock().lifecycle.busy.generation;
+        self.busy_tick_read(readings, now, generation);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tend_busy_tabs(&self, state: &BrowserState, now: Millis) {
+        let Some(generation) = self.begin_busy_tick(state, now) else {
+            return;
+        };
+        ardia_telemetry::counts::count("busy_tab_watch_ticks");
         let (done, read) = futures::channel::oneshot::channel();
         let sampling = std::thread::Builder::new()
             .name("ardia-child-cpu".into())

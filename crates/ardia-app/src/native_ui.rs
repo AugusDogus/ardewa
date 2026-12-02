@@ -187,16 +187,25 @@ mod mac {
         Some(png.to_vec())
     }
 
-    pub fn move_to_trash(path: &str) -> bool {
+    pub fn move_to_trash(path: &str) -> super::Trashed {
         let manager = NSFileManager::defaultManager();
         let ns_path = NSString::from_str(path);
         if !manager.fileExistsAtPath(&ns_path) {
-            return false;
+            return super::Trashed::NotMoved;
         }
         let url = NSURL::fileURLWithPath(&ns_path);
-        manager
-            .trashItemAtURL_resultingItemURL_error(&url, None)
-            .is_ok()
+        let mut landed: Option<Retained<NSURL>> = None;
+        if manager
+            .trashItemAtURL_resultingItemURL_error(&url, Some(&mut landed))
+            .is_err()
+        {
+            return super::Trashed::NotMoved;
+        }
+        super::Trashed::Moved {
+            landed: landed
+                .and_then(|landed| landed.path())
+                .map(|path| path.to_string()),
+        }
     }
 }
 
@@ -237,15 +246,29 @@ pub fn file_icon_png(path: &str, points: f64) -> Option<Vec<u8>> {
     None
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Trashed {
+    NotMoved,
+    Moved { landed: Option<String> },
+}
+
+impl Trashed {
+    pub fn moved(&self) -> bool {
+        matches!(self, Trashed::Moved { .. })
+    }
+}
+
+pub type MoveToTrash = fn(&str) -> Trashed;
+
 #[cfg(target_os = "macos")]
-pub fn move_to_trash(path: &str) -> bool {
+pub fn move_to_trash(path: &str) -> Trashed {
     mac::move_to_trash(path)
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn move_to_trash(path: &str) -> bool {
+pub fn move_to_trash(path: &str) -> Trashed {
     let _ = path;
-    false
+    Trashed::NotMoved
 }
 
 #[cfg(test)]
@@ -306,5 +329,17 @@ mod tests {
         assert_eq!(picked(&["a".to_owned()], -1), None);
         assert_eq!(picked(&["a".to_owned()], 3), None);
         assert_eq!(picked(&["a".to_owned()], 0).as_deref(), Some("a"));
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod file_icon_tests {
+    #[test]
+    fn a_file_icon_is_drawn_as_png_bytes() {
+        let dir = tempfile::tempdir().expect("dir");
+        let file = dir.path().join("report.pdf");
+        std::fs::write(&file, b"%PDF-1.4").expect("file");
+        let png = super::file_icon_png(&file.to_string_lossy(), 16.0).expect("an icon");
+        assert!(png.starts_with(&[0x89, b'P', b'N', b'G']), "PNG bytes");
     }
 }

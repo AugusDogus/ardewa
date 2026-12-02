@@ -16,6 +16,7 @@
 #include "base/strings/utf_string_conversions.h"
 #include "base/time/time.h"
 #include "base/types/expected.h"
+#include "chrome/browser/ardia/ac_engine.h"
 #include "chrome/browser/devtools/devtools_availability_checker.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/ui/browser_window/public/browser_collection_observer.h"
@@ -299,4 +300,35 @@ base::DictValue ConsoleRingTotals() {
       .Set("rings", Clamped(counts.rings));
 }
 
+}
+
+AC_ARGS_CALL(ac_cli_console_delta) {
+  ardia::Reply out = call.TakeReply();
+  std::optional<int> tab = call.args().FindInt("tab");
+  content::WebContents* contents = tab ? ardia::TabWithId(*tab) : nullptr;
+  if (!contents) {
+    return out.Error("no such tab");
+  }
+  constexpr double kMaxWatermark = 9007199254740991.0;
+  const auto whole = [&](std::optional<double> value) {
+    return !value || (*value >= 0 && *value <= kMaxWatermark &&
+                      *value == static_cast<double>(
+                                    static_cast<uint64_t>(*value)));
+  };
+  const std::optional<double> after = call.args().FindDouble("after");
+  const std::optional<double> generation =
+      call.args().FindDouble("generation");
+  const std::optional<int> limit = call.args().FindInt("limit");
+  if (!whole(after) || !whole(generation) ||
+      (limit && (*limit < 1 ||
+                 *limit > static_cast<int>(ardia::kConsoleDeltaMax)))) {
+    return out.Error("bad watermark, generation or limit");
+  }
+  base::expected<base::DictValue, std::string> delta = ardia::ConsoleDelta(
+      contents, after ? static_cast<uint64_t>(*after) : 0, generation,
+      limit ? static_cast<size_t>(*limit) : ardia::kConsoleDeltaMax);
+  if (!delta.has_value()) {
+    return out.Error(delta.error());
+  }
+  out.Send(std::move(delta.value()));
 }

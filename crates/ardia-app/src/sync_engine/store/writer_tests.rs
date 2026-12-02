@@ -685,6 +685,8 @@ fn batch(id: i64) -> ardia_state::sync_engine::apply_batches::ApplyBatch {
         ok: None,
         cut: None,
         k,
+        settled: std::collections::HashSet::new(),
+        superseded: std::collections::HashSet::new(),
     }
 }
 
@@ -1614,6 +1616,46 @@ fn a_snapshot_over_the_read_cap_is_never_published_and_the_last_generation_stays
     assert!(again.head().same_contents(&landed));
     assert_eq!(again.head().id.generation, generation);
     assert_eq!(std::fs::read(root.join(CURRENT)).unwrap(), current);
+}
+
+#[test]
+fn an_oversized_compaction_is_refused_before_any_snapshot_is_built() {
+    let _started = crate::telemetry::test_client::start(true);
+    oversized_writes_counted();
+    let at = tempfile::tempdir().unwrap();
+    let (_fs, mut store) = small_reads_at(at.path());
+    for scope in ["a", "b", "c"] {
+        commit_scope(&mut store, scope, &bulky_scope(scope, 5)).unwrap();
+    }
+    let before = store.head().clone();
+    let bodies = || super::fold::SNAPSHOT_BODIES.with(std::cell::Cell::get);
+    let built = bodies();
+    let refused = store.compact(before.id);
+    assert!(matches!(refused, Err(CommitError::Io(_))), "{refused:?}");
+    assert_eq!(
+        bodies(),
+        built,
+        "measured from the head before any copy was made"
+    );
+    assert_eq!(oversized_writes_counted(), 1);
+    assert!(store.head().same_contents(&before));
+}
+
+#[test]
+fn a_compaction_that_fits_writes_the_length_it_measured() {
+    let _quiet = crate::telemetry::test_client::quiet_unless_counting();
+    let at = tempfile::tempdir().unwrap();
+    let (fs, mut store) = small_reads_at(at.path());
+    commit_scope(&mut store, "a", &bulky_scope("a", 1)).unwrap();
+    commit_scope(&mut store, "b", &bulky_scope("b", 1)).unwrap();
+    let before = store.head().clone();
+    let compacted = store.compact(before.id).unwrap();
+    assert_eq!(compacted.generation, before.id.generation + 1);
+    assert!(store.head().same_contents(&before));
+    drop(store);
+    let mut again = SyncStore::open(at.path(), fs).unwrap();
+    again.unlock(keys()).unwrap();
+    assert!(again.head().same_contents(&before));
 }
 
 #[test]

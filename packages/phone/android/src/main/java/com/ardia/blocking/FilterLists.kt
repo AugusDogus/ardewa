@@ -442,7 +442,7 @@ class FilterLists(
             val source = sourceFile(id)
             val size = source.length()
             val modified = source.lastModified()
-            var list = if (limit.maxRulesPerList > 0) CompiledListFile.read(compiledFile(id), size, modified, limit) else null
+            var list = if (limit.maxRulesPerList > 0) CompiledListFile.read(compiledFile(id), id, size, modified, limit) else null
             if (list != null) {
                 reused++
             } else {

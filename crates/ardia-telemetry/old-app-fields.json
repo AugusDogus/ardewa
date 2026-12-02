@@ -1443,6 +1443,8 @@
    "sync_cycle_longest_ms",
    "sync_cycle_ms",
    "sync_cycles",
+   "sync_extension_held_installs",
+   "sync_extension_hold_unsaved",
    "sync_folder_kept_at_turn_on",
    "sync_folder_move_refusals",
    "sync_folder_moves",

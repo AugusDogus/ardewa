@@ -1,11 +1,85 @@
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path};
+
+use base64::Engine as _;
 
 use serde_json::{Map, Value, json};
 
+#[cfg(unix)]
+use crate::plugins::beneath::Folder;
+
+#[cfg(unix)]
+struct PackageFolder(Folder);
+
+#[cfg(unix)]
+impl PackageFolder {
+    fn open(path: &Path) -> Option<Self> {
+        Folder::open_chosen(path).ok().map(Self)
+    }
+
+    fn read_path_bounded(&self, relative: &str, limit: usize) -> Option<Vec<u8>> {
+        self.0.read_path_bounded(relative, limit).ok().flatten()
+    }
+}
+
+#[cfg(not(unix))]
+struct PackageFolder(std::path::PathBuf);
+
+#[cfg(not(unix))]
+impl PackageFolder {
+    fn open(path: &Path) -> Option<Self> {
+        let root = std::fs::canonicalize(path).ok()?;
+        root.is_dir().then_some(Self(root))
+    }
+
+    fn read_path_bounded(&self, relative: &str, limit: usize) -> Option<Vec<u8>> {
+        let mut cur = self.0.clone();
+        let mut parts = 0usize;
+        for component in Path::new(relative).components() {
+            match component {
+                Component::CurDir => {}
+                Component::Normal(part) => {
+                    cur.push(part);
+                    let meta = std::fs::symlink_metadata(&cur).ok()?;
+                    if meta.file_type().is_symlink() {
+                        return None;
+                    }
+                    parts += 1;
+                }
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+            }
+        }
+        if parts == 0 {
+            return None;
+        }
+        let crate::opened_file::Opened::File(file, meta) =
+            crate::opened_file::open(&cur, crate::opened_file::Links::Refuse)
+        else {
+            return None;
+        };
+        if !meta.is_file() || meta.len() > limit as u64 {
+            return None;
+        }
+        let resolved = crate::opened_file::opened_path(&file)?;
+        if !resolved.starts_with(&self.0) {
+            return None;
+        }
+        crate::opened_file::read_limited(file, limit as u64)
+    }
+}
+
 pub const MANIFEST_UNREADABLE: &str = "Manifest file is missing or unreadable";
-const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ICON_BYTES: usize = 1024 * 1024;
+const MAX_ICON_SIDE: u32 = 512;
+const MAX_ICON_DECODE: u64 = 8 * 1024 * 1024;
 const ICON_SIZE: i64 = 128;
-const ICON_TYPES: [&str; 8] = ["png", "jpg", "jpeg", "gif", "svg", "webp", "ico", "bmp"];
+const ICON_PREVIEW: u32 = 128;
+const ICON_TYPES: [&str; 6] = ["png", "jpg", "jpeg", "gif", "ico", "bmp"];
+const PREVIEWED: [image::ImageFormat; 3] = [
+    image::ImageFormat::Png,
+    image::ImageFormat::Jpeg,
+    image::ImageFormat::Bmp,
+];
 
 fn strip_relaxed_json(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
@@ -60,12 +134,9 @@ fn strip_relaxed_json(text: &str) -> String {
     out
 }
 
-fn load_object(path: &Path) -> Option<Map<String, Value>> {
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_MANIFEST_BYTES {
-        return None;
-    }
-    let text = std::fs::read_to_string(path).ok()?;
+fn load_object(folder: &PackageFolder, relative: &str) -> Option<Map<String, Value>> {
+    let bytes = folder.read_path_bounded(relative, MAX_MANIFEST_BYTES)?;
+    let text = String::from_utf8(bytes).ok()?;
     let text = text.trim_start_matches('\u{feff}');
     let value: Value = serde_json::from_str(text)
         .or_else(|_| serde_json::from_str(&strip_relaxed_json(text)))
@@ -82,8 +153,10 @@ fn valid_messages(messages: &Map<String, Value>) -> bool {
         .all(|entry| entry.get("message").is_some_and(Value::is_string))
 }
 
-fn messages(folder: &Path, manifest: &Map<String, Value>) -> Result<Map<String, Value>, String> {
-    let locales = folder.join("_locales");
+fn messages(
+    folder: &PackageFolder,
+    manifest: &Map<String, Value>,
+) -> Result<Map<String, Value>, String> {
     let mut candidates: Vec<String> = vec!["en_US".into(), "en".into()];
     if let Some(default) = manifest.get("default_locale").and_then(Value::as_str) {
         candidates.push(default.to_owned());
@@ -96,7 +169,7 @@ fn messages(folder: &Path, manifest: &Map<String, Value>) -> Result<Map<String, 
             continue;
         }
         loaded.push(locale.clone());
-        let Some(found) = load_object(&locales.join(&locale).join("messages.json")) else {
+        let Some(found) = load_object(folder, &format!("_locales/{locale}/messages.json")) else {
             continue;
         };
         if !valid_messages(&found) {
@@ -156,27 +229,54 @@ fn icon_path(icons: Option<&Value>, size: i64) -> Option<String> {
     }
 }
 
-pub fn contained_icon(folder: &Path, relative: &str) -> Option<PathBuf> {
-    let relative = relative.trim_start_matches('/');
-    if relative.is_empty() {
-        return None;
+fn icon_relative(relative: &str) -> Option<String> {
+    let rel = Path::new(relative.trim_start_matches('/'));
+    let mut parts = Vec::new();
+    for component in rel.components() {
+        match component {
+            Component::Normal(part) => parts.push(part.to_str()?),
+            Component::CurDir => {}
+            _ => return None,
+        }
     }
-    let rel = Path::new(relative);
-    if rel
-        .components()
-        .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
+    let extension = rel.extension()?.to_str()?.to_ascii_lowercase();
+    (ICON_TYPES.contains(&extension.as_str()) && !parts.is_empty()).then(|| parts.join("/"))
+}
+
+fn icon_preview(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    if !reader
+        .format()
+        .is_some_and(|format| PREVIEWED.contains(&format))
     {
         return None;
     }
-    let extension = rel.extension()?.to_str()?.to_ascii_lowercase();
-    if !ICON_TYPES.contains(&extension.as_str()) {
-        return None;
-    }
-    let path = folder.join(rel);
-    std::fs::metadata(&path)
-        .ok()
-        .filter(|m| m.is_file() && m.len() > 0)
-        .map(|_| path)
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_ICON_SIDE);
+    limits.max_image_height = Some(MAX_ICON_SIDE);
+    limits.max_alloc = Some(MAX_ICON_DECODE);
+    reader.limits(limits);
+    let decoded = reader.decode().ok()?;
+    let shown = if decoded.width() > ICON_PREVIEW || decoded.height() > ICON_PREVIEW {
+        decoded.thumbnail(ICON_PREVIEW, ICON_PREVIEW)
+    } else {
+        decoded
+    };
+    let mut png = Vec::new();
+    shown
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .ok()?;
+    Some(png)
+}
+
+fn icon_data(folder: &PackageFolder, relative: &str) -> Option<String> {
+    let bytes = folder
+        .read_path_bounded(&icon_relative(relative)?, MAX_ICON_BYTES)
+        .filter(|bytes| !bytes.is_empty())?;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(icon_preview(&bytes)?);
+    Some(format!("data:image/png;base64,{encoded}"))
 }
 
 fn strings(list: Option<&Value>) -> Vec<String> {
@@ -196,16 +296,19 @@ fn host_pattern(text: &str) -> bool {
 }
 
 pub fn new_tab_page(folder: &Path) -> Option<String> {
-    let manifest = load_object(&folder.join("manifest.json"))?;
-    messages(folder, &manifest).ok()?;
+    let folder = PackageFolder::open(folder)?;
+    let manifest = load_object(&folder, "manifest.json")?;
+    messages(&folder, &manifest).ok()?;
     ardia_state::new_tab_extensions::manifest_new_tab_page(&Value::Object(manifest))
 }
 
-pub fn inspect_unpacked(folder: &Path) -> Value {
-    let Some(manifest) = load_object(&folder.join("manifest.json")) else {
+pub fn inspect_unpacked(path: &Path) -> Value {
+    let Some((folder, manifest)) = PackageFolder::open(path)
+        .and_then(|folder| load_object(&folder, "manifest.json").map(|found| (folder, found)))
+    else {
         return json!({ "error": MANIFEST_UNREADABLE });
     };
-    let messages = match messages(folder, &manifest) {
+    let messages = match messages(&folder, &manifest) {
         Ok(messages) => messages,
         Err(error) => return json!({ "error": error }),
     };
@@ -234,8 +337,7 @@ pub fn inspect_unpacked(folder: &Path) -> Value {
         }
     }
     let icon = icon_path(manifest.get("icons"), ICON_SIZE)
-        .and_then(|relative| contained_icon(folder, &relative))
-        .map(|path| path.to_string_lossy().into_owned());
+        .and_then(|relative| icon_data(&folder, &relative));
     let warnings = ardia_state::extension_rules::permission_warnings(&permissions, &hosts);
     json!({
         "name": localize(manifest.get("name"), &messages).unwrap_or_default(),
@@ -244,13 +346,14 @@ pub fn inspect_unpacked(folder: &Path) -> Value {
         "permissions": permissions,
         "hostPermissions": hosts,
         "warnings": warnings,
-        "path": folder.to_string_lossy(),
+        "path": path.to_string_lossy(),
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn folder(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -262,6 +365,26 @@ mod tests {
         dir
     }
 
+    fn png_of(width: u32, height: u32) -> Vec<u8> {
+        let mut png = Vec::new();
+        image::DynamicImage::new_rgba8(width, height)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        png
+    }
+
+    fn preview_side(uri: &Value) -> (u32, u32) {
+        let encoded = uri
+            .as_str()
+            .and_then(|uri| uri.strip_prefix("data:image/png;base64,"))
+            .expect("a PNG data URI");
+        let png = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .unwrap();
+        let shown = image::load_from_memory_with_format(&png, image::ImageFormat::Png).unwrap();
+        (shown.width(), shown.height())
+    }
+
     #[test]
     fn reads_name_hosts_permissions_and_icon_like_the_old_reader() {
         let dir = folder("full");
@@ -271,14 +394,15 @@ mod tests {
             r#"{ "appName": { "message": "Tidy Tabs" } }"#,
         )
         .unwrap();
-        std::fs::write(dir.join("icon128.png"), [1u8, 2, 3]).unwrap();
+        std::fs::create_dir_all(dir.join("art")).unwrap();
+        std::fs::write(dir.join("art/icon128.png"), png_of(300, 150)).unwrap();
         std::fs::write(
             dir.join("manifest.json"),
             r#"{
               // a comment
               "name": "__MSG_appName__",
               "version": "1.2",
-              "icons": { "16": "nope.png", "128": "icon128.png", },
+              "icons": { "16": "nope.png", "128": "./art/icon128.png", },
               "permissions": ["tabs", "https://a.com/*"],
               "host_permissions": ["https://a.com/*", "https://b.com/*"],
               "content_scripts": [{ "matches": ["https://c.com/*"] }],
@@ -300,7 +424,8 @@ mod tests {
                 "Read your browsing history"
             ])
         );
-        assert!(info["icon"].as_str().unwrap().ends_with("icon128.png"));
+        assert_eq!(preview_side(&info["icon"]), (128, 64));
+        assert_eq!(info["path"], dir.to_string_lossy().as_ref());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -318,13 +443,143 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn fifo(path: &Path) {
+        let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    }
+
+    fn within_seconds<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+        let (sent, got) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sent.send(work());
+        });
+        got.recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the reader returned instead of waiting on the file")
+    }
+
+    #[test]
+    fn a_fifo_manifest_locale_or_icon_is_refused_without_waiting_for_a_writer() {
+        let dir = folder("fifo");
+        std::fs::create_dir_all(dir.join("_locales/en")).unwrap();
+        fifo(&dir.join("_locales/en/messages.json"));
+        fifo(&dir.join("icon.png"));
+        std::fs::write(
+            dir.join("manifest.json"),
+            r#"{ "name": "Pipes", "icons": { "128": "icon.png" } }"#,
+        )
+        .unwrap();
+        let read = dir.clone();
+        let info = within_seconds(move || inspect_unpacked(&read));
+        assert_eq!(info["name"], "Pipes");
+        assert_eq!(info["icon"], Value::Null);
+        std::fs::remove_file(dir.join("manifest.json")).unwrap();
+        fifo(&dir.join("manifest.json"));
+        let read = dir.clone();
+        let info = within_seconds(move || inspect_unpacked(&read));
+        assert_eq!(info["error"], MANIFEST_UNREADABLE);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_symlinked_manifest_locale_or_icon_is_not_followed_out_of_the_folder() {
+        let dir = folder("links");
+        let outside = folder("links-outside");
+        std::fs::write(outside.join("logo.png"), [1u8, 2, 3]).unwrap();
+        std::fs::write(outside.join("manifest.json"), r#"{ "name": "Elsewhere" }"#).unwrap();
+        std::fs::create_dir_all(outside.join("en")).unwrap();
+        std::fs::write(
+            outside.join("en/messages.json"),
+            r#"{ "appName": { "message": "Borrowed" } }"#,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(outside.join("logo.png"), dir.join("icon.png")).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("art")).unwrap();
+        std::fs::create_dir_all(dir.join("_locales")).unwrap();
+        std::os::unix::fs::symlink(outside.join("en"), dir.join("_locales/en")).unwrap();
+        std::fs::write(
+            dir.join("manifest.json"),
+            r#"{ "name": "__MSG_appName__", "icons": { "48": "icon.png", "128": "art/logo.png" } }"#,
+        )
+        .unwrap();
+        let info = inspect_unpacked(&dir);
+        assert_eq!(info["name"], "__MSG_appName__");
+        assert_eq!(info["icon"], Value::Null);
+        std::fs::remove_file(dir.join("manifest.json")).unwrap();
+        std::os::unix::fs::symlink(outside.join("manifest.json"), dir.join("manifest.json"))
+            .unwrap();
+        assert_eq!(inspect_unpacked(&dir)["error"], MANIFEST_UNREADABLE);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn an_icon_is_previewed_only_within_its_byte_side_and_decode_limits() {
+        let dir = folder("large");
+        let mut big = png_of(4, 4);
+        big.resize(MAX_ICON_BYTES + 1, 0);
+        std::fs::write(dir.join("big.png"), big).unwrap();
+        std::fs::write(dir.join("wide.png"), png_of(MAX_ICON_SIDE + 1, 1)).unwrap();
+        std::fs::write(dir.join("mislabeled.jpg"), png_of(64, 64)).unwrap();
+        std::fs::write(dir.join("noise.png"), [7u8; 64]).unwrap();
+        let mut webp = Vec::new();
+        image::DynamicImage::new_rgba8(8, 8)
+            .write_to(
+                &mut std::io::Cursor::new(&mut webp),
+                image::ImageFormat::WebP,
+            )
+            .unwrap();
+        std::fs::write(dir.join("named.png"), webp).unwrap();
+        let mut gif = Vec::new();
+        image::DynamicImage::new_rgba8(8, 8)
+            .write_to(&mut std::io::Cursor::new(&mut gif), image::ImageFormat::Gif)
+            .unwrap();
+        std::fs::write(dir.join("frames.gif"), gif).unwrap();
+        std::fs::write(
+            dir.join("outside.svg"),
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><image href="/etc/hosts"/></svg>"#,
+        )
+        .unwrap();
+        let opened = PackageFolder::open(&dir).unwrap();
+        assert_eq!(icon_data(&opened, "big.png"), None);
+        assert_eq!(icon_data(&opened, "wide.png"), None, "over the side limit");
+        assert_eq!(icon_data(&opened, "noise.png"), None);
+        assert_eq!(
+            icon_data(&opened, "outside.svg"),
+            None,
+            "SVG isn't previewed"
+        );
+        assert_eq!(
+            icon_data(&opened, "named.png"),
+            None,
+            "WebP bytes aren't previewed whatever the name says"
+        );
+        assert_eq!(
+            icon_data(&opened, "frames.gif"),
+            None,
+            "GIF frames can outgrow the checked canvas, so GIF isn't previewed"
+        );
+        let shown = icon_data(&opened, "mislabeled.jpg").map(Value::String);
+        assert_eq!(
+            shown.as_ref().map(preview_side),
+            Some((64, 64)),
+            "the format comes from the bytes"
+        );
+        assert!(shown.unwrap().as_str().unwrap().len() < 256 * 1024);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn icons_outside_the_folder_or_of_other_types_are_refused() {
         let dir = folder("icons");
         std::fs::write(dir.join("a.txt"), [1u8]).unwrap();
-        assert_eq!(contained_icon(&dir, "../x.png"), None);
-        assert_eq!(contained_icon(&dir, "a.txt"), None);
-        assert_eq!(contained_icon(&dir, "missing.png"), None);
+        std::fs::write(dir.join("empty.png"), []).unwrap();
+        let opened = PackageFolder::open(&dir).unwrap();
+        assert_eq!(icon_data(&opened, "../x.png"), None);
+        assert_eq!(icon_data(&opened, "a.txt"), None);
+        assert_eq!(icon_data(&opened, "missing.png"), None);
+        assert_eq!(icon_data(&opened, "empty.png"), None);
+        assert_eq!(icon_relative("/./art/a.PNG"), Some("art/a.PNG".into()));
+        assert_eq!(icon_relative("art/a.svg"), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -40,27 +40,49 @@ pub fn closed_window_title(tabs: usize) -> String {
     }
 }
 
+pub(crate) fn newest_closed_window_in<'a>(
+    state: &'a ardia_state::BrowserState,
+    window: Option<&WindowId>,
+) -> Option<&'a EntryId> {
+    let listed = closed_profile_filter(state, window);
+    state
+        .closed
+        .windows
+        .iter()
+        .rev()
+        .find(|closed| listed(closed.window.profile_id.as_ref()))
+        .map(|closed| &closed.id)
+}
+
+fn closed_profile_filter<'a>(
+    state: &'a BrowserState,
+    window: Option<&WindowId>,
+) -> impl Fn(Option<&ProfileId>) -> bool + 'a {
+    let target = window.and_then(|id| state.window(id.as_str()));
+    let every_profile =
+        target.is_none_or(|w| w.kind == WindowKind::Incognito || w.profile_id.is_incognito());
+    move |profile| {
+        !profile.is_some_and(ProfileId::is_incognito)
+            && (every_profile
+                || target.is_some_and(|w| {
+                    let owner = profile
+                        .filter(|profile| state.profile(profile.as_str()).is_some())
+                        .map(ProfileId::as_str)
+                        .unwrap_or(&state.settings.default_profile_id);
+                    w.profile_id.as_str() == owner
+                }))
+    }
+}
+
 pub fn recently_closed_in(
     state: &BrowserState,
     window: Option<&WindowId>,
 ) -> Vec<(EntryId, String)> {
-    let target = window.and_then(|id| state.window(id.as_str()));
-    let every_profile =
-        target.is_none_or(|w| w.kind == WindowKind::Incognito || w.profile_id.is_incognito());
-    let default_profile = ProfileId::new(&state.settings.default_profile_id);
-    let listed = |profile: Option<&ProfileId>| {
-        if every_profile {
-            return true;
-        }
-        let owner = profile
-            .filter(|profile| state.profile(profile.as_str()).is_some())
-            .unwrap_or(&default_profile);
-        target.is_some_and(|w| &w.profile_id == owner)
-    };
+    let listed = closed_profile_filter(state, window);
     let mut entries: Vec<(ardia_state::Millis, EntryId, String)> = Vec::new();
     for closed in state.closed.tabs.iter() {
         let profile = &closed.tab.profile_id;
-        if profile.is_incognito() || !listed(Some(profile)) {
+        if !listed(Some(profile)) {
             continue;
         }
         let title = if closed.tab.title.is_empty() {
@@ -80,7 +102,7 @@ pub fn recently_closed_in(
     }
     for closed in state.closed.windows.iter() {
         let profile = closed.window.profile_id.as_ref();
-        if profile.is_some_and(ProfileId::is_incognito) || !listed(profile) {
+        if !listed(profile) {
             continue;
         }
         entries.push((
@@ -94,6 +116,49 @@ pub fn recently_closed_in(
         .into_iter()
         .take(RECENTLY_CLOSED_SHOWN)
         .map(|(_, id, title)| (id, title))
+        .collect()
+}
+
+pub const RECENTLY_CLOSED_GROUPS_SHOWN: usize = 10;
+
+fn tabs_word(count: usize) -> String {
+    if count == 1 {
+        "1 Tab".to_owned()
+    } else {
+        format!("{count} Tabs")
+    }
+}
+
+pub fn recently_closed_groups_in(
+    state: &BrowserState,
+    window: Option<&WindowId>,
+) -> Vec<(EntryId, String)> {
+    let target = window.and_then(|id| state.window(id.as_str()));
+    let every_profile = target.is_none_or(|w| w.kind == WindowKind::Incognito);
+    let mut groups: Vec<_> = state
+        .closed
+        .groups
+        .iter()
+        .filter(|closed| {
+            every_profile
+                || target.is_some_and(|w| {
+                    closed
+                        .tabs
+                        .first()
+                        .is_some_and(|tab| tab.profile_id == w.profile_id)
+                })
+        })
+        .collect();
+    groups.sort_by_key(|closed| std::cmp::Reverse(closed.closed_at));
+    groups
+        .into_iter()
+        .take(RECENTLY_CLOSED_GROUPS_SHOWN)
+        .map(|closed| {
+            (
+                closed.id.clone(),
+                format!("{} ({})", closed.group.name, tabs_word(closed.tabs.len())),
+            )
+        })
         .collect()
 }
 
@@ -213,12 +278,13 @@ impl AppCoordinator {
     pub fn diagnostics(&self) -> String {
         let state = self.store().snapshot();
         format!(
-            "Ardia {}\nengine: {:?}\nwindows: {}\ntabs: {}\nprofiles: {}",
+            "Ardia {}\nengine: {:?}\nwindows: {}\ntabs: {}\nprofiles: {}\n{}",
             crate::cli::APP_VERSION,
             self.backend(),
             state.windows.len(),
             state.tabs.len(),
-            state.profiles.len()
+            state.profiles.len(),
+            self.bridge.lock().media.webkit_faults.line()
         )
     }
 
@@ -229,6 +295,7 @@ impl AppCoordinator {
                 window,
                 window_number: None,
                 command: "closeTab".into(),
+                mouse_flags: None,
             });
         } else {
             self.dispatch_quietly(Action::SetCommandBar {
@@ -249,6 +316,22 @@ impl AppCoordinator {
         target_window: Option<WindowId>,
         target_tab: Option<TabId>,
     ) -> Result<CommandOutcome, String> {
+        let mut on_peek = false;
+        let outcome = self.run_command_here(command, arg, target_window, target_tab, &mut on_peek);
+        if on_peek && matches!(outcome, Ok(CommandOutcome::Ran)) {
+            ardia_telemetry::counts::count("peek_page_commands");
+        }
+        outcome
+    }
+
+    fn run_command_here(
+        &self,
+        command: &str,
+        arg: Option<&str>,
+        target_window: Option<WindowId>,
+        target_tab: Option<TabId>,
+        on_peek: &mut bool,
+    ) -> Result<CommandOutcome, String> {
         let (command, arg) = match (command.split_once(':'), arg) {
             (Some((name, inline)), None) if !command.starts_with("std:") && !inline.is_empty() => {
                 (name, Some(inline))
@@ -268,7 +351,13 @@ impl AppCoordinator {
             })
             .cloned();
         let untargeted = target_tab.is_none();
-        let tab = target_tab.or_else(|| {
+        let peek_page = window
+            .as_ref()
+            .filter(|_| Command::from_key(command).is_some_and(|c| c.acts_on_peek()))
+            .and_then(|w| state.shown_peek(w.as_str()))
+            .map(|card| card.tab_id.clone());
+        *on_peek = untargeted && peek_page.is_some();
+        let tab = target_tab.or(peek_page).or_else(|| {
             window
                 .as_ref()
                 .and_then(|w| state.active_tab(w.as_str()))
@@ -301,7 +390,18 @@ impl AppCoordinator {
                 ran
             }
             "openSettings" => {
-                self.effect(ShellEffect::OpenUtility(UtilityWindowKind::Settings));
+                let profile = run_window
+                    .as_ref()
+                    .and_then(|w| state.window(w.as_str()))
+                    .map(|w| w.profile_id.clone());
+                match arg {
+                    Some(section) => {
+                        let destination =
+                            ardia_ui::settings::SettingsDestination::from_section(section, profile);
+                        self.effect(ShellEffect::OpenSettings(destination));
+                    }
+                    None => self.effect(ShellEffect::OpenUtility(UtilityWindowKind::Settings)),
+                }
                 ran
             }
             "importBrowserData" => {
@@ -363,6 +463,17 @@ impl AppCoordinator {
                     self.dismiss_command_bar_to_close(window);
                     return ran;
                 }
+                if untargeted && state.shown_peek(window.as_str()).is_some() {
+                    ardia_telemetry::counts::count("close_tab_closed_peek");
+                    return act(Action::ClosePeek { window });
+                }
+                if state
+                    .window(window.as_str())
+                    .is_some_and(|w| w.kind == WindowKind::LittleArdia)
+                {
+                    self.request_window_close(window);
+                    return ran;
+                }
                 let tab = need_tab()?;
                 let leaves_empty = crate::close_warnings::leaves_empty_window(&state, &tab);
                 if leaves_empty {
@@ -392,14 +503,8 @@ impl AppCoordinator {
             }
             "reopenClosedTab" => act(Action::ReopenClosed { window }),
             "reopenClosedWindow" => {
-                let offered = recently_closed_in(&state, window.as_ref());
-                let entry = state
-                    .closed
-                    .windows
-                    .iter()
-                    .rev()
-                    .find(|closed| offered.iter().any(|(id, _)| id == &closed.id))
-                    .map(|closed| closed.id.clone())
+                let entry = newest_closed_window_in(&state, window.as_ref())
+                    .cloned()
                     .ok_or("no window was closed")?;
                 act(Action::RestoreClosed {
                     id: entry,
@@ -410,6 +515,7 @@ impl AppCoordinator {
                 let id = EntryId::new(arg.ok_or("which entry?")?);
                 let offered = recently_closed_in(&state, window.as_ref())
                     .iter()
+                    .chain(recently_closed_groups_in(&state, window.as_ref()).iter())
                     .any(|(entry, _)| entry == &id);
                 if !offered {
                     return Err("that entry can't be reopened in this window".into());
@@ -784,12 +890,21 @@ impl AppCoordinator {
                 self.find_in_page(tab, query, command == "findNext");
                 ran
             }
-            "viewSource" => self.chrome_command(run_window, IDC_VIEW_SOURCE),
-            "print" | "printWithSystemDialog" | "savePage" => {
+            "zoomIn" | "zoomOut" | "zoomReset" if !untargeted => {
+                let direction = match command {
+                    "zoomIn" => 1,
+                    "zoomOut" => -1,
+                    _ => 0,
+                };
+                self.zoom_step(need_tab()?, direction);
+                ran
+            }
+            "print" | "printWithSystemDialog" | "savePage" | "viewSource" => {
                 let page_command = match command {
                     "print" => PageCommand::Print,
                     "printWithSystemDialog" => PageCommand::PrintWithSystemDialog,
-                    _ => PageCommand::SavePage,
+                    "savePage" => PageCommand::SavePage,
+                    _ => PageCommand::ViewSource,
                 };
                 self.run_page_command(&need_tab()?, page_command)
                     .map(|()| CommandOutcome::Ran)
@@ -936,20 +1051,109 @@ pub mod native {
     use std::hash::{Hash, Hasher};
 
     use ardia_engine::Modifiers;
-    use ardia_engine::macos::menu::{MenuBar, MenuContext, MenuEntry, Shortcut, dia_menu_bar};
+    use ardia_engine::macos::menu::{
+        MenuBar, MenuBookmark, MenuBookmarks, MenuContext, MenuEntry, Shortcut, dia_menu_bar,
+    };
     use ardia_state::BrowserState;
 
     use super::focused_window;
+
+    fn menu_bookmark_rows(
+        tree: &ardia_state::bookmarks::BookmarkTree,
+        folder: &str,
+        depth: usize,
+    ) -> Vec<MenuBookmark> {
+        use ardia_state::bookmarks::BookmarkNode;
+        tree.children(folder)
+            .iter()
+            .filter_map(|id| tree.get(id.as_str()))
+            .map(|node| match node {
+                BookmarkNode::Url { id, title, url, .. } => MenuBookmark {
+                    id: id.to_string(),
+                    title: if title.is_empty() {
+                        url.clone()
+                    } else {
+                        title.clone()
+                    },
+                    url: Some(url.clone()),
+                    children: None,
+                },
+                BookmarkNode::Folder { id, title, .. } => MenuBookmark {
+                    id: id.to_string(),
+                    title: title.clone(),
+                    url: None,
+                    children: Some(if depth < ardia_state::bookmarks::MAX_BOOKMARK_DEPTH {
+                        menu_bookmark_rows(tree, id.as_str(), depth + 1)
+                    } else {
+                        Vec::new()
+                    }),
+                },
+            })
+            .collect()
+    }
+
+    pub const RECENT_BOOKMARKS_SHOWN: usize = 5;
+
+    pub fn menu_bookmarks(state: &BrowserState) -> MenuBookmarks {
+        use ardia_state::bookmarks::BookmarkNode;
+        let window = focused_window(state);
+        let profile = crate::menu_marks::bookmark_profile(state, window.as_ref());
+        let Some(tree) = state.bookmarks_of(&profile) else {
+            return MenuBookmarks::default();
+        };
+        let (bar, other) = (tree.bar(), tree.other());
+        let mut recent: Vec<(ardia_state::Millis, MenuBookmark)> = tree
+            .nodes()
+            .filter_map(|node| match node {
+                BookmarkNode::Url {
+                    id,
+                    title,
+                    url,
+                    added_at,
+                    ..
+                } if tree
+                    .ancestors(id.as_str())
+                    .iter()
+                    .any(|a| *a == bar || *a == other) =>
+                {
+                    Some((
+                        *added_at,
+                        MenuBookmark {
+                            id: id.to_string(),
+                            title: if title.is_empty() {
+                                url.clone()
+                            } else {
+                                title.clone()
+                            },
+                            url: Some(url.clone()),
+                            children: None,
+                        },
+                    ))
+                }
+                _ => None,
+            })
+            .collect();
+        recent.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+        MenuBookmarks {
+            recent: recent
+                .into_iter()
+                .take(RECENT_BOOKMARKS_SHOWN)
+                .map(|(_, row)| row)
+                .collect(),
+            bar: menu_bookmark_rows(tree, bar.as_str(), 0),
+            other: menu_bookmark_rows(tree, other.as_str(), 0),
+        }
+    }
 
     pub fn menu_context(
         state: &BrowserState,
         recently_closed: &[(ardia_state::EntryId, String)],
     ) -> MenuContext {
+        use ardia_state::windows::WindowKind;
         let focused = focused_window(state);
-        let current_profile = focused
-            .as_ref()
-            .and_then(|w| state.window(w.as_str()))
-            .map(|w| w.profile_id.clone());
+        let focused_window = focused.as_ref().and_then(|w| state.window(w.as_str()));
+        let current_profile = focused_window.map(|w| w.profile_id.clone());
+        let in_private = focused_window.is_some_and(|w| w.kind == WindowKind::Incognito);
         MenuContext {
             app_name: "Ardia".into(),
             profiles: state
@@ -962,21 +1166,21 @@ pub mod native {
                     current: current_profile.as_ref() == Some(&profile.id),
                 })
                 .collect(),
-            windows: state
-                .window_order
-                .iter()
-                .filter_map(|id| state.window(id.as_str()))
-                .filter(|w| w.kind == ardia_state::windows::WindowKind::Main)
-                .enumerate()
-                .map(|(n, w)| MenuEntry {
-                    id: w.id.to_string(),
-                    title: state
-                        .active_tab(w.id.as_str())
-                        .map(|t| t.display_title())
-                        .unwrap_or_else(|| format!("Window {}", n + 1)),
-                    current: focused.as_ref() == Some(&w.id),
-                })
-                .collect(),
+            windows: if in_private {
+                Vec::new()
+            } else {
+                state
+                    .window_order
+                    .iter()
+                    .filter_map(|id| state.window(id.as_str()))
+                    .filter(|w| w.kind == WindowKind::Main && focused.as_ref() != Some(&w.id))
+                    .map(|w| MenuEntry {
+                        id: w.id.to_string(),
+                        title: ardia_ui::popovers::menu_items::window_title(state, w),
+                        current: false,
+                    })
+                    .collect()
+            },
             recently_closed: recently_closed
                 .iter()
                 .map(|(id, title)| MenuEntry {
@@ -985,25 +1189,109 @@ pub mod native {
                     current: false,
                 })
                 .collect(),
+            recently_closed_groups: super::recently_closed_groups_in(state, focused.as_ref())
+                .into_iter()
+                .map(|(id, title)| MenuEntry {
+                    id: id.to_string(),
+                    title,
+                    current: false,
+                })
+                .collect(),
             extensions: Vec::new(),
-            show_onboarding: true,
+            bookmarks: if state.settings.show_bookmarks {
+                menu_bookmarks(state)
+            } else {
+                MenuBookmarks::default()
+            },
+            bookmarks_hidden: !state.settings.show_bookmarks,
+            show_onboarding: cfg!(debug_assertions),
             video_tour: crate::app_commands::video_tour_url().is_some(),
         }
     }
 
     pub fn signature(context: &MenuContext) -> u64 {
         let mut hasher = DefaultHasher::new();
-        for entry in context
-            .profiles
-            .iter()
-            .chain(&context.windows)
-            .chain(&context.recently_closed)
-        {
-            entry.id.hash(&mut hasher);
-            entry.title.hash(&mut hasher);
-            entry.current.hash(&mut hasher);
+        context.profiles.hash(&mut hasher);
+        context.windows.hash(&mut hasher);
+        context.recently_closed.hash(&mut hasher);
+        context.recently_closed_groups.hash(&mut hasher);
+        context.extensions.hash(&mut hasher);
+        context.bookmarks.hash(&mut hasher);
+        context.bookmarks_hidden.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    pub fn marks_signature(marks: &crate::menu_marks::MenuMarks) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        marks.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    pub fn apply_marks(bar: &mut MenuBar, marks: &crate::menu_marks::MenuMarks) {
+        use ardia_engine::macos::menu::MenuItem;
+        fn walk(items: &mut [MenuItem], marks: &crate::menu_marks::MenuMarks) {
+            for item in items {
+                match item {
+                    MenuItem::Command(command) => {
+                        let arg = command.arg.as_deref();
+                        if marks.is_checked(&command.command, arg) {
+                            command.checked = true;
+                        }
+                        let follows_key_window = command.command == "findInPage" && arg.is_none();
+                        if !follows_key_window && marks.is_disabled(&command.command, arg) {
+                            command.enabled = false;
+                            if crate::menu_marks::HIDDEN_WHEN_DISABLED
+                                .contains(&command.command.as_str())
+                            {
+                                command.hidden = true;
+                            }
+                        }
+                        if let Some(title) = marks.title(&command.command, arg) {
+                            command.title = title.to_owned();
+                        }
+                    }
+                    MenuItem::Submenu(menu) => walk(&mut menu.items, marks),
+                    _ => {}
+                }
+            }
+        }
+        for menu in &mut bar.menus {
+            walk(&mut menu.items, marks);
+        }
+    }
+
+    pub fn availability_signature(
+        bar: &MenuBar,
+        available: &dyn Fn(&str, Option<&str>) -> bool,
+    ) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        for command in bar.commands() {
+            if !available(&command.command, command.arg.as_deref()) {
+                command.command.hash(&mut hasher);
+                command.arg.hash(&mut hasher);
+            }
         }
         hasher.finish()
+    }
+
+    pub fn apply_availability(bar: &mut MenuBar, available: &dyn Fn(&str, Option<&str>) -> bool) {
+        use ardia_engine::macos::menu::MenuItem;
+        fn walk(items: &mut [MenuItem], available: &dyn Fn(&str, Option<&str>) -> bool) {
+            for item in items {
+                match item {
+                    MenuItem::Command(command) => {
+                        if command.enabled && !available(&command.command, command.arg.as_deref()) {
+                            command.enabled = false;
+                        }
+                    }
+                    MenuItem::Submenu(menu) => walk(&mut menu.items, available),
+                    _ => {}
+                }
+            }
+        }
+        for menu in &mut bar.menus {
+            walk(&mut menu.items, available);
+        }
     }
 
     pub fn titled_signature(context: &MenuContext, titles: &[(&str, &str)]) -> u64 {

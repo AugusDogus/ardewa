@@ -121,6 +121,11 @@ androidComponents {
 
 android {
   namespace "com.ardia.browser"
+  sourceSets {
+    main {
+      resources.srcDir "${repository}/packages/phone/ios/ArdiaKit/Sources/ArdiaBrowser/Blocking/Scriptlets"
+    }
+  }
   defaultConfig {
     versionCode 1
     versionName "0.0.0"

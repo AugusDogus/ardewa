@@ -41,6 +41,7 @@ final class ResearchSession: Identifiable {
   private(set) var answer = ""
   private(set) var writer: Writer?
   private(set) var chatGPTFellBack = false
+  private(set) var refusedPrivateAddress = false
   var onSettled: ((ResearchSession) -> Void)?
 
   @ObservationIgnored private var task: Task<Void, Never>?
@@ -79,6 +80,7 @@ final class ResearchSession: Identifiable {
   func rewrite() {
     guard !sources.isEmpty, isFinished else { return retry() }
     task?.cancel()
+    refusedPrivateAddress = false
     answer = ""
     writer = nil
     phase = .writing
@@ -87,7 +89,7 @@ final class ResearchSession: Identifiable {
         try await write()
         try Task.checkCancellation()
         finish()
-        settle()
+        settle(includeRefusals: false)
       } catch {}
     }
   }
@@ -95,6 +97,7 @@ final class ResearchSession: Identifiable {
   func cancel() {
     task?.cancel()
     task = nil
+    loader.finish()
   }
 
   func source(_ number: Int) -> ResearchSource? {
@@ -106,10 +109,12 @@ final class ResearchSession: Identifiable {
       links = try await loader.searchLinks(for: query)
       try Task.checkCancellation()
       guard !links.isEmpty else {
+        loader.finish()
         phase = .failed(String(localized: "Couldn’t find pages for this search."))
         return settle()
       }
       sources = try await readSources(links)
+      loader.finish()
       guard !sources.isEmpty else {
         phase = .failed(String(localized: "Couldn’t read any of the pages for this search."))
         return settle()
@@ -120,14 +125,17 @@ final class ResearchSession: Identifiable {
       finish()
       settle()
     } catch is CancellationError {
+      loader.finish()
     } catch {
+      loader.finish()
       phase = .failed(String(localized: "Couldn’t reach the web. Check your connection and try again."))
       settle()
     }
   }
 
-  private func settle() {
+  private func settle(includeRefusals: Bool = true) {
     guard isFinished, !Task.isCancelled else { return }
+    refusedPrivateAddress = includeRefusals ? loader.takeRefusedPrivateAddress() : false
     onSettled?(self)
   }
 

@@ -24,9 +24,8 @@ class AppActivationTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(result.stdout, 'ok\n')
 
-    def test_the_event_is_the_macs_and_the_window_focus_event_is_its_counterpart(self):
+    def test_the_event_and_the_window_focus_event_are_its_counterpart(self):
         self.assertIn('kResignActiveEvent[] = "resignActive"', (LINUX / 'ac_linux_app_activation.h').read_text())
-        self.assertIn('if quiet() { emit("resignActive") }', (REPO / 'packages/shell/ios/ShellModule.swift').read_text())
         alerts = (REPO / 'apps/browser/src/state/live/alerts.ts').read_text()
         self.assertIn('if (e.type === "resignActive") appActive = false;', alerts)
         self.assertIn('if (e.type === "focus") appActive = true;', alerts)

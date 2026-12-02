@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use super::services::{self, PageMessage, js_string, url_origin};
 use super::site_answers::{self, NOTIFICATIONS};
 use crate::coordinator::{AppCoordinator, ShellEffect};
-use crate::notifications::{NotificationResponse, Notifier, RichNotification};
+use crate::notifications::{NotificationResponse, Notifier, PostReport, RichNotification};
 
 pub const REQUEST_PREFIX: &str = "wk-notify-";
 pub const SHOWN_PER_SCOPE: usize = 50;
@@ -51,6 +51,7 @@ pub struct ShownEntry {
 #[derive(Clone, Debug, PartialEq)]
 struct Posted {
     engine: String,
+    post: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -79,6 +80,7 @@ struct Book {
     asked: HashMap<String, Asked>,
     shown: HashMap<String, Vec<ShownEntry>>,
     posted: HashMap<String, Posted>,
+    next_post: u64,
     sequence: u64,
     next_request: u64,
     documents: HashMap<TabId, u64>,
@@ -196,11 +198,11 @@ fn unhex(text: &str) -> Option<String> {
     String::from_utf8(bytes?).ok()
 }
 
-pub fn mac_id(origin: &str, tag: &str, wire: &str) -> String {
+pub fn mac_id(profile: &str, origin: &str, tag: &str, wire: &str) -> String {
     if tag.is_empty() {
         format!("web:{wire}")
     } else {
-        format!("web:{origin}#{tag}")
+        format!("web:{}|{origin}#{tag}", hex(profile))
     }
 }
 
@@ -320,22 +322,26 @@ pub fn listed(profile: &str, scope: &str, tag: &str) -> Vec<Value> {
     })
 }
 
-fn note_posted(mac: &str, engine: &str) {
+fn note_posted(mac: &str, engine: &str) -> u64 {
     with_book(|book| {
         if book.posted.len() >= POSTED_KEPT {
             book.posted.clear();
         }
+        book.next_post = book.next_post.wrapping_add(1);
+        let post = book.next_post;
         book.posted.insert(
             mac.to_owned(),
             Posted {
                 engine: engine.to_owned(),
+                post,
             },
         );
-    });
+        post
+    })
 }
 
-fn posted_engine(mac: &str) -> Option<String> {
-    with_book(|book| book.posted.get(mac).map(|p| p.engine.clone()))
+fn posted_entry(mac: &str) -> Option<Posted> {
+    with_book(|book| book.posted.get(mac).cloned())
 }
 
 pub fn count(name: &str) {
@@ -393,7 +399,7 @@ pub fn is_remote_icon(icon: &str) -> bool {
 }
 
 pub fn icon_png(bytes: &[u8]) -> Option<Vec<u8>> {
-    let source = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let source = ardia_ui::primitives::web_image::thumbnail(bytes, ICON_SIDE)?;
     let (width, height) = source.dimensions();
     let longest = width.max(height);
     if longest == 0 {
@@ -425,12 +431,28 @@ pub fn write_icon_file(id: &str, png: &[u8]) -> Option<PathBuf> {
     if png.is_empty() {
         return None;
     }
-    let safe: String = id
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+    use sha2::Digest as _;
+    use std::io::Write as _;
+    let named: String = sha2::Sha256::digest(id.as_bytes())
+        .iter()
+        .take(8)
+        .map(|b| format!("{b:02x}"))
         .collect();
-    let file = std::env::temp_dir().join(format!("ac-notification-{safe}.png"));
-    std::fs::write(&file, png).ok()?;
+    let post = uuid::Uuid::new_v4().simple();
+    let file = std::env::temp_dir().join(format!("ac-notification-{named}-{post}.png"));
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        open.mode(0o600);
+    }
+    let mut out = open.open(&file).ok()?;
+    if out.write_all(png).is_err() {
+        drop(out);
+        let _ = std::fs::remove_file(&file);
+        return None;
+    }
     Some(file)
 }
 
@@ -455,11 +477,20 @@ fn percent_decode(text: &str) -> Vec<u8> {
 }
 
 pub fn icon_file(id: &str, icon: &str) -> Option<PathBuf> {
-    let (bytes, _) = icon_bytes(icon)?;
+    icon_file_or_failure(id, icon).0
+}
+
+fn icon_file_or_failure(id: &str, icon: &str) -> (Option<PathBuf>, Option<&'static str>) {
+    let Some((bytes, _)) = icon_bytes(icon) else {
+        return (None, None);
+    };
     if bytes.is_empty() || bytes.len() > super::notification_hub::MAX_ICON_BYTES {
-        return None;
+        return (None, None);
     }
-    write_icon_file(id, &icon_png(&bytes)?)
+    match icon_png(&bytes) {
+        Some(png) => (write_icon_file(id, &png), None),
+        None => (None, Some("undecodable")),
+    }
 }
 
 pub const WEB_NOTIFICATION_FAILED_EVENT: &str = "web_notification_failed";
@@ -536,11 +567,64 @@ pub fn web_failure_properties(
     props
 }
 
-fn post_web(rich: &RichNotification, sent: SentWeb, consent: crate::counted::Token) {
+fn info_field<'a>(rich: &'a RichNotification, key: &str) -> Option<&'a str> {
+    rich.info
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.as_str())
+}
+
+fn still_owns(rich: &RichNotification) -> bool {
+    let Some(entry) = posted_entry(&rich.id) else {
+        return false;
+    };
+    let post = info_field(rich, "postToken").and_then(|v| v.parse::<u64>().ok());
+    Some(entry.engine.as_str()) == info_field(rich, "engineId") && post == Some(entry.post)
+}
+
+struct TempIcon(Option<PathBuf>);
+
+impl TempIcon {
+    fn new(path: Option<PathBuf>) -> Self {
+        Self(path)
+    }
+
+    fn path(&self) -> Option<PathBuf> {
+        self.0.clone()
+    }
+
+    fn keep(&mut self) {
+        self.0 = None;
+    }
+
+    fn settle(&mut self, report: &PostReport) {
+        if !report.failed && report.icon == crate::notifications::IconPosted::Attached {
+            self.keep();
+        } else if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+impl Drop for TempIcon {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn post_web(
+    rich: &RichNotification,
+    mut icon: TempIcon,
+    sent: SentWeb,
+    consent: crate::counted::Token,
+) {
     let icon_sent = rich.icon.is_some();
     notifier().post_rich_reporting(
         rich,
         Box::new(move |report| {
+            icon.settle(&report);
             if report.failed {
                 ardia_telemetry::capture_for(
                     WEB_NOTIFICATION_FAILED_EVENT,
@@ -926,8 +1010,13 @@ impl AppCoordinator {
             &note.title,
             &note.body,
         );
-        let mac = mac_id(&note.origin, &note.tag, &note.wire);
-        note_posted(&mac, &note.wire);
+        let mac = mac_id(
+            listed.profile_id.as_str(),
+            &note.origin,
+            &note.tag,
+            &note.wire,
+        );
+        let post = note_posted(&mac, &note.wire);
         let rich = RichNotification {
             id: mac,
             title: note.title.clone(),
@@ -942,6 +1031,7 @@ impl AppCoordinator {
                 ("windowId".into(), listed.window_id.to_string()),
                 ("origin".into(), note.origin.clone()),
                 ("engineId".into(), note.wire.clone()),
+                ("postToken".into(), post.to_string()),
             ],
         };
         let consent = crate::counted::token();
@@ -952,7 +1042,7 @@ impl AppCoordinator {
             icon_failure: None,
         };
         let Some(icon) = note.icon else {
-            post_web(&rich, sent, consent);
+            post_web(&rich, TempIcon::new(None), sent, consent);
             return;
         };
         let done = Arc::new(AtomicBool::new(false));
@@ -968,6 +1058,7 @@ impl AppCoordinator {
                 _ => {
                     post_web(
                         &rich,
+                        TempIcon::new(None),
                         SentWeb {
                             icon_failure: Some("download_failed"),
                             ..sent
@@ -998,42 +1089,50 @@ impl AppCoordinator {
                 let (file, failure) = if is_remote_icon(&icon) {
                     let bytes = bytes_arrived.recv_timeout(ICON_TIMEOUT).ok().flatten();
                     let failure = fetched_icon_failure(bytes.as_deref());
-                    (fetched_icon_file(&fetched_rich.id, bytes), failure)
-                } else {
+                    let png = if failure.is_none() {
+                        bytes.as_deref().and_then(icon_png)
+                    } else {
+                        None
+                    };
+                    let failure = failure.or_else(|| png.is_none().then_some("undecodable"));
                     (
-                        icon_file(&fetched_rich.id, &icon),
-                        local_icon_failure(&icon),
+                        png.and_then(|png| write_icon_file(&fetched_rich.id, &png)),
+                        failure,
                     )
+                } else {
+                    let (file, undecodable) = icon_file_or_failure(&fetched_rich.id, &icon);
+                    (file, local_icon_failure(&icon).or(undecodable))
                 };
+                let file = TempIcon::new(file);
                 if fetched_done.swap(true, Ordering::AcqRel) {
                     return;
                 }
-                if let Some(c) = fetched_me.upgrade() {
+                let Some(c) = fetched_me.upgrade() else {
+                    return;
+                };
+                {
                     c.post(move |_| {
-                        if posted_engine(&fetched_rich.id).as_deref()
-                            == fetched_rich
-                                .info
-                                .iter()
-                                .find(|(k, _)| k == "engineId")
-                                .map(|(_, v)| v.as_str())
-                        {
-                            let failure = if file.is_some() {
-                                None
-                            } else {
-                                Some(failure.unwrap_or("write_failed"))
-                            };
-                            post_web(
-                                &RichNotification {
-                                    icon: file,
-                                    ..fetched_rich
-                                },
-                                SentWeb {
-                                    icon_failure: failure,
-                                    ..fetched_sent
-                                },
-                                fetched_consent,
-                            );
+                        if !still_owns(&fetched_rich) {
+                            return;
                         }
+                        let icon_path = file.path();
+                        let failure = if icon_path.is_some() {
+                            None
+                        } else {
+                            Some(failure.unwrap_or("write_failed"))
+                        };
+                        post_web(
+                            &RichNotification {
+                                icon: icon_path,
+                                ..fetched_rich
+                            },
+                            file,
+                            SentWeb {
+                                icon_failure: failure,
+                                ..fetched_sent
+                            },
+                            fetched_consent,
+                        );
                     });
                 }
             });
@@ -1041,6 +1140,7 @@ impl AppCoordinator {
             done.store(true, Ordering::Release);
             post_web(
                 &rich,
+                TempIcon::new(None),
                 SentWeb {
                     icon_failure: Some("write_failed"),
                     ..sent
@@ -1049,30 +1149,26 @@ impl AppCoordinator {
             );
             return;
         }
-        let carried = crate::counted::carried();
-        let _ = std::thread::Builder::new()
-            .name("ardia-notification-icon-deadline".into())
-            .spawn(move || {
-                let _counting = carried.enter();
-                std::thread::sleep(ICON_TIMEOUT);
-                if done.swap(true, Ordering::AcqRel) {
-                    return;
-                }
-                if let Some(c) = me.upgrade() {
-                    c.post(move |_| {
-                        if posted_engine(&rich.id).is_some() {
-                            post_web(
-                                &rich,
-                                SentWeb {
-                                    icon_failure: Some("download_failed"),
-                                    ..sent
-                                },
-                                consent,
-                            );
-                        }
-                    });
-                }
-            });
+        crate::counted::schedule_under("notification-icon-deadline", ICON_TIMEOUT, move || {
+            if done.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            if let Some(c) = me.upgrade() {
+                c.post(move |_| {
+                    if still_owns(&rich) {
+                        post_web(
+                            &rich,
+                            TempIcon::new(None),
+                            SentWeb {
+                                icon_failure: Some("download_failed"),
+                                ..sent
+                            },
+                            consent,
+                        );
+                    }
+                });
+            }
+        });
     }
 
     pub(crate) fn close_web_notification(&self, engine: &str) {
@@ -1107,8 +1203,10 @@ impl AppCoordinator {
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
         let engine = info.get("engineId").map(|e| (*e).to_owned());
+        let post = info.get("postToken").and_then(|v| v.parse::<u64>().ok());
         if let Some(engine) = &engine
-            && posted_engine(&response.id).as_deref() == Some(engine.as_str())
+            && posted_entry(&response.id)
+                .is_some_and(|p| p.engine == *engine && post.is_none_or(|t| p.post == t))
         {
             with_book(|book| book.posted.remove(&response.id));
         }
@@ -1327,8 +1425,22 @@ mod tests {
 
     #[test]
     fn ids_follow_the_old_scheme() {
-        assert_eq!(mac_id("https://a.com", "t", "w"), "web:https://a.com#t");
-        assert_eq!(mac_id("https://a.com", "", "w"), "web:w");
+        assert_eq!(mac_id("work", "https://a.com", "", "w"), "web:w");
+        assert_eq!(
+            mac_id("work", "https://a.com", "t", "w1"),
+            mac_id("work", "https://a.com", "t", "w2"),
+            "a tag replaces the site's earlier notification in the same profile"
+        );
+        assert_ne!(
+            mac_id("work", "https://a.com", "t", "w"),
+            mac_id("home", "https://a.com", "t", "w"),
+            "one profile's tag never replaces another profile's notification"
+        );
+        assert_ne!(
+            mac_id("work", "https://a.com", "t", "w"),
+            mac_id("work", "https://b.com", "t", "w")
+        );
+        assert!(mac_id("work", "https://a.com", "t", "w").starts_with("web:"));
         let tab = TabId::from("tab-mw-1");
         let wire = page_wire_id(&tab, "3");
         assert!(wire.starts_with("wk-n"));
@@ -1452,14 +1564,122 @@ mod tests {
             "data:image/png;base64,{}",
             base64::engine::general_purpose::STANDARD.encode(&wide)
         );
-        let file = icon_file(&format!("web:x{}", std::process::id()), &uri).unwrap();
-        assert!(file.to_string_lossy().ends_with(".png"));
+        let id = format!("web:work|https://a.com#t{}", std::process::id());
+        let file = icon_file(&id, &uri).unwrap();
+        let name = file.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.ends_with(".png"));
+        assert!(
+            !name.contains("a-com") && !name.contains("work"),
+            "the icon's file name doesn't spell out the site or profile: {name}"
+        );
+        let slashed = icon_file("web:a/b", &uri).unwrap();
+        let dashed = icon_file("web:a-b", &uri).unwrap();
+        let _ = std::fs::remove_file(&slashed);
+        let _ = std::fs::remove_file(&dashed);
+        assert_ne!(
+            slashed, dashed,
+            "two notifications never share an icon file"
+        );
         let made = image::load_from_memory(&std::fs::read(&file).unwrap()).unwrap();
         assert_eq!((made.width(), made.height()), (ICON_SIDE, ICON_SIDE));
         let _ = std::fs::remove_file(file);
         assert!(icon_file("web:z", "data:image/png;base64,iVBORw0KGgo=").is_none());
+        assert_eq!(
+            icon_file_or_failure("web:y", "data:image/png;base64,iVBORw0KGgo="),
+            (None, Some("undecodable")),
+            "an inline icon that doesn't decode says so once"
+        );
         assert!(icon_file("web:y", "javascript:alert(1)").is_none());
         assert_eq!(percent_decode("a%20b"), b"a b");
+    }
+
+    fn posted_rich(mac: &str, engine: &str, post: u64, icon: Option<PathBuf>) -> RichNotification {
+        RichNotification {
+            id: mac.to_owned(),
+            title: String::new(),
+            body: String::new(),
+            subtitle: None,
+            silent: true,
+            icon,
+            thread: None,
+            dismissible: true,
+            info: vec![
+                ("engineId".into(), engine.to_owned()),
+                ("postToken".into(), post.to_string()),
+            ],
+        }
+    }
+
+    #[test]
+    fn each_post_of_a_replaced_notification_gets_its_own_icon_file() {
+        let png = png_of(16, 16);
+        let id = format!("web:replaced{}", std::process::id());
+        let first = write_icon_file(&id, &png).unwrap();
+        let second = write_icon_file(&id, &png).unwrap();
+        let both_there = first.exists() && second.exists();
+        let _ = std::fs::remove_file(&first);
+        let _ = std::fs::remove_file(&second);
+        assert_ne!(
+            first, second,
+            "the second post doesn't overwrite the first's icon"
+        );
+        assert!(both_there);
+    }
+
+    #[test]
+    fn only_the_post_that_still_owns_its_id_is_shown_and_a_stale_icon_is_deleted() {
+        let mac = format!("web:owned{}", std::process::id());
+        let first = note_posted(&mac, "wire-same");
+        let second = note_posted(&mac, "wire-same");
+        let file = write_icon_file(&mac, &png_of(16, 16)).unwrap();
+        let guard = TempIcon::new(Some(file.clone()));
+        let stale = posted_rich(&mac, "wire-same", first, guard.path());
+        assert!(
+            !still_owns(&stale),
+            "a replaced post loses ownership even when the wire id repeats"
+        );
+        assert!(still_owns(&posted_rich(&mac, "wire-same", second, None)));
+        drop(guard);
+        assert!(
+            !file.exists(),
+            "dropping an unposted temp icon removes its file"
+        );
+    }
+
+    #[test]
+    fn an_icon_macos_didnt_take_is_deleted_after_the_post() {
+        let png = png_of(16, 16);
+        for (report, kept) in [
+            (
+                PostReport {
+                    failed: true,
+                    ..PostReport::default()
+                },
+                false,
+            ),
+            (
+                PostReport {
+                    icon: crate::notifications::IconPosted::Rejected(None),
+                    ..PostReport::default()
+                },
+                false,
+            ),
+            (
+                PostReport {
+                    icon: crate::notifications::IconPosted::Attached,
+                    ..PostReport::default()
+                },
+                true,
+            ),
+        ] {
+            let file = write_icon_file("web:settled", &png).unwrap();
+            let mut guard = TempIcon::new(Some(file.clone()));
+            guard.settle(&report);
+            drop(guard);
+            let there = file.exists();
+            let _ = std::fs::remove_file(&file);
+            assert_eq!(there, kept, "{report:?}");
+        }
     }
 
     fn png_of(width: u32, height: u32) -> Vec<u8> {
@@ -1481,6 +1701,10 @@ mod tests {
         assert_eq!(tall.get_pixel(0, 32)[3], 0);
         assert_eq!(tall.get_pixel(32, 32)[3], 255);
         assert!(icon_png(b"not an image").is_none());
+        assert!(
+            icon_png(&png_of(4097, 1)).is_none(),
+            "an icon past its decode budget is refused before it is decoded"
+        );
         assert!(fetched_icon_file("web:a", None).is_none());
         assert!(fetched_icon_file("web:b", Some(Vec::new())).is_none());
         assert!(fetched_icon_file("web:c", Some(vec![0; MAX_FETCHED_ICON_BYTES + 1])).is_none());

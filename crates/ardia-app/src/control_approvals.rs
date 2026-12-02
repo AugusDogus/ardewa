@@ -50,15 +50,23 @@ pub struct Loaded {
 
 pub fn load(dir: &Path, now_seconds: f64) -> Loaded {
     let path = dir.join(FILE_NAME);
-    let meta = match std::fs::symlink_metadata(&path) {
-        Ok(meta) => meta,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+    let (file, meta) = match crate::opened_file::open(&path, crate::opened_file::Links::Refuse) {
+        crate::opened_file::Opened::File(file, meta) => (file, meta),
+        crate::opened_file::Opened::Missing => {
             return Loaded {
                 entries: Vec::new(),
                 problem: None,
             };
         }
-        Err(error) => {
+        crate::opened_file::Opened::Failed(error) if crate::opened_file::is_link_error(&error) => {
+            return Loaded {
+                entries: Vec::new(),
+                problem: Some(format!(
+                    "{FILE_NAME} isn't a private file of yours, so Ardia ignores it."
+                )),
+            };
+        }
+        crate::opened_file::Opened::Failed(error) => {
             return Loaded {
                 entries: Vec::new(),
                 problem: Some(format!("Couldn't read {FILE_NAME} ({error}).")),
@@ -73,8 +81,7 @@ pub fn load(dir: &Path, now_seconds: f64) -> Loaded {
             )),
         };
     }
-    let parsed = std::fs::read(&path)
-        .ok()
+    let parsed = crate::opened_file::read_limited(file, MAX_BYTES)
         .and_then(|bytes| serde_json::from_slice::<Vec<StoredApproval>>(&bytes).ok());
     match parsed {
         Some(entries) => {
@@ -136,7 +143,7 @@ pub fn revoke(dir: &Path, key: &str, now_seconds: f64) -> Result<bool, String> {
     save(dir, &kept).map(|()| true)
 }
 
-pub fn add(dir: &Path, approval: StoredApproval, now_seconds: f64) -> bool {
+pub fn add(dir: &Path, approval: StoredApproval, now_seconds: f64) -> Option<Vec<String>> {
     let mut entries: Vec<StoredApproval> = load(dir, now_seconds)
         .entries
         .into_iter()
@@ -144,7 +151,11 @@ pub fn add(dir: &Path, approval: StoredApproval, now_seconds: f64) -> bool {
         .collect();
     entries.push(approval);
     let skip = entries.len().saturating_sub(MAX_ENTRIES);
-    save(dir, &entries[skip..]).is_ok()
+    let evicted = entries[..skip]
+        .iter()
+        .map(|entry| entry.key.clone())
+        .collect();
+    save(dir, &entries[skip..]).ok().map(|()| evicted)
 }
 
 fn save(dir: &Path, entries: &[StoredApproval]) -> Result<(), String> {
@@ -248,13 +259,17 @@ mod tests {
             added: 1.0,
             until,
         };
-        assert!(add(dir.path(), entry("a", Some(100.0)), 10.0));
-        assert!(add(dir.path(), entry("a", None), 10.0));
+        assert_eq!(add(dir.path(), entry("a", Some(100.0)), 10.0), Some(vec![]));
+        assert_eq!(add(dir.path(), entry("a", None), 10.0), Some(vec![]));
         let loaded = load(dir.path(), 10.0);
         assert_eq!(loaded.entries, vec![entry("a", None)]);
+        let mut evicted = Vec::new();
         for n in 0..70 {
-            assert!(add(dir.path(), entry(&format!("k{n}"), None), 10.0));
+            let dropped = add(dir.path(), entry(&format!("k{n}"), None), 10.0).expect("saved");
+            evicted.extend(dropped);
         }
+        assert!(evicted.contains(&"a".to_owned()));
+        assert_eq!(evicted.len(), 7);
         let loaded = load(dir.path(), 10.0);
         assert_eq!(loaded.entries.len(), MAX_ENTRIES);
         assert_eq!(loaded.entries.last().map(|e| e.key.as_str()), Some("k69"));

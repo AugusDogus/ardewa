@@ -13,7 +13,7 @@ on:
         type: string
         default: ""
       version:
-        description: The release version, 0.2.47 or 0.2.47-nightly.2 (empty takes the Mac app's MARKETING_VERSION at that commit, as the iPhone release does)
+        description: The release version, 0.2.47 or 0.2.47-nightly.2 (empty takes ARDIA_VERSION in version.env at that commit, as the iPhone release does)
         type: string
         default: ""
 

@@ -32,7 +32,7 @@ const stops = (fill) => {
 
 test("the Mac and iPhone app icons carry tinted layers", () => {
   const files = withTinted.map((icon) => icon.file);
-  assert.ok(files.includes("apps/browser/macos/Ardia-macOS/AppIcon.icon/icon.json"));
+  assert.ok(files.includes("crates/ardia-app/resources/AppIcon.icon/icon.json"));
   assert.ok(files.includes("apps/phone/ios/App/AppIcon.icon/icon.json"));
 });
 

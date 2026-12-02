@@ -28,6 +28,12 @@ struct ShownDialog {
     sheet: Option<Retained<AnyObject>>,
 }
 
+struct FilePanelSlot {
+    id: u64,
+    answer: crate::webkit::answer::SharedAnswer<Option<Vec<String>>>,
+    panel: Option<Retained<AnyObject>>,
+}
+
 struct HeldBlocked {
     id: String,
     url: String,
@@ -40,6 +46,7 @@ struct Safety {
     private: bool,
     waiting: VecDeque<DialogRequest>,
     shown: Option<ShownDialog>,
+    file_panel: Option<FilePanelSlot>,
     script_dialogs: usize,
     suppressed: bool,
     retry_queued: bool,
@@ -58,7 +65,7 @@ struct Safety {
 }
 
 type ExternalGrant = (String, String, String);
-type PendingExternal = (String, Option<ExternalGrant>);
+type PendingExternal = (String, Option<ExternalGrant>, Option<TabId>);
 
 thread_local! {
     static SAFETY: RefCell<HashMap<usize, Safety>> = RefCell::new(HashMap::new());
@@ -66,20 +73,63 @@ thread_local! {
     static EXTERNAL_GRANTS: RefCell<HashSet<ExternalGrant>> = RefCell::new(HashSet::new());
     static NEXT_EXTERNAL: Cell<u64> = const { Cell::new(0) };
     static NEXT_TRUST: Cell<u64> = const { Cell::new(0) };
+    static FILE_PANEL_SEQ: Cell<u64> = const { Cell::new(0) };
     static HISTORY_DIR: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
-    static PUMP: RefCell<Option<Retained<MainPump>>> = const { RefCell::new(None) };
+    static CHALLENGES: RefCell<HashMap<u64, crate::counted::Counted<ChallengeAnswer>>> = RefCell::new(HashMap::new());
+    static NEXT_CHALLENGE: Cell<u64> = const { Cell::new(0) };
 }
 
 type MainJob = Box<dyn FnOnce() + Send>;
 
-fn main_jobs() -> &'static SafetyMutex<Vec<MainJob>> {
-    static JOBS: SafetyOnce<SafetyMutex<Vec<MainJob>>> = SafetyOnce::new();
+type QueuedJob = crate::counted::Counted<MainJob>;
+
+fn main_jobs() -> &'static SafetyMutex<Vec<QueuedJob>> {
+    static JOBS: SafetyOnce<SafetyMutex<Vec<QueuedJob>>> = SafetyOnce::new();
     JOBS.get_or_init(|| SafetyMutex::new(Vec::new()))
 }
 
-fn pump_pointer() -> &'static SafetyMutex<usize> {
-    static POINTER: SafetyOnce<SafetyMutex<usize>> = SafetyOnce::new();
-    POINTER.get_or_init(|| SafetyMutex::new(0))
+pub const MAIN_JOBS_DROPPED: &str = "webkit_main_jobs_dropped_after_close";
+
+struct PumpSlot<P> {
+    pump: Option<P>,
+    closed: bool,
+}
+
+impl<P> PumpSlot<P> {
+    const fn new() -> Self {
+        Self {
+            pump: None,
+            closed: false,
+        }
+    }
+
+    fn open_with(&mut self, make: impl FnOnce() -> P) -> bool {
+        if self.closed {
+            return false;
+        }
+        if self.pump.is_none() {
+            self.pump = Some(make());
+        }
+        true
+    }
+
+    fn current(&self) -> Option<&P> {
+        self.pump.as_ref()
+    }
+
+    fn close(&mut self) -> Option<P> {
+        self.closed = true;
+        self.pump.take()
+    }
+}
+
+struct SentPump(Retained<MainPump>);
+
+unsafe impl Send for SentPump {}
+
+fn pump_slot() -> &'static SafetyMutex<PumpSlot<SentPump>> {
+    static SLOT: SafetyMutex<PumpSlot<SentPump>> = SafetyMutex::new(PumpSlot::new());
+    &SLOT
 }
 
 define_class!(
@@ -93,54 +143,159 @@ define_class!(
     impl MainPump {
         #[unsafe(method(ardiaRunJobs))]
         fn run_jobs(&self) {
-            let jobs: Vec<MainJob> = main_jobs()
+            let jobs: Vec<QueuedJob> = main_jobs()
                 .lock()
                 .map(|mut jobs| std::mem::take(&mut *jobs))
                 .unwrap_or_default();
             for job in jobs {
-                job();
+                let _counting = job.enter();
+                job.into_inner()();
             }
         }
     }
 );
 
-fn ensure_pump() {
+fn ensure_pump() -> bool {
     let Some(mtm) = MainThreadMarker::new() else {
-        return;
+        return false;
     };
-    PUMP.with(|pump| {
-        let mut pump = pump.borrow_mut();
-        if pump.is_none() {
-            let this = MainPump::alloc(mtm).set_ivars(());
-            let made: Retained<MainPump> = unsafe { msg_send![super(this), init] };
-            if let Ok(mut pointer) = pump_pointer().lock() {
-                *pointer = Retained::as_ptr(&made) as usize;
-            }
-            *pump = Some(made);
-        }
-    });
+    let Ok(mut slot) = pump_slot().lock() else {
+        return false;
+    };
+    slot.open_with(|| {
+        let this = MainPump::alloc(mtm).set_ivars(());
+        SentPump(unsafe { msg_send![super(this), init] })
+    })
+}
+
+pub fn close_main_pump() {
+    let closed = pump_slot().lock().ok().and_then(|mut slot| slot.close());
+    let waiting: Vec<QueuedJob> = main_jobs()
+        .lock()
+        .map(|mut jobs| std::mem::take(&mut *jobs))
+        .unwrap_or_default();
+    for job in waiting {
+        let _counting = job.enter();
+        count_dropped_job();
+        drop(job.into_inner());
+    }
+    answer_parked_challenges();
+    crate::webkit::downloads::answer_waiting_destinations();
+    drop(closed);
+}
+
+fn count_dropped_job() {
+    ardia_telemetry::counts::count(MAIN_JOBS_DROPPED);
 }
 
 fn on_main(job: MainJob) {
-    let pointer = pump_pointer().lock().map(|p| *p).unwrap_or(0);
-    if pointer == 0 {
+    let Ok(slot) = pump_slot().lock() else {
+        count_dropped_job();
         return;
-    }
-    let carried = crate::counted::carried();
+    };
+    let Some(pump) = slot.current() else {
+        drop(slot);
+        count_dropped_job();
+        return;
+    };
     if let Ok(mut jobs) = main_jobs().lock() {
-        jobs.push(Box::new(move || {
-            let _counting = carried.enter();
-            job()
-        }));
+        jobs.push(crate::counted::Counted::new(job));
     }
-    let target = pointer as *const AnyObject;
     unsafe {
         let _: () = msg_send![
-            &*target,
+            &*pump.0,
             performSelectorOnMainThread: sel!(ardiaRunJobs),
             withObject: None::<&AnyObject>,
             waitUntilDone: false
         ];
+    }
+}
+
+type ChallengeAnswer = crate::webkit::answer::Answer<Option<HeldTrust>>;
+
+struct HeldTrust(*const OpaqueSecTrust);
+
+unsafe impl Send for HeldTrust {}
+
+impl HeldTrust {
+    unsafe fn retain(trust: *const OpaqueSecTrust) -> Self {
+        Self(unsafe { security::CFRetain(trust.cast()) }.cast())
+    }
+
+    #[cfg(test)]
+    unsafe fn adopt(retained: *const c_void) -> Self {
+        Self(retained.cast())
+    }
+
+    fn trust(&self) -> *const OpaqueSecTrust {
+        self.0
+    }
+
+    fn address(&self) -> usize {
+        self.0 as usize
+    }
+}
+
+impl Drop for HeldTrust {
+    fn drop(&mut self) {
+        unsafe { security::CFRelease(self.0.cast()) };
+    }
+}
+
+fn park_challenge(answer: ChallengeAnswer) -> u64 {
+    let id = NEXT_CHALLENGE.with(|next| {
+        let id = next.get() + 1;
+        next.set(id);
+        id
+    });
+    CHALLENGES.with(|parked| {
+        parked
+            .borrow_mut()
+            .insert(id, crate::counted::Counted::new(answer))
+    });
+    id
+}
+
+fn take_challenge(id: u64) -> Option<ChallengeAnswer> {
+    CHALLENGES
+        .with(|parked| parked.borrow_mut().remove(&id))
+        .map(crate::counted::Counted::into_inner)
+}
+
+fn answer_parked_challenges() {
+    let parked = CHALLENGES.with(|parked| std::mem::take(&mut *parked.borrow_mut()));
+    for (_, answer) in parked {
+        let _counting = answer.enter();
+        drop(answer.into_inner());
+    }
+}
+
+fn check_challenge_off_main(
+    answer: ChallengeAnswer,
+    trust: HeldTrust,
+    evaluate: impl FnOnce(&HeldTrust) -> Vec<String> + Send + 'static,
+    allows: impl FnOnce(&[String]) -> bool + Send + 'static,
+    spawn: impl FnOnce(MainJob) -> std::io::Result<()>,
+    post: impl FnOnce(MainJob) + Send + 'static,
+) {
+    let id = park_challenge(answer);
+    let work: MainJob = Box::new(move || {
+        let errors = evaluate(&trust);
+        post(Box::new(move || {
+            let Some(answer) = take_challenge(id) else {
+                return;
+            };
+            if allows(&errors) {
+                answer.give(Some(trust));
+            } else {
+                answer.give(None);
+            }
+        }));
+    });
+    if spawn(work).is_err()
+        && let Some(answer) = take_challenge(id)
+    {
+        answer.give(None);
     }
 }
 
@@ -181,7 +336,7 @@ fn foremost_window(delegate: &PageDelegate) -> Option<Retained<AnyObject>> {
     if delegate.ivars().tab.borrow().is_none() {
         return None;
     }
-    let hidden: bool = unsafe { msg_send![&*web, isHidden] };
+    let hidden: bool = unsafe { msg_send![&*web, isHiddenOrHasHiddenAncestor] };
     if hidden {
         return None;
     }
@@ -330,9 +485,19 @@ fn show_next_dialog(delegate: &PageDelegate) {
 }
 
 fn cancel_dialogs(delegate: &PageDelegate) {
-    let (dropped, shown) = with_safety(delegate, |s| {
-        (std::mem::take(&mut s.waiting), s.shown.take())
+    let (dropped, shown, file_panel) = with_safety(delegate, |s| {
+        (
+            std::mem::take(&mut s.waiting),
+            s.shown.take(),
+            s.file_panel.take(),
+        )
     });
+    if let Some(slot) = file_panel {
+        slot.answer.give(None);
+        if let Some(panel) = &slot.panel {
+            crate::webkit::file_panel::mac::dismiss(panel);
+        }
+    }
     for request in dropped {
         (request.cancelled)();
     }
@@ -470,6 +635,94 @@ fn script_prompt(
     );
 }
 
+fn run_open_panel(
+    delegate: &PageDelegate,
+    parameters: &AnyObject,
+    frame: &AnyObject,
+    handler: RcBlock<dyn Fn(*mut AnyObject)>,
+) {
+    use crate::webkit::file_panel::{self, mac as panels};
+    let answer =
+        crate::webkit::answer::Answer::new(None, move |paths: Option<Vec<String>>| match paths {
+            Some(paths) => {
+                let urls = panels::file_urls(&paths);
+                handler.call((Retained::as_ptr(&urls).cast::<AnyObject>().cast_mut(),));
+            }
+            None => handler.call((std::ptr::null_mut(),)),
+        })
+        .shared();
+    let tab = delegate.ivars().tab.borrow().clone();
+    let live = tab.as_ref().is_some_and(|tab| {
+        with_page(tab, |page| std::ptr::eq(&*page.delegate, delegate)).unwrap_or(false)
+    });
+    let (Some(tab), Some(window), true) = (tab, foremost_window(delegate), live) else {
+        return answer.give(None);
+    };
+    if with_safety(delegate, |s| s.file_panel.is_some()) {
+        return answer.give(None);
+    }
+    let mut ask = panels::ask_of(parameters, frame);
+    ask.documents = Some(delegate.ivars().committed_document.get());
+    crate::webkit::telemetry::note_webkit_count("filePanel");
+    match file_panel::armed(&tab, &ask) {
+        ArmedPanel::Chose(paths) => return answer.give(file_panel::picks(paths, ask.multiple)),
+        ArmedPanel::Cancel => return answer.give(None),
+        ArmedPanel::NotArmed => {}
+    }
+    if background() {
+        log::info!("[webkit] file panel (background mode, not shown)");
+        return answer.give(None);
+    }
+    let id = FILE_PANEL_SEQ.with(|seq| {
+        seq.set(seq.get() + 1);
+        seq.get()
+    });
+    with_safety(delegate, |s| {
+        s.file_panel = Some(FilePanelSlot {
+            id,
+            answer: answer.clone(),
+            panel: None,
+        })
+    });
+    let key = key(delegate);
+    let release = move || {
+        SAFETY.with(|map| {
+            if let Some(s) = map.borrow_mut().get_mut(&key)
+                && s.file_panel.as_ref().is_some_and(|slot| slot.id == id)
+            {
+                s.file_panel = None;
+            }
+        });
+    };
+    let picked = answer.clone();
+    let shown = panels::show(
+        &window,
+        &ask,
+        parameters,
+        Box::new(move |paths| {
+            release();
+            picked.give(paths);
+        }),
+    );
+    match shown {
+        Some(panel) => with_safety(delegate, |s| {
+            if let Some(slot) = s.file_panel.as_mut().filter(|slot| slot.id == id) {
+                slot.panel = Some(panel);
+            }
+        }),
+        None => {
+            SAFETY.with(|map| {
+                if let Some(s) = map.borrow_mut().get_mut(&key)
+                    && s.file_panel.as_ref().is_some_and(|slot| slot.id == id)
+                {
+                    s.file_panel = None;
+                }
+            });
+            answer.give(None);
+        }
+    }
+}
+
 fn origin_of_frame(frame: &WKFrameInfo) -> Option<String> {
     let origin = unsafe { frame.securityOrigin() };
     let host = unsafe { origin.host() }.to_string();
@@ -528,17 +781,23 @@ fn icon_data_url(app_path: &str) -> Option<String> {
     }
 }
 
-fn open_external(url: &str) {
+fn open_external(url: &str, from: Option<TabId>) {
     if background() {
         log::info!("[webkit] external URL (background mode, not opened)");
+        if crate::little_handoff::is_app_link(url) {
+            crate::little_handoff::app_link_opened_from(from);
+        }
         return;
     }
     let Some(target) = NSURL::URLWithString(&ns(url)) else {
         return;
     };
-    unsafe {
+    let opened: bool = unsafe {
         let workspace: Retained<AnyObject> = msg_send![objc2::class!(NSWorkspace), sharedWorkspace];
-        let _: bool = msg_send![&*workspace, openURL: &*target];
+        msg_send![&*workspace, openURL: &*target]
+    };
+    if opened && crate::little_handoff::is_app_link(url) {
+        crate::little_handoff::app_link_opened_from(from);
     }
 }
 
@@ -552,6 +811,7 @@ fn external_request(delegate: &PageDelegate, url: &NSURL, text_url: &str, origin
         return;
     }
     let app = app_for(url);
+    let from = delegate.ivars().tab.borrow().clone();
     let (store, private) = store_key(delegate);
     let trusted = origin.as_deref().is_some_and(text::is_trustworthy);
     let rememberable = match (&app, &origin) {
@@ -566,7 +826,7 @@ fn external_request(delegate: &PageDelegate, url: &NSURL, text_url: &str, origin
                 .contains(&(store.clone(), origin.clone(), scheme.clone()))
         })
     {
-        open_external(text_url);
+        open_external(text_url, from);
         return;
     }
     let id = NEXT_EXTERNAL.with(|n| {
@@ -585,6 +845,7 @@ fn external_request(delegate: &PageDelegate, url: &NSURL, text_url: &str, origin
                 (
                     text_url.to_owned(),
                     rememberable.clone().map(|(s, o, k, _)| (s, o, k)),
+                    from,
                 ),
             );
         });
@@ -604,7 +865,8 @@ fn external_request(delegate: &PageDelegate, url: &NSURL, text_url: &str, origin
 }
 
 pub fn resolve_external(id: &str, open: bool, remember: bool) {
-    let Some((url, rememberable)) = PENDING_EXTERNAL.with(|p| p.borrow_mut().remove(id)) else {
+    let Some((url, rememberable, from)) = PENDING_EXTERNAL.with(|p| p.borrow_mut().remove(id))
+    else {
         return;
     };
     if !open {
@@ -613,7 +875,7 @@ pub fn resolve_external(id: &str, open: bool, remember: bool) {
     if remember && let Some(grant) = rememberable {
         EXTERNAL_GRANTS.with(|g| g.borrow_mut().insert(grant));
     }
-    open_external(&url);
+    open_external(&url, from);
 }
 
 fn current_item(web: &WKWebView) -> usize {
@@ -748,7 +1010,7 @@ fn error_parts(error: &NSError) -> (String, i64, Option<String>) {
     (domain, code, failing)
 }
 
-fn peer_trust(error: &NSError) -> Option<usize> {
+fn peer_trust(error: &NSError) -> Option<HeldTrust> {
     unsafe {
         let info: Retained<AnyObject> = msg_send![error, userInfo];
         let trust: *mut AnyObject =
@@ -758,7 +1020,7 @@ fn peer_trust(error: &NSError) -> Option<usize> {
         {
             return None;
         }
-        Some(security::CFRetain(trust as *const c_void) as usize)
+        Some(HeldTrust::retain(trust as *const OpaqueSecTrust))
     }
 }
 
@@ -766,6 +1028,9 @@ fn load_failed(delegate: &PageDelegate, web: &WKWebView, error: &NSError, commit
     let (domain, code, failing) = error_parts(error);
     let failing = failing.unwrap_or_else(|| current_url(web));
     if text::is_cancelled(&domain, code) || committed || failing.is_empty() {
+        if !unsafe { web.isLoading() } {
+            reveal_initial_page(web);
+        }
         delegate.queue_navigation();
         return;
     }
@@ -813,7 +1078,6 @@ fn show_certificate_interstitial(
         s.showing_error = true;
     });
     let Some(tab) = delegate.ivars().tab.borrow().clone() else {
-        unsafe { security::CFRelease(trust as *const c_void) };
         return false;
     };
     let failing = failing.to_owned();
@@ -823,9 +1087,10 @@ fn show_certificate_interstitial(
         .name("ardia-webkit-trust".into())
         .spawn(move || {
             let _counting = carried.enter();
-            let evaluated = security::evaluate(trust);
-            let certificate = security::certificate_info(trust);
-            let fingerprint = security::fingerprint(trust);
+            let evaluated = security::evaluate(trust.address());
+            let certificate = security::certificate_info(trust.address());
+            let fingerprint = security::fingerprint(trust.address());
+            drop(trust);
             on_main(Box::new(move || {
                 let page = with_page(&tab, |p| (p.web.clone(), p.delegate.clone()));
                 let Some((web, delegate)) = page else {
@@ -860,7 +1125,6 @@ fn show_certificate_interstitial(
                     certificate,
                 );
             }));
-            unsafe { security::CFRelease(trust as *const c_void) };
         });
     spawned.is_ok()
 }
@@ -1312,74 +1576,91 @@ fn answer_challenge(
     challenge: &AnyObject,
     handler: RcBlock<dyn Fn(isize, *mut AnyObject)>,
 ) {
-    let default =
-        |handler: &RcBlock<dyn Fn(isize, *mut AnyObject)>| handler.call((1, std::ptr::null_mut()));
+    let answer = ChallengeAnswer::new(None, move |reply: Option<HeldTrust>| match reply {
+        Some(trust) => unsafe {
+            let credential: Retained<AnyObject> = msg_send![
+                objc2::class!(NSURLCredential),
+                credentialForTrust: trust.trust()
+            ];
+            handler.call((0, Retained::as_ptr(&credential).cast_mut()));
+        },
+        None => handler.call((1, std::ptr::null_mut())),
+    });
+    let Some(check) = (unsafe { exception_check(delegate, challenge) }) else {
+        return answer.give(None);
+    };
+    if !ensure_pump() {
+        return answer.give(None);
+    }
+    let ExceptionCheck {
+        trust,
+        store,
+        private,
+        host,
+        print,
+    } = check;
+    let carried = crate::counted::carried();
+    check_challenge_off_main(
+        answer,
+        trust,
+        |trust| security::evaluate(trust.address()),
+        move |errors| !errors.is_empty() && certs::allows(&store, private, &host, &print, errors),
+        |work| {
+            std::thread::Builder::new()
+                .name("ardia-webkit-trust".into())
+                .spawn(move || {
+                    let _counting = carried.enter();
+                    work()
+                })
+                .map(drop)
+        },
+        on_main,
+    );
+}
+
+struct ExceptionCheck {
+    trust: HeldTrust,
+    store: String,
+    private: bool,
+    host: String,
+    print: String,
+}
+
+unsafe fn exception_check(
+    delegate: &PageDelegate,
+    challenge: &AnyObject,
+) -> Option<ExceptionCheck> {
     unsafe {
         let space: Option<Retained<AnyObject>> =
             msg_send![challenge, performSelector: sel!(protectionSpace)];
-        let Some(space) = space else {
-            return default(&handler);
-        };
+        let space = space?;
         let method: Retained<NSString> = msg_send![&*space, authenticationMethod];
         if method.to_string() != "NSURLAuthenticationMethodServerTrust" {
-            return default(&handler);
+            return None;
         }
         let trust: *const OpaqueSecTrust = msg_send![&*space, serverTrust];
+        if trust.is_null() {
+            return None;
+        }
         let host: Retained<NSString> = msg_send![&*space, host];
         let host = host.to_string();
         let (store, private) = store_key(delegate);
-        let print = (!trust.is_null())
-            .then(|| security::fingerprint(trust as usize))
-            .flatten();
-        let (false, Some(print)) = (trust.is_null(), print) else {
-            return default(&handler);
-        };
+        let print = security::fingerprint(trust as usize)?;
         if !certs::has_exception(&store, private, &host) {
-            return default(&handler);
+            return None;
         }
-        let retained = security::CFRetain(trust.cast()) as usize;
-        let fallback = handler.clone();
-        let holder = ThreadBound(handler);
-        let carried = crate::counted::carried();
-        let spawned = std::thread::Builder::new()
-            .name("ardia-webkit-trust".into())
-            .spawn(move || {
-                let _counting = carried.enter();
-                let errors = security::evaluate(retained);
-                on_main(Box::new(move || {
-                    let handler = holder.into_inner();
-                    let allowed = !errors.is_empty()
-                        && certs::allows(&store, private, &host, &print, &errors);
-                    if allowed {
-                        let credential: Retained<AnyObject> = msg_send![
-                            objc2::class!(NSURLCredential),
-                            credentialForTrust: retained as *const OpaqueSecTrust
-                        ];
-                        handler.call((0, Retained::as_ptr(&credential).cast_mut()));
-                    } else {
-                        handler.call((1, std::ptr::null_mut()));
-                    }
-                    security::CFRelease(retained as *const c_void);
-                }));
-            });
-        if spawned.is_err() {
-            security::CFRelease(trust.cast());
-            default(&fallback);
-        }
-    }
-}
-
-struct ThreadBound<T>(T);
-
-unsafe impl<T> Send for ThreadBound<T> {}
-
-impl<T> ThreadBound<T> {
-    fn into_inner(self) -> T {
-        self.0
+        Some(ExceptionCheck {
+            trust: HeldTrust::retain(trust),
+            store,
+            private,
+            host,
+            print,
+        })
     }
 }
 
 fn adopt_download(delegate: &PageDelegate, web: &WKWebView, download: &AnyObject) {
+    reveal_initial_page(web);
     let (_, private) = store_key(delegate);
     let profile = delegate.ivars().profile.borrow().clone();
     downloads::adopt(download, &profile, private, web);
@@ -1433,6 +1714,7 @@ enum HistoryJob {
     Write(HistorySave),
     Remove(PathBuf),
     RemoveSince(PathBuf, std::time::SystemTime),
+    EmptyTrash(PathBuf),
     Flush(std::sync::mpsc::Sender<()>),
 }
 
@@ -1441,6 +1723,8 @@ enum HistoryOutcome {
     SnapshotFailed,
     Cleared(PathBuf),
     StillOnDisk(PathBuf),
+    StillInTrash(PathBuf),
+    TrashEmptied(PathBuf),
 }
 
 fn run_history_job(job: HistoryJob) -> HistoryOutcome {
@@ -1454,11 +1738,15 @@ fn run_history_job(job: HistoryJob) -> HistoryOutcome {
         },
         HistoryJob::Remove(folder) => match remove_history(&folder, None) {
             Ok(()) => HistoryOutcome::Cleared(folder),
-            Err(problem) => {
+            Err(not_removed) => {
                 log::warn!(
-                    "[webkit] tab history for a cleared profile is still on disk: {problem}"
+                    "[webkit] tab history for a cleared profile is still on disk: {not_removed}"
                 );
-                HistoryOutcome::StillOnDisk(folder)
+                if not_removed.moved {
+                    HistoryOutcome::StillInTrash(folder)
+                } else {
+                    HistoryOutcome::StillOnDisk(folder)
+                }
             }
         },
         HistoryJob::RemoveSince(folder, cutoff) => match remove_history(&folder, Some(cutoff)) {
@@ -1470,11 +1758,97 @@ fn run_history_job(job: HistoryJob) -> HistoryOutcome {
                 HistoryOutcome::StillOnDisk(folder)
             }
         },
+        HistoryJob::EmptyTrash(tabs) => match empty_history_trash(&tabs) {
+            Ok(()) => HistoryOutcome::TrashEmptied(tabs),
+            Err(problem) => {
+                log::warn!("[webkit] cleared tab history is still on disk: {problem}");
+                HistoryOutcome::StillOnDisk(tabs)
+            }
+        },
         HistoryJob::Flush(done) => {
             let _ = done.send(());
             HistoryOutcome::Done
         }
     }
+}
+
+pub const HISTORY_CLEAR_MARKERS_FAILED: &str = "webkit_history_clear_markers_failed";
+pub const HISTORY_TRASH_EMPTIED_LATE: &str = "webkit_history_trash_emptied_late";
+const TRASH_MARK: &str = ".trash-";
+
+fn remove_entries(folder: &crate::plugins::beneath::Folder) -> std::io::Result<()> {
+    for file in folder.all_names()? {
+        let Some(info) = folder.entry(&file)? else {
+            continue;
+        };
+        if info.st_mode & libc::S_IFMT == libc::S_IFDIR {
+            return Err(std::io::Error::other("a folder inside tab history"));
+        }
+        folder.remove(&file);
+        if folder.entry(&file)?.is_some() {
+            return Err(std::io::Error::other("a tab history file stayed"));
+        }
+    }
+    Ok(())
+}
+
+fn remove_trash(parent: &crate::plugins::beneath::Folder, trash: &str) -> std::io::Result<()> {
+    let Some(entry) = parent.entry(trash)? else {
+        return Ok(());
+    };
+    if entry.st_mode & libc::S_IFMT != libc::S_IFDIR {
+        parent.remove(trash);
+    } else {
+        remove_entries(&parent.folder_at(trash)?)?;
+        parent.remove_folder(trash)?;
+    }
+    match parent.entry(trash)? {
+        Some(_) => Err(std::io::Error::other("cleared tab history stayed")),
+        None => Ok(()),
+    }
+}
+
+fn empty_history_trash(tabs: &std::path::Path) -> std::io::Result<()> {
+    let root = match crate::plugins::beneath::Folder::open_read_only(tabs) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        root => root?,
+    };
+    let mut left = None;
+    for name in root.all_names()? {
+        if !is_trash_name(&name) {
+            continue;
+        }
+        match remove_trash(&root, &name) {
+            Ok(()) => ardia_telemetry::counts::count(HISTORY_TRASH_EMPTIED_LATE),
+            Err(problem) => left = Some(problem),
+        }
+    }
+    left.map_or(Ok(()), Err)
+}
+
+fn is_trash_name(name: &str) -> bool {
+    let Some((folder, id)) = name.split_once(TRASH_MARK) else {
+        return false;
+    };
+    let folder_ok = folder
+        .strip_prefix('p')
+        .is_some_and(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()));
+    let id_ok = id.len() == 36
+        && id.bytes().enumerate().all(|(i, b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        });
+    folder_ok && id_ok
+}
+
+fn empty_trash_at_launch() {
+    let Some(dir) = HISTORY_DIR.with(|h| h.borrow().clone()) else {
+        return;
+    };
+    queue_history(HistoryJob::EmptyTrash(dir.join("WebKit Tab History")));
 }
 
 #[derive(Default)]
@@ -1483,6 +1857,7 @@ struct HistoryBacklog {
     serviced: bool,
     snapshot_failed: bool,
     uncleared: HashSet<PathBuf>,
+    in_trash: HashSet<PathBuf>,
 }
 
 #[derive(Default)]
@@ -1570,9 +1945,9 @@ impl HistoryQueue {
                 }
             };
             let clearing = match job.get() {
-                HistoryJob::Remove(folder) | HistoryJob::RemoveSince(folder, _) => {
-                    Some(folder.clone())
-                }
+                HistoryJob::Remove(folder)
+                | HistoryJob::RemoveSince(folder, _)
+                | HistoryJob::EmptyTrash(folder) => Some(folder.clone()),
                 _ => None,
             };
             let outcome =
@@ -1594,6 +1969,14 @@ impl HistoryQueue {
             }
             HistoryOutcome::StillOnDisk(folder) => {
                 backlog.uncleared.insert(folder);
+            }
+            HistoryOutcome::StillInTrash(folder) => {
+                backlog.uncleared.remove(&folder);
+                backlog.in_trash.insert(folder);
+            }
+            HistoryOutcome::TrashEmptied(tabs) => {
+                backlog.uncleared.remove(&tabs);
+                backlog.in_trash.retain(|folder| !folder.starts_with(&tabs));
             }
         }
     }
@@ -1629,7 +2012,7 @@ impl HistoryQueue {
         let backlog = self.backlog();
         Settled::of(
             true,
-            !backlog.snapshot_failed && backlog.uncleared.is_empty(),
+            !backlog.snapshot_failed && backlog.uncleared.is_empty() && backlog.in_trash.is_empty(),
         )
     }
 }
@@ -1708,6 +2091,7 @@ fn run_history_hook(folder: &std::path::Path, point: HistoryHookPoint) {
 
 pub fn set_history_dir(dir: Option<PathBuf>) {
     HISTORY_DIR.with(|h| *h.borrow_mut() = dir);
+    empty_trash_at_launch();
 }
 
 fn history_folder(profile: &str) -> Option<PathBuf> {
@@ -1751,10 +2135,30 @@ fn history_parent(
     Ok(Some((parent, name)))
 }
 
+struct NotRemoved {
+    problem: std::io::Error,
+    moved: bool,
+}
+
+impl From<std::io::Error> for NotRemoved {
+    fn from(problem: std::io::Error) -> Self {
+        NotRemoved {
+            problem,
+            moved: false,
+        }
+    }
+}
+
+impl std::fmt::Display for NotRemoved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.problem.fmt(f)
+    }
+}
+
 fn remove_history(
     folder: &std::path::Path,
     since: Option<std::time::SystemTime>,
-) -> std::io::Result<()> {
+) -> Result<(), NotRemoved> {
     let Some((parent, name)) = history_parent(folder, false)? else {
         return Ok(());
     };
@@ -1764,11 +2168,21 @@ fn remove_history(
     if entry.st_mode & libc::S_IFMT != libc::S_IFDIR {
         parent.remove(&name);
         return match parent.entry(&name)? {
-            Some(_) => Err(std::io::Error::other(
-                "a link in place of tab history stayed",
-            )),
+            Some(_) => Err(std::io::Error::other("a link in place of tab history stayed").into()),
             None => Ok(()),
         };
+    }
+    if since.is_none() {
+        let trash = format!(
+            "{name}{TRASH_MARK}{}",
+            objc2_foundation::NSUUID::new().UUIDString()
+        );
+        if parent.rename(&name, &trash).is_ok() {
+            return remove_trash(&parent, &trash).map_err(|problem| NotRemoved {
+                problem,
+                moved: true,
+            });
+        }
     }
     let own = parent.folder_at(&name)?;
     for file in own.all_names()? {
@@ -1776,7 +2190,7 @@ fn remove_history(
             continue;
         };
         if info.st_mode & libc::S_IFMT == libc::S_IFDIR {
-            return Err(std::io::Error::other("a folder inside tab history"));
+            return Err(std::io::Error::other("a folder inside tab history").into());
         }
         let saved_before = own
             .regular_modified(&file)?
@@ -1787,7 +2201,7 @@ fn remove_history(
         }
         own.remove(&file);
         if own.entry(&file)?.is_some() {
-            return Err(std::io::Error::other("a tab history file stayed"));
+            return Err(std::io::Error::other("a tab history file stayed").into());
         }
     }
     if since.is_none() {
@@ -1893,6 +2307,7 @@ struct HistoryWrites {
     generations: HashMap<PathBuf, u64>,
     written: HashMap<PathBuf, u64>,
     epochs: HashMap<PathBuf, Option<String>>,
+    unmarked: HashSet<PathBuf>,
     next_ticket: u64,
 }
 
@@ -1972,11 +2387,17 @@ fn clear_history(profile: &str, since_ms: Option<f64>) {
             place.ok_or_else(|| std::io::Error::other("no tab history folder to mark"))?;
         parent.replace(&format!("{name}.cleared"), epoch.as_bytes())
     });
-    if marked.is_err() {
-        log::warn!("[webkit] the tab history marker for a cleared profile couldn't be written");
-    }
     if let Ok(mut writes) = history_writes().lock() {
+        if marked.is_err() {
+            writes.unmarked.insert(folder.clone());
+        }
         writes.epochs.insert(folder.clone(), Some(epoch));
+    }
+    if marked.is_err() {
+        ardia_telemetry::counts::count(HISTORY_CLEAR_MARKERS_FAILED);
+        log::warn!(
+            "[webkit] the tab history marker for a cleared profile couldn't be written, so its tab history isn't saved again this session"
+        );
     }
     queue_history(HistoryJob::Remove(folder));
 }
@@ -2015,6 +2436,7 @@ fn write_history(save: HistorySave) -> std::io::Result<()> {
         };
         if writes.generations.get(&folder).copied().unwrap_or(0) != generation
             || writes.written.get(&file).is_some_and(|last| *last > ticket)
+            || writes.unmarked.contains(&folder)
         {
             return Ok(());
         }
@@ -2494,6 +2916,7 @@ mod history_tests {
 
     #[test]
     fn a_clear_removes_history_written_before_it_once_the_queue_drains() {
+        let _alone = drain_alone();
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join("pQUEUED");
         let file = folder.join("TAB");
@@ -2723,11 +3146,176 @@ mod history_tests {
             "a clear whose removal failed kept the quit's drain from finishing"
         );
         assert!(!settled.succeeded, "the failed removal wasn't reported");
-        let left: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&tab).unwrap()).unwrap();
+        if let Ok(bytes) = std::fs::read(&tab) {
+            let left: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(
+                !restorable_snapshot(&folder, &left),
+                "history from before the clear could be restored"
+            );
+        }
+        let tabs = folder.parent().unwrap().to_path_buf();
+        unlock_trash(&tabs);
+        queue_history(HistoryJob::EmptyTrash(tabs));
+        queue_history(HistoryJob::Remove(folder));
+        assert!(history_saved_by(soon()).succeeded);
+    }
+
+    #[test]
+    fn launch_cleanup_never_follows_a_linked_history_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let outside = elsewhere
+            .path()
+            .join("p41.trash-0F6A3C2E-9B1D-4E7A-8C55-1D2E3F4A5B6C");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("keep"), "not this profile's history").unwrap();
+        let tabs = dir.path().join("WebKit Tab History");
+        std::os::unix::fs::symlink(elsewhere.path(), &tabs).unwrap();
         assert!(
-            !restorable_snapshot(&folder, &left),
-            "history from before the clear could be restored"
+            empty_history_trash(&tabs).is_err(),
+            "a linked history folder is refused"
+        );
+        assert!(
+            outside.join("keep").exists(),
+            "launch cleanup followed a link out of the history folder"
+        );
+    }
+
+    #[test]
+    fn only_names_a_clear_made_count_as_trash() {
+        assert!(is_trash_name(
+            "p44656661756C74.trash-0F6A3C2E-9B1D-4E7A-8C55-1D2E3F4A5B6C"
+        ));
+        for other in [
+            "backup.trash-notes",
+            "p44656661756C74.trash-",
+            "pXYZ.trash-0F6A3C2E-9B1D-4E7A-8C55-1D2E3F4A5B6C",
+            "p44656661756C74.cleared",
+            "p44656661756C74",
+        ] {
+            assert!(!is_trash_name(other), "{other}");
+        }
+    }
+
+    fn trash_in(tabs: &std::path::Path) -> Vec<PathBuf> {
+        std::fs::read_dir(tabs)
+            .map(|names| {
+                names
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .filter(|path| path.to_string_lossy().contains(TRASH_MARK))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn unlock_trash(tabs: &std::path::Path) {
+        use std::os::unix::fs::PermissionsExt as _;
+        for trash in trash_in(tabs) {
+            let _ = std::fs::set_permissions(&trash, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    fn saved(folder: &std::path::Path, name: &str, epoch: Option<&str>) -> PathBuf {
+        let mut body = serde_json::json!({"version": 1, "url": format!("https://{name}.example"), "state": ""});
+        if let Some(epoch) = epoch {
+            body["epoch"] = serde_json::json!(epoch);
+        }
+        let file = folder.join(name);
+        std::fs::write(&file, body.to_string()).unwrap();
+        file
+    }
+
+    #[test]
+    fn a_clear_that_cant_empty_its_history_moves_it_out_of_reach_and_launch_empties_it() {
+        let _alone = drain_alone();
+        let dir = tempfile::tempdir().unwrap();
+        set_history_dir(Some(dir.path().to_path_buf()));
+        let folder = history_folder("Default").unwrap();
+        let tabs = folder.parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(&folder).unwrap();
+        saved(&folder, "BEFORE", None);
+        let soon = || std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let settled = {
+            let _locked = lock_down(&folder);
+            clear_history("Default", None);
+            history_saved_by(soon())
+        };
+        assert!(!settled.succeeded, "history still on disk is reported");
+        assert!(
+            !folder.join("BEFORE").exists(),
+            "history from before the clear stayed where restore reads"
+        );
+        let trash = trash_in(&tabs);
+        assert_eq!(
+            trash.len(),
+            1,
+            "the cleared history waits in one trash folder"
+        );
+        assert!(trash[0].join("BEFORE").exists());
+        queue_history(HistoryJob::Write(snapshot(
+            &folder,
+            "https://after-the-clear.example",
+        )));
+        assert!(
+            !history_saved_by(soon()).succeeded,
+            "the drain keeps reporting the history still on disk"
+        );
+        assert!(
+            folder.join("TAB").exists(),
+            "history after the clear is saved"
+        );
+        unlock_trash(&tabs);
+        let lookalike = tabs.join("backup.trash-notes");
+        std::fs::create_dir_all(&lookalike).unwrap();
+        std::fs::write(lookalike.join("keep"), "not tab history").unwrap();
+        set_history_dir(Some(dir.path().to_path_buf()));
+        assert!(
+            history_saved_by(soon()).succeeded,
+            "emptying the trash at launch clears the report"
+        );
+        assert!(
+            lookalike.join("keep").exists(),
+            "launch removed something that isn't trash"
+        );
+        std::fs::remove_dir_all(&lookalike).unwrap();
+        set_history_dir(None);
+        assert!(
+            trash_in(&tabs).is_empty(),
+            "the cleared history was left on disk"
+        );
+        assert!(
+            folder.join("TAB").exists(),
+            "history saved after the clear was removed"
+        );
+        queue_history(HistoryJob::Remove(folder));
+        assert!(history_saved_by(soon()).succeeded);
+    }
+
+    #[test]
+    fn a_clear_whose_marker_cant_be_written_saves_no_more_history_this_session() {
+        let _alone = drain_alone();
+        let dir = tempfile::tempdir().unwrap();
+        set_history_dir(Some(dir.path().to_path_buf()));
+        let folder = history_folder("Default").unwrap();
+        std::fs::create_dir_all(&folder).unwrap();
+        let soon = || std::time::Instant::now() + std::time::Duration::from_secs(5);
+        {
+            let _locked = lock_down(folder.parent().unwrap());
+            clear_history("Default", None);
+            let _ = history_saved_by(soon());
+        }
+        assert!(!history_marker(&folder, "cleared").exists());
+        std::fs::create_dir_all(&folder).unwrap();
+        queue_history(HistoryJob::Write(snapshot(
+            &folder,
+            "https://after-a-failed-marker.example",
+        )));
+        let _ = history_saved_by(soon());
+        set_history_dir(None);
+        assert!(
+            !folder.join("TAB").exists(),
+            "history was saved without a clear marker to tell it from history before the clear"
         );
         queue_history(HistoryJob::Remove(folder));
         assert!(history_saved_by(soon()).succeeded);
@@ -2813,7 +3401,9 @@ mod history_tests {
         let _alone = drain_alone();
         let dir = tempfile::tempdir().unwrap();
         let elsewhere = tempfile::tempdir().unwrap();
+        let soon = || std::time::Instant::now() + std::time::Duration::from_secs(5);
         set_history_dir(Some(dir.path().to_path_buf()));
+        assert!(history_saved_by(soon()).succeeded);
         let folder = history_folder("Default").unwrap();
         let name = folder.file_name().unwrap().to_owned();
         let target = elsewhere.path().join(&name);
@@ -2821,7 +3411,7 @@ mod history_tests {
         std::fs::write(target.join("VICTIM"), "not Ardia's").unwrap();
         std::os::unix::fs::symlink(elsewhere.path(), folder.parent().unwrap()).unwrap();
         clear_history("Default", None);
-        history_saved_by(std::time::Instant::now() + std::time::Duration::from_secs(5));
+        history_saved_by(soon());
         let linked_root_kept = target.join("VICTIM").exists();
         let marker_outside = std::fs::read_dir(elsewhere.path())
             .unwrap()
@@ -2831,7 +3421,7 @@ mod history_tests {
         std::fs::create_dir_all(folder.parent().unwrap()).unwrap();
         std::os::unix::fs::symlink(&target, &folder).unwrap();
         clear_history("Default", None);
-        history_saved_by(std::time::Instant::now() + std::time::Duration::from_secs(5));
+        assert!(history_saved_by(soon()).succeeded);
         let linked_folder_kept = target.join("VICTIM").exists();
         set_history_dir(None);
         assert!(
@@ -2843,5 +3433,172 @@ mod history_tests {
             linked_folder_kept,
             "a clear followed a linked profile history folder"
         );
+    }
+}
+
+#[cfg(test)]
+mod challenge_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFDataCreate(allocator: *const c_void, bytes: *const u8, length: isize)
+        -> *const c_void;
+        fn CFGetRetainCount(value: *const c_void) -> isize;
+    }
+
+    struct Watched(*const c_void);
+
+    impl Watched {
+        fn new() -> Self {
+            Self(unsafe { CFDataCreate(std::ptr::null(), [7u8].as_ptr(), 1) })
+        }
+
+        fn held(&self) -> HeldTrust {
+            unsafe { HeldTrust::adopt(security::CFRetain(self.0)) }
+        }
+
+        fn extra_holds(&self) -> isize {
+            unsafe { CFGetRetainCount(self.0) - 1 }
+        }
+    }
+
+    impl Drop for Watched {
+        fn drop(&mut self) {
+            unsafe { security::CFRelease(self.0) };
+        }
+    }
+
+    type Replies = Rc<RefCell<Vec<Option<usize>>>>;
+
+    fn recorded() -> (Replies, ChallengeAnswer) {
+        let replies: Replies = Rc::new(RefCell::new(Vec::new()));
+        let seen = Rc::clone(&replies);
+        let answer = ChallengeAnswer::new(None, move |reply: Option<HeldTrust>| {
+            seen.borrow_mut()
+                .push(reply.as_ref().map(HeldTrust::address));
+        });
+        (replies, answer)
+    }
+
+    fn inline(work: MainJob) -> std::io::Result<()> {
+        work();
+        Ok(())
+    }
+
+    #[test]
+    fn a_trust_check_that_cannot_start_answers_with_default_handling_and_releases_the_trust() {
+        let watched = Watched::new();
+        let (replies, answer) = recorded();
+        check_challenge_off_main(
+            answer,
+            watched.held(),
+            |_| vec!["expired".into()],
+            |_| true,
+            |work| {
+                drop(work);
+                Err(std::io::Error::other("no threads left"))
+            },
+            |job: MainJob| job(),
+        );
+        assert_eq!(*replies.borrow(), vec![None]);
+        assert_eq!(watched.extra_holds(), 0, "the trust is released");
+    }
+
+    #[test]
+    fn a_trust_result_that_never_reaches_the_main_thread_is_answered_when_the_pump_closes() {
+        let watched = Watched::new();
+        let (replies, answer) = recorded();
+        check_challenge_off_main(
+            answer,
+            watched.held(),
+            |_| vec!["expired".into()],
+            |_| true,
+            inline,
+            drop,
+        );
+        assert_eq!(
+            watched.extra_holds(),
+            0,
+            "the dropped job released the trust"
+        );
+        assert!(
+            replies.borrow().is_empty(),
+            "the handler stays on the main thread, parked, instead of going with the job"
+        );
+        answer_parked_challenges();
+        assert_eq!(*replies.borrow(), vec![None]);
+        answer_parked_challenges();
+        assert_eq!(replies.borrow().len(), 1, "it is answered once");
+    }
+
+    #[test]
+    fn an_allowed_trust_replies_with_that_trust_and_releases_it_after() {
+        let watched = Watched::new();
+        let (replies, answer) = recorded();
+        let checked = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&checked);
+        check_challenge_off_main(
+            answer,
+            watched.held(),
+            |_| vec!["self-signed".into()],
+            move |errors| {
+                seen.fetch_add(errors.len(), Ordering::SeqCst);
+                true
+            },
+            inline,
+            |job: MainJob| job(),
+        );
+        assert_eq!(checked.load(Ordering::SeqCst), 1);
+        assert_eq!(*replies.borrow(), vec![Some(watched.0 as usize)]);
+        assert_eq!(watched.extra_holds(), 0);
+        answer_parked_challenges();
+        assert_eq!(replies.borrow().len(), 1);
+    }
+
+    #[test]
+    fn a_refused_trust_replies_with_default_handling() {
+        let watched = Watched::new();
+        let (replies, answer) = recorded();
+        check_challenge_off_main(
+            answer,
+            watched.held(),
+            |_| Vec::new(),
+            |errors| !errors.is_empty(),
+            inline,
+            |job: MainJob| job(),
+        );
+        assert_eq!(*replies.borrow(), vec![None]);
+        assert_eq!(watched.extra_holds(), 0);
+    }
+
+    #[test]
+    fn a_closed_pump_slot_hands_back_its_pump_and_never_opens_again() {
+        let pump = Arc::new(());
+        let mut slot = PumpSlot::new();
+        assert!(slot.open_with(|| Arc::clone(&pump)));
+        assert!(slot.open_with(|| unreachable!("an open slot keeps its pump")));
+        assert_eq!(Arc::strong_count(&pump), 2);
+        drop(slot.close());
+        assert_eq!(Arc::strong_count(&pump), 1, "closing lets the pump go");
+        assert!(!slot.open_with(|| Arc::clone(&pump)));
+        assert!(slot.current().is_none());
+        assert_eq!(Arc::strong_count(&pump), 1);
+    }
+
+    #[test]
+    fn a_job_sent_with_no_pump_is_dropped_and_lets_its_trust_go() {
+        let watched = Watched::new();
+        let trust = watched.held();
+        let ran = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&ran);
+        on_main(Box::new(move || {
+            let _ = trust.address();
+            counted.fetch_add(1, Ordering::SeqCst);
+        }));
+        assert_eq!(ran.load(Ordering::SeqCst), 0);
+        assert_eq!(watched.extra_holds(), 0);
     }
 }

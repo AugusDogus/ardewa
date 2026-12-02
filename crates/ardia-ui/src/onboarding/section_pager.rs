@@ -107,6 +107,7 @@ pub struct SectionPager {
     wheel: WheelBurst,
     inside_at: Option<Instant>,
     coasting: bool,
+    still: bool,
 }
 
 impl Default for SectionPager {
@@ -117,13 +118,23 @@ impl Default for SectionPager {
             wheel: WheelBurst::default(),
             inside_at: None,
             coasting: false,
+            still: false,
         }
     }
 }
 
 impl SectionPager {
     pub fn position(&mut self, now: Instant) -> f32 {
+        if self.still
+            && let Some(to) = self.swipe.settling_to()
+        {
+            self.swipe.place(to);
+        }
         self.swipe.position(now)
+    }
+
+    pub fn hold_still(&mut self, still: bool) {
+        self.still = still;
     }
 
     pub fn running(&self) -> bool {

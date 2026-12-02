@@ -35,45 +35,17 @@ holds the rest.
 | Check | Run | Guards |
 | --- | --- | --- |
 | Release smoke test | `.claude/skills/release/scripts/smoke.sh` (the `release` skill) | Every release, whole |
-| Shortcuts | `node apps/browser/scripts/shortcuts-test.mjs <Debug app>` | Every shortcut in every focus (0.2.8: ⌘1–9 were swallowed outside a page) |
-| Profile swipes | `node apps/browser/scripts/profile-swipe-test.mjs <Debug app>` | The native pager's races (0.2.14–0.2.18 fixes) |
-| Tab dragging | `node apps/browser/scripts/tab-drag-test.mjs <Debug app>` | Dragging in the top tab strip moves the tab, never the window (0.2.18); the empty strip moves it over its whole height and a double-click zooms (0.2.25); the empty sidebar under the rows moves it too, and a double-click there still opens a tab; a chip click whose pointer drifts up to 9 pt still opens the tab, a split pane's too (#947); a tab's hover card shows under the strip after 0.5 s, moves to the next tab at once, takes no presses and leaves the tabs beside it untouched |
-| Title-bar drag regions | `node apps/browser/scripts/drag-region-test.mjs <Debug app>` (`--every-mount` runs the `dragRegionEveryMount` experiment and prints its rebuild count) | A window's drag region is rebuilt lazily (#1682): a change the pointer wasn't over leaves it stale, and it is rebuilt when the pointer reaches the title bar, when the window moves under a still pointer, or 2 s later; a change with the pointer in the title bar rebuilds at once. After a tab added, the sidebar resized, hidden and shown, and a title change, the region the pointer's arrival leaves equals a full rebuild's (`devDragRegionRects` against `devDragBlockedRects`), the empty title bar is the window server's to drag, and no drag region point is blocked; 40 title changes in 6 s cost at most 5 rebuilds |
-| Windowing | `node apps/browser/scripts/windowing-test.mjs <Debug app>` | Window frames and what the screen shows in passing; Settings answers `AXDialog` and Little Ardia `AXSystemFloatingWindow`, so tiling window managers (AeroSpace) float them, while the main window stays `AXStandardWindow` |
-| ⌘-scroll | `node apps/browser/scripts/zoom-scroll-test.mjs <Debug app>` | Trackpad scrolls, mouse zooms (regressed in 0.1.4 and 0.2.12) |
-| Hidden panes | `node apps/browser/scripts/hidden-pane-test.mjs <Release app>` (a Debug app fails five `shown:` checks) | What changes while a tab is hidden (URL, title, loading, zoom, find bar, a permission prompt) is on screen the moment it is shown |
-| Layout shifts | `node apps/browser/scripts/layout-shift-test.mjs <Release app>` (reads a probe a Debug app's React dev hook replaces) | Nothing already on screen moves when late content arrives |
-| Window toolbar | `node apps/browser/scripts/window-toolbar-test.mjs <Release app>` (31 of 39 checks fail on a Debug app) | The toolbar's buttons and layout in each window kind |
-| Hover layout | `node apps/browser/scripts/hover-shift-test.mjs <Debug app>` | Hovering moves nothing: every hover-tracked view in the sidebar, the tab strip and the downloads popover (below) |
-| Symbol geometry | `node apps/browser/scripts/symbol-geometry-test.mjs <ad hoc Debug app> [cdpPort] [metroPort]` | Live-folder status changes and interface-scale transitions keep every symbol image inside its bounds, including the hidden image used again at window scale |
-| Sidebar clicks | `node apps/browser/scripts/sidebar-click-test.mjs <Debug app>` | One click opens a tab or pinned tile: in the frame its hover card appears, under another tile's appearing card, after a New Tab and after closing a pinned tab (0.2.39-nightly.5: tabs needed two clicks), and when the pointer drifts up to 9 pt between press and release, while a 14 pt press stays a drag (#947) |
-| Menus | `node apps/browser/scripts/menus-test.mjs <Debug app> [--only=<regex>]` | Right-clicks on the sidebar's rows, tiles, split panes, groups, header, footer and background open their menu, and each item does what it says (tab, several-tab, group, sidebar, Top Apps, reload button, profile, bookmark, history, download and extension menus; moves between profiles and windows, private windows refused); the page menu's Copy Link Address, Save Link As… cancelled, Back and Forward. Menus come from `ac.menus` in the dev harness where nothing can be right-clicked |
-| Onboarding | `node apps/browser/scripts/onboarding-test.mjs <Debug app>` | No text field sits behind the onboarding card, a click on the first row's checkbox toggles it, another window keeps its New Tab field meanwhile, and the New Tab field is back and focused once it ends, in a bar of the same height (the hidden New Tab field took the first row's cursor and its checkbox clicks) |
-| New Tab row hover | `node apps/browser/scripts/newtab-row-hover-test.mjs <Debug app> [--trials=6]` | Click the sidebar's New Tab row, open a page from the New Tab page, move the pointer off: every view the pointer entered heard it leave, with new tabs next to the current one and at the bottom (#1280: the row's size changed under the pointer as the new tab slid in, its tracking area was remade, and it stayed highlighted) |
-| Sidebar scroll | `node apps/browser/scripts/sidebar-scroll-test.mjs <Debug app>` | The pinned tiles hold still while the tabs scroll (Dia's dock), with the address field in the sidebar and without: a row dragged onto a tile after a scroll pins it there, selecting a tile while scrolled leaves the list put, and a dock too tall for the window scrolls with the tabs; after a change to another profile's page, a click on a tab in view leaves the list put |
-| Sidebar slides | `node apps/browser/scripts/sidebar-slide-test.mjs <Debug app> [--trials=3]` | Closing a tab leaves no blank space: the rows below slide up, every slide rests at 0, and the sidebar looks the same before and after every row renders again. Also when the list updates while the slides still run later than they should have finished (a close that kept the app busy), and when a row renders just as its slide ends; both left a row one place down with a blank space above it (#2186) |
-| Settings layout | `node apps/browser/scripts/settings-shift-test.mjs <Debug app> [--panes a,b] [--attach <data dir>] [--keep]` | Every Settings pane, the first right after the window opens: nothing moves, appears, disappears or changes between its first frame on screen and once it has settled; ⌘F, typing, Return and Escape in Settings search |
-| Peek | `node apps/browser/scripts/peek-edge-test.mjs <Debug app>` | The auto-hidden sidebar's peek: a pointer resting on the window's top or bottom edge beside it keeps it out, one well past the edge closes it, an edge crossing outside its column never opens it, pressing another space's dot keeps it out, and with the window against a screen edge another display shares, the pointer crosses without being held, an overshoot that comes straight back peeks, and crossing again closes the peek at once |
-| Import window | `node apps/browser/scripts/import-flow-test.mjs <Debug app> <scratch dir> [flow…] [--record <file>] [--compare <file>] [--keep]` | Every flow of the import window (Chrome with unlock, skip and back, Arc, Firefox, Dia, Safari direct, export and a bad file) against `packages/import/fixtures`, with a background-only stand-in for Dia, never a real profile |
-| Sync | `node packages/sync/scripts/e2e.mjs <Debug app>` | Two and three hidden instances through one folder (`docs/sync.md`) |
-| Import | `node packages/import/scripts/e2e.mjs <Debug app> <scratch dir>` | Cookies, addresses and cards from a fake Chrome home (`packages/import/README.md`) |
-| Video upscaling | `node apps/browser/scripts/video-upscaling-test.mjs <Debug app> [--keep] [check…]` (`--list`) | What the GPU process upscales in every state the gate decides (playing, paused, native size, a source over 720p, background tab, app inactive, occluded, Low Power, thermal, screen sharing (acted, and a real tab share through the picker), PiP, HDR, full screen, Little Ardia, setting off), from its `ArdiaVSR.*` trace events and `videoUpscalingState()` |
-| PiP click to skip | `node apps/browser/scripts/pip-click-seek-test.mjs <Debug app> [--keep] [--expect-no-seek]` | A click on the left or right of the video Picture in Picture window skips 10 s back or ahead, and each click of a quick double or triple click skips again; the centre column, a drag (also one that only passes 3 pt at the release), a dead-band double-click and a stashed window never seek; the video in the window is the one that moves, even paused while another plays; a page with only a `seekto` handler is asked on the timeline it reported, kept current through repeated clicks and a pause though it reports once, also for a video in a closed shadow root; Chrome's close button still closes (#1735). `--expect-no-seek` runs it against a build from before, where no click moves the video |
-| PiP resizing | `node apps/browser/scripts/pip-resize-test.mjs <Debug app> [--keep]` | A pinch or an edge drag on the video Picture in Picture window moves a stand-in that mirrors the live video every display frame while the real window waits, then hands over at the final size; two quick pinches share one stand-in; edge and corner drags keep the aspect ratio and the opposite edge or corner; a window parked past the screen edge resizes where it is; a pinch right after a mouse resize grows the window (it once crashed); a press or a two-finger move on the window while another app is active asks for Ardia to become active with only that window in front (a hidden instance never activates, so the pinch after it needs a trackpad) |
 | Engine patches | `python3 engine/patches/series.py check` | The patch series reproduces the Chromium tree (`docs/engine-build.md`) |
-| Engine (ArdiaCore) | `node packages/ardiacore/scripts/acceptance.mjs <Debug app> <scratch dir> [--keep] [check…]` | The app on ArdiaCore, hidden (`docs/ardiacore-parity.md`). `--keep` leaves the instance up and `--attach <scratch dir> [check…]` re-runs checks on it in seconds; `--list` gives each check's section and what it needs (brought along automatically) |
-| Focus (ArdiaCore) | `node packages/ardiacore/scripts/activation-acceptance.mjs <Debug app> <scratch dir> [check…]` | The panes shown, Chrome's active tab and native focus agree |
-| UI pixels | `scripts/agent/ui-snapshots capture <Debug app> <out dir>` before and after, then `scripts/agent/ui-snapshots compare <before dir> <after dir>` (`list`, `--help`) | A refactor changed no pixels: every UI state of a fixed seeded session, snapshotted in-process (works with the screen locked) and diffed |
 | Native perf | `node apps/browser/scripts/perf/native-bench.mjs --app <Release app> --out <dir>` | Launch, idle, memory, tab and window latency; the release perf gate (`docs/perf/README.md`) |
 | JS perf | `node apps/browser/scripts/perf/js-bench.mjs run --app <Release app> --bundle <main.jsbundle> --label <name>` | What each interaction costs the JS thread (`docs/perf/README.md`) |
 
 ## CI
 
 - `checks.yml` starts only on the paths one of its jobs reads, and a `which checks run` job (`dorny/paths-filter`)
-  picks the jobs from the change: `typecheck, tests and Mac bundle` (typecheck, the portable tests, the store
-  simulator and the Mac bundle, Metro then Hermes) for the workspace code; the browser's tests in six shares
+  picks the jobs from the change: `typecheck and tests` (typecheck, the portable tests and the store
+  simulator) for the workspace code; the browser's tests in six shares
   (`--test-shard=I/6`) for what those tests read, which reaches past `apps/browser` into every package, the engine
-  sources, `apps/desktop/src`, `scripts/{lib,security,windows}`, `tests/` and two docs; and `repository, vouch and
+  sources, `scripts/{lib,security,windows}`, `tests/` and two docs; and `repository, vouch and
   stale tests` (`test:root`, no install) for `scripts/`, `engine/`, `.github/`, `.claude/`, the site, the release
   notes, `docs/dia-feature-parity.md` and any test file (for the promises lock and the parity citations). A
   docs-only change (other than the parity doc), phone-app, dashboard or videos change starts none of them, unless it
@@ -88,82 +60,38 @@ holds the rest.
   run's summary.
 - CI runs on Blacksmith's Linux and macOS runners; only the Windows jobs stay on GitHub's
   ([ci-runners.md](ci-runners.md)).
-- `linux.yml` starts on what the Linux build and its fixture suites read (`apps/desktop`, the shared UI and the desktop
+- `linux.yml` starts on what the Linux fixture suites read (the shared UI and the desktop
   packages' sources, the engine sources, its scripts, and the few Mac files the parity fixtures compare against,
   which `workflow-paths.test.mjs` finds in the suites and checks), not on the rest of the Mac, iPhone, Android or
-  Windows native code; `windows.yml`
-  leaves out `packages/phone`; `windows-engine-inputs.yml` starts on the engine inputs `check_inputs.py` reads;
+  Windows native code; `windows-engine-inputs.yml` starts on the engine inputs `check_inputs.py` reads;
   `deploy.yml` starts on `main` only for paths one of its services deploys from.
-- `mac.yml` compiles the Mac app (Debug, unsigned, on Blacksmith's macOS 27 with Xcode 27.1) on pull requests and pushes that touch its native code:
-  `apps/browser/macos`, the packages' `ios` folders, the Dock tile and plugin host, the engine's public headers, the
-  workspace manifests, the patches and the lockfile. It builds against this commit's engine, or the nearest published
-  one before it, and any compiler error fails it. When `engine/ardiacore/src/ardia/core/public` changed since that
-  engine it also fails after the build, asking for the engine to be published first.
-- The heavy workflows (`ios.yml`, `android.yml`, `linux.yml`, `windows.yml`, `mac.yml`, `rust.yml`, `engine-series.yml`) run their vouch
+- `gpui.yml` checks the GPUI workspace on Ubuntu and macOS, with native attached tests on macOS, Linux and
+  Windows. The PR and release rules are in [GPUI CI](#gpui-ci).
+- The heavy workflows (`ios.yml`, `android.yml`, `linux.yml`, `rust.yml`, `gpui.yml`, `engine-series.yml`) run their vouch
   `gate` job only for pull requests from forks. Pushes, manual runs and branches of this repository skip it and start
   the build at once. A newer push or pull request run cancels the one before it (`engine-series.yml` cancels only
   superseded pull request runs: each push runs on its own); manual and release runs each have their own
-  group and are never cancelled. `windows.yml` reads the `full-ci` label in its `identity` job: from the event on a
-  first attempt, with no API call, and live on a re-run, so adding the label and re-running all jobs gives the full run.
+  group and are never cancelled.
 - Jobs on Blacksmith keep their `actions/cache` entries in Blacksmith's cache (25 GB per repo, least recently used
   entries over 7 days old evicted; `blacksmith cache list` or the Blacksmith dashboard shows them). GitHub's cache
   REST API doesn't see those, so `caches.yml` prunes only what GitHub's runners save (the Windows jobs). Caches that
   would fill a limit are saved on pushes to `main` only, and `caches.yml`'s sweep covers Gradle (`gradle-phone-`,
-  which `--main-only` also deletes from every other branch), Xcode compilation caches (`xcode-cas-`), Pods (`pods-`, shared by `mac.yml` and the Release workflow, and `phone-pods-`).
+  which `--main-only` also deletes from every other branch), Xcode compilation caches (`xcode-cas-`), Pods (`phone-pods-`).
 
-## ArdiaCore acceptance
+## The Mac app (GPUI)
 
-The acceptance run's checks and what each proves are listed in `docs/ardiacore-parity.md` › "Acceptance (hidden instance)".
-
-```bash
-# Engine (once, and after engine/ changes): both apply.sh, then autoninja, under the chromium lock
-#   scripts/agent/engine-build --as <you>   (docs/engine-build.md)
-# App: apps/browser/macos (the only app project; pod install there after adding native files).
-scripts/agent/build-app --as <you>     # into apps/browser/build-<you>; --help
-# Acceptance, hidden (open -g -n, ARDIA_BACKGROUND=1, a scratch data dir); METRO_PORT is a Metro for this checkout.
-METRO_PORT=8081 node packages/ardiacore/scripts/acceptance.mjs apps/browser/build-<you>/Build/Products/Debug/Ardia.app <scratch dir> [check…]
-```
-
-The app (bundle id `com.ardia.browser`, Apple Development signing with the hardened runtime in
-Debug; `scripts/release.sh` signs releases with Developer ID). A Debug build refuses to start without
-`ARDIA_DATA_DIR` (it never falls back to a real profile). A test run hands it its Metro in `ARDIA_INSTANCE` `jsLocation`
-(that launch's argument domain, never written); never `defaults write com.ardia.browser`, the installed app's. Its build stages a copy of the engine framework
-(`packages/ardiacore/scripts/stage-framework.sh`, under the chromium lock, into `ARDIACORE_STAGE_DIR`), links that, and
-`embed.sh` signs the embedded copy with the build's identity.
-
-Test hygiene the run keeps (each was a real failure):
-- Metro is reached through a proxy that refuses its websockets (`/hot`, `/message`), so another session's edits
-  never reload the app mid-run.
-- Every file the app is asked to read lives in the scratch dir: the checkout is under `~/Documents`, and an ad hoc
-  build reading it raises macOS's folder-access prompt and blocks the main thread on it (the extension fixture is
-  copied).
-- Permissions use MIDI and notifications (no macOS prompt behind them), external apps a scheme no app handles;
-  never location or `mailto:`. Camera and microphone only on a copy of the app without the device entitlements
-  (ad hoc, hardened runtime: macOS refuses the devices without asking) and Chrome's fake devices: every hidden
-  instance gets `--use-fake-device-for-media-stream` (ArdiaHost), and with it the engine keeps the microphone on a
-  fake input (`ac_fake_media.mm`), since the fake list's "default" input is the Mac's real one to the audio service and
-  a stream on it raised macOS's microphone dialog on the owner's screen (2026-10-01).
-- A check that needs a page on screen (permission prompts, choosers, context menus) shows it first: Chrome holds
-  those for hidden tabs. Checks that need "no user activation" reload the page first (CDP's `userGesture` leaves
-  one behind).
-
-`node packages/ardiacore/scripts/token-signals-check.mjs <app> [metro host:port] [scratch dir]` runs the engine-answered
-`Ardia.*` DevTools methods and `tabs.hold {untilDisconnect, live}` over the real token connection and control socket in
-one hidden instance (no DevTools port): the console ring, watermarks and generations, hit tests (listeners, cover,
-delegation, a cross-site iframe as a remote frame, cancellation on disconnect, the 4-probe cap), the focused frame's
-origin and document id, refusals off a tab session and for bad parameters, and SIGKILL ending a live hold.
-
-`node packages/ardiacore/scripts/drag-end-check.mjs <Debug app> [scratch dir]` checks that a page keeps taking clicks and keys
-after a drag nobody ends (`chromium-drag-always-ends.patch`, `docs/engine-build.md`): a DevTools session that took a drag and went
-away, a drag DevTools input started that no session took, and a drag macOS refuses to start. It launches its own hidden
-instance with `--test nativeDragRefused`, so no macOS drag session, which would follow the owner's pointer, is ever begun;
-never drag from a page with the harness's real mouse events in an instance without that key.
+The Mac app's tests are written in Rust. `scripts/gpui-checks.sh` runs the Rust checks locally, and
+`scripts/check-fast.sh` runs the quick subset (`docs/gpui-checks.md`). View tests render
+without a window (`ARDIA_SHOTS=<dir> cargo test -p ardia-ui --test shots`), the configuration matrix runs every layout
+and mode (`scripts/agent/config-matrix`), and a hidden instance is driven through its control socket
+(`docs/control-socket.md`; `ARDIA_TEST_INPUT=1` for real mouse and keys) and CDP for pages. The React Native Mac app's
+harnesses (`apps/browser/scripts/*-test.mjs`, the ArdiaCore acceptance run) were deleted with it; git history keeps
+them.
 
 ## Test instances
 
-Launch with `scripts/agent/ac launch <app> --data <dir> [--instance K=V] [--test K[=V]] [--trace AREA] [--switch S]…`
-(`--help`; then `ac eval`, `ac page`, `ac quit`), or `launch(app, { instance, test, trace, switches })` in
-`scripts/lib/instance.mjs`. `ARDIA_BACKGROUND=1` and a scratch `ARDIA_DATA_DIR` make an instance a test instance;
+Launch the Mac app hidden with `open -g -n --env ARDIA_BACKGROUND=1 --env ARDIA_DATA_DIR=<dir> <app>`, or a script
+with `launch(app, { instance, test, trace, switches })` in `scripts/lib/instance.mjs`. `ARDIA_BACKGROUND=1` and a scratch `ARDIA_DATA_DIR` make an instance a test instance;
 `ARDIA_INSTANCE`, `ARDIA_TEST` and `ARDIA_TRACE` carry the rest. Every variable, key and trace area is in
 `docs/agent-brief.md` › Launch variables; what some of them do in more detail:
 
@@ -280,7 +208,7 @@ Launch with `scripts/agent/ac launch <app> --data <dir> [--instance K=V] [--test
   that log a line (`ArdiaSystem`, `chromium-background-instance-no-default-handlers.patch`).
 
 A scratch `ARDIA_DATA_DIR` holds Chrome's user data and the app's documents, its defaults, keychain items and
-Sparkle state (`packages/shell/ios/ArdiaIsolation.m`); Chrome gets `--use-mock-keychain`; update checks are off without
+Sparkle state; Chrome gets `--use-mock-keychain`; update checks are off without
 `updateFeed`; a Release build's telemetry is tagged `test`, and the release-notes page stays closed
 unless `releaseNotes`.
 
@@ -380,3 +308,21 @@ prints each row with its tests.
 | `profile-pager-race-test.mjs` | Loaded the pager's source with its dependencies mocked; `profile-swipe-test.mjs` runs the same races against the real app |
 | `profile-motion-stall-test.mjs`, `profile-swipe-replay.mjs` (and the owner's trackpad recording) | One-off investigation harnesses for the native pager, done in 0.2.18 |
 | `packages/import/src/index.test.ts`, Swift tests for file imports, Firefox and Chromium parsing (Dia tabs have tests again: `DiaTabsTests.swift`) | The JS wrapper is a thin bridge; parsing failures show in the importer's own result |
+
+
+## GPUI CI
+
+Before pushing Rust changes, run `scripts/gpui-checks.sh --touched fmt clippy test schema`. The guard
+records the Rust inputs and directly changed crates that Clippy and tests checked. Pass
+`--crates all` for the complete local suite.
+
+GPUI PR tests include changed crates and their workspace reverse dependents. Shared inputs such as
+the workspace manifest, lockfile, vendored GPUI or workflow trigger the full suite. Formatting,
+Clippy and schema checks run on each GPUI PR. The app bundle runs for packaging inputs. Linux and
+Windows attached checks are skipped when every changed path is macOS-only. Pushes to main and
+release tags run the full GPUI matrix. Release preflight requires a passing full run for the commit being built.
+
+Ubuntu jobs use nextest. macOS jobs run the native tests and standalone harnesses. The GPUI crates
+job checks the inventories against the passing reports. Tests already marked ignored are counted
+separately. Same-repository PRs can warm their own test caches, and the Agent check workflow reads
+the macOS cache for its Xcode version.

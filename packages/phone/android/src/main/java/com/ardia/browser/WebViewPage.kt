@@ -79,6 +79,7 @@ internal class WebViewPage(
     private var filterHandler: ScriptHandler? = null
     private var desktopViewportHandler: ScriptHandler? = null
     private var nightShadeHandler: ScriptHandler? = null
+    private val scriptlets = PageScriptlets(register = { script -> webView?.let { registerScriptlets(it, script) } }, post = { engine.mainHandler.post(it) }, policyFor = ::scriptletsFor)
     private var nightShadeSource: String? = null
     private var nightShadeUrl: String? = null
     private var desktopRewritesShown = 0
@@ -165,6 +166,7 @@ internal class WebViewPage(
         when {
             popup != null -> {
                 pendingVisit = VisitKind.Link
+                installScriptlets(web, popup.url ?: "")
                 val transport = popup.transport.obj as? WebView.WebViewTransport
                 transport?.webView = web
                 popup.transport.sendToTarget()
@@ -623,6 +625,7 @@ internal class WebViewPage(
         filterHandler = null
         desktopViewportHandler = null
         nightShadeHandler = null
+        scriptlets.forget()
         nightShadeSource = null
         nightShadeUrl = null
         blobs.reset()
@@ -647,6 +650,30 @@ internal class WebViewPage(
         filterPageUrl = url
         installNightShade(web, url)
         installFilterScripts(web, url)
+        if (web === webView && engine.supportsDocumentStartScripts) scriptlets.navigate(url)
+    }
+
+    private fun scriptletsFor(url: String): String? = engine.filterFor(isPrivate)?.scriptletsAtDocumentStart(url)
+
+    @SuppressLint("RequiresFeature")
+    private fun registerScriptlets(web: WebView, script: String): () -> Unit {
+        val handler = WebViewCompat.addDocumentStartJavaScript(web, script, setOf("*"))
+        return { handler.remove() }
+    }
+
+    private fun installScriptlets(web: WebView, url: String) {
+        if (web === webView && engine.supportsDocumentStartScripts) scriptlets.pageStarted(url)
+    }
+
+    internal fun refreshScriptlets() {
+        if (webView != null && engine.supportsDocumentStartScripts) scriptlets.refresh()
+    }
+
+    internal fun scriptletsBeforeMainFrameRequest(web: WebView, url: String) {
+        if (web !== webView || !engine.supportsDocumentStartScripts) return
+        if (scriptlets.beforeRequest(url) { web === webView } == PageScriptlets.BeforeRequest.LATE) {
+            Log.w(LOG_TAG, "main thread busy: this page started before its scriptlets caught up; later frames and navigations get the current state")
+        }
     }
 
     @SuppressLint("RequiresFeature")
@@ -706,6 +733,8 @@ internal class WebViewPage(
         if (desktopSite) traceDesktop("start ${viewNumbers(web)}")
         installNightShade(web, url)
         val changed = installFilterScripts(web, url)
+        installScriptlets(web, url)
+        if (scriptlets.isInstalled && engine.filterFor(isPrivate)?.hasScriptlets(url) == true) engine.onScriptletPage?.invoke(isPrivate)
         if (!engine.supportsDocumentStartScripts) {
             nightShadeSource?.let { web.evaluateJavascript(it, null) }
             if (desktopSite) web.evaluateJavascript(PageScripts.desktopViewport, null)
@@ -1197,7 +1226,10 @@ internal class WebViewPage(
         if (Looper.myLooper() == Looper.getMainLooper()) block() else engine.mainHandler.post(block)
     }
 
-    private inline fun update(transform: (PageState) -> PageState) = mutableState.update(transform)
+    private inline fun update(transform: (PageState) -> PageState) = mutableState.update { previous ->
+        val next = transform(previous)
+        if (previous.isLoading && !next.isLoading) next.copy(loadCompletions = previous.loadCompletions + 1) else next
+    }
 
     companion object {
         private const val ROOT_SCROLLER = "root"

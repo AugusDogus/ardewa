@@ -231,6 +231,13 @@ fn pinned_tiles(cx: &mut TestAppContext, count: usize) -> Browser {
 #[gpui::test]
 fn pinned_tiles_are_one_native_glass_group_at_the_old_apps_strength(cx: &mut TestAppContext) {
     let browser = pinned_tiles(cx, 4);
+    let profile = browser
+        .state()
+        .window(browser.window.as_str())
+        .expect("window")
+        .profile_id
+        .clone();
+    let expected_group = crate::primitives::glass::pinned_grid_glass_group(profile.as_str());
     cx.update_window(browser.handle.into(), |_, window, cx| {
         window.refresh();
         window.draw(cx).clear(cx);
@@ -238,9 +245,7 @@ fn pinned_tiles_are_one_native_glass_group_at_the_old_apps_strength(cx: &mut Tes
         let tiles: Vec<_> = scene
             .liquid_glass_regions
             .iter()
-            .filter(|region| {
-                region.group_id == Some(crate::primitives::glass::PINNED_GRID_GLASS_GROUP)
-            })
+            .filter(|region| region.group_id == Some(expected_group))
             .collect();
         assert_eq!(tiles.len(), 4, "every tile is native glass");
         for tile in &tiles {
@@ -271,6 +276,106 @@ fn pinned_tiles_are_one_native_glass_group_at_the_old_apps_strength(cx: &mut Tes
             }
         }
         assert!(scene.paths.is_empty(), "no tile paints frost");
+    })
+    .expect("the window is open");
+}
+
+#[gpui::test]
+fn sliding_profiles_keep_distinct_glass_groups_and_stationary_viewport_clips(
+    cx: &mut TestAppContext,
+) {
+    let browser = pinned_tiles(cx, 1);
+    let home = browser
+        .state()
+        .window(browser.window.as_str())
+        .expect("window")
+        .profile_id
+        .clone();
+    browser.act(
+        cx,
+        Action::CreateProfile {
+            name: "Work".into(),
+            color: Some(ardia_theme::ProfileColor::Green),
+            icon: None,
+        },
+    );
+    let work = browser
+        .state()
+        .profile_order
+        .iter()
+        .find(|p| **p != home)
+        .cloned()
+        .expect("the work profile");
+    browser.act(
+        cx,
+        Action::SwitchProfile {
+            window: browser.window.clone(),
+            profile: work.clone(),
+        },
+    );
+    for index in 0..2 {
+        let tab = browser.new_tab(cx, &format!("https://work{index}.example/"));
+        browser.act(
+            cx,
+            Action::SetPin {
+                tab,
+                pin: Some(ardia_state::model::TabPin::TILE),
+            },
+        );
+    }
+    browser.act(
+        cx,
+        Action::SwitchProfile {
+            window: browser.window.clone(),
+            profile: home.clone(),
+        },
+    );
+    browser.settle_rows(cx);
+    browser.redraw(cx);
+
+    let pages_bounds = browser.bounds(cx, "sidebar-pages").expect("sidebar-pages");
+    let home_group = crate::primitives::glass::pinned_grid_glass_group(home.as_str());
+    let work_group = crate::primitives::glass::pinned_grid_glass_group(work.as_str());
+    assert_ne!(home_group, work_group);
+
+    let sidebar = browser.bounds(cx, "sidebar").expect("the sidebar");
+    let at = sidebar.center();
+    let swipe_event = |dx: f32, gesture_phase: gpui::ScrollPhase| gpui::ScrollEvent {
+        position: at,
+        delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(dx), gpui::px(0.0))),
+        gesture_phase,
+        ..gpui::ScrollEvent::default()
+    };
+    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    visual.simulate_mouse_move(at, None, gpui::Modifiers::none());
+    visual.simulate_event(swipe_event(0.0, gpui::ScrollPhase::Began));
+    for _ in 0..6 {
+        visual.simulate_event(swipe_event(-25.0, gpui::ScrollPhase::Changed));
+    }
+    visual.run_until_parked();
+    browser.redraw(cx);
+
+    cx.update_window(browser.handle.into(), |_, window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+        let scale = window.scale_factor();
+        let expected_mask = pages_bounds.scale(scale);
+        let scene = window.rendered_scene();
+        let home_tiles: Vec<_> = scene
+            .liquid_glass_regions
+            .iter()
+            .filter(|r| r.group_id == Some(home_group))
+            .collect();
+        let work_tiles: Vec<_> = scene
+            .liquid_glass_regions
+            .iter()
+            .filter(|r| r.group_id == Some(work_group))
+            .collect();
+        assert_eq!(home_tiles.len(), 1, "home tile visible mid-swipe");
+        assert!(!work_tiles.is_empty(), "work tile visible mid-swipe");
+        for tile in home_tiles.into_iter().chain(work_tiles) {
+            assert_eq!(tile.content_mask, expected_mask);
+        }
     })
     .expect("the window is open");
 }

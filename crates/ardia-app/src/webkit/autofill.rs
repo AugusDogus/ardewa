@@ -3,7 +3,6 @@ use std::sync::Mutex;
 
 use ardia_engine::AutofillPrompt;
 use ardia_state::TabId;
-use ardia_state::actions::NewTab;
 use serde_json::{Map, Value, json};
 use zeroize::Zeroizing;
 
@@ -940,22 +939,19 @@ impl AppCoordinator {
         };
         if row.id == MANAGE_ROW {
             self.webkit_close_autofill(tab);
-            let url = match target.kind {
-                Kind::Address => "ardia://settings/addresses",
-                Kind::Card => "ardia://settings/payments",
-            };
             let state = self.store().snapshot();
             if let Some(listed) = state.tab(tab.as_str()) {
-                self.dispatch_quietly(ardia_state::Action::NewTab {
-                    window: listed.window_id.clone(),
-                    tab: NewTab {
-                        url: Some(url.into()),
-                        profile: Some(listed.profile_id.clone()),
-                        opener: Some(tab.clone()),
-                        background: false,
-                        ..NewTab::default()
-                    },
-                });
+                let destination = match target.kind {
+                    Kind::Address => ardia_ui::settings::SettingsDestination::addresses(
+                        listed.profile_id.clone(),
+                    ),
+                    Kind::Card => {
+                        ardia_ui::settings::SettingsDestination::cards(listed.profile_id.clone())
+                    }
+                };
+                self.effect(crate::coordinator::ShellEffect::OpenSettings(Some(
+                    destination,
+                )));
             }
             return;
         }

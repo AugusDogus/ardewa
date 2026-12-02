@@ -9,76 +9,71 @@ How the code is laid out and named (folders, import direction, tokens, state, th
 variables) is in `docs/conventions.md`, enforced by `apps/browser/src/conventions.test.mjs`.
 
 ## Stack
-- Turborepo + pnpm (hoisted `node_modules` at the repo root).
-- `apps/browser`: Expo SDK 54 + react-native-macos 0.81 (Legacy architecture), zustand store,
-  inline styles.
-- Native code lives in Expo modules under `packages/*/ios` (Swift / Objective-C++):
-  - `packages/ardiacore`: the web engine, **ArdiaCore**: Chrome's own framework (`Chromium Framework.framework`,
-    Chromium 158.0.8127.88 + Helium 0.22.4 + our patch series, `docs/engine-build.md`) with our layer linked
-    in, and the Expo modules and JS API the app uses (`docs/ardiacore-spike.md`, `docs/ardiacore-parity.md`).
-    - **Chromium runs the process.** `main.swift` calls `ArdiaHost.run`: `ChromeMain` starts with our
-      `ACMainDelegate`, `NSApp` is Chrome's `BrowserCrApplication`, and the React Native host (`AppDelegate`) starts
-      inside Chrome's run loop. Nothing may touch `NSApp` before that.
-    - **Every app window is one `ArdiaCoreWindow`** (a Views-backed `NSWindow`, so Chrome's bubbles, dialogs, menus and
-      autofill dropdowns attach to it) holding a Chrome `Browser` per profile shown in it, each with no
-      `BrowserView`, tab strip or toolbar (`ArdiaChromeWindowHost.mm`, which packages/shell's
-      `ChromeWindows.swift` calls through the ArdiaCore pod). Paging between profiles changes the active profile; the window stays.
-    - Every tab is a real Chrome tab of its window's Browser; its `WebContents` view is hosted in our React Native
-      views (`ArdiaWebView`). Popups, `target=_blank` and ⌘-click keep Chrome's own new `WebContents`.
-    - Passwords, autofill, extensions, zoom and search engines call Chrome's services directly through our
-      own Chromium code, `//chrome/browser/ardia` (`engine/chromium`), exported as plain C
-      (`ArdiaEngineBridge`, `ArdiaServices`); ArdiaCore's own layer is `//ardia/core` (`engine/ardiacore`).
-      No chrome:// page is scripted.
-    - JS API in `packages/ardiacore/src`: `engine.call("domain.verb", args)` and `on("domain.event", …)`, typed from
-      `src/engine/api.ts`, plus the views (`WebView`, `SwipeArea`). Each domain is one Expo module, `Ardia<Domain>` in
-      `packages/ardiacore/ios/<Domain>Module.swift` (Engine, WebView, Tabs, Windows, Downloads, Permissions, Profiles,
-      Sites, Passwords, Autofill, Extensions, Search, Media, ContentBlocker, History, Bookmarks, Favicons, Swipe,
-      WebKit); test scripts reach it through the dev harness's `ac.engine.call` / `ac.engine.on`.
-  - `packages/shell`: menus, shortcuts, windows, native primitives (Surface, Symbol, FadeLabel,
-    VisualEffect, WindowDragRegion, ContextMenuArea, ActivitySpinner…).
-  - `packages/shaders`: Metal views (window backdrop, New Tab effects). Don't touch unless assigned.
-  - `packages/import`: importing from Chromium browsers, Arc, Dia, Firefox and Safari (bookmarks, history, tabs,
-    passwords, cookies, autofill, Arc spaces; extensions are listed to reinstall from the Web Store). Its map is
-    `packages/import/README.md`.
-  - `packages/core`: pure TS (omnibox parsing, suggestions) with tests.
-- react-native-macos quirks: RN shadow props crash → use `Surface` for shadows; RCTView resets
-  layer props → draw in sublayers; native views must size subviews in `setFrameSize`.
-- **Patched dependencies** live in `patches/` and are listed under `patchedDependencies` in
-  `pnpm-workspace.yaml` (pnpm reads them there); every `pnpm install` applies them, and the Podfile
-  (`macos`) compiles React from `node_modules`, so a rebuild picks a change up (`pod install`
-  only if a patch adds or removes files). To change one: `pnpm patch <pkg>@<version> --edit-dir <scratch dir>`,
-  edit there, then `scripts/agent/locked pod -- pnpm patch-commit <scratch dir>`, and read the new `.patch`:
-  pnpm can add bogus `deleted file` entries (drop them and run `pnpm install` again under the same lock).
-  Mark edits `[Ardia: … Ardia]`. Current patches: `react-native-macos` (a view's `transform` survives
-  AppKit layout and applies from its centre; RCTTiming's display link, c7ebd600; a view in a scroll view observes its bounds once, not once per re-add; focus() on a text field being edited keeps its edit, caret and selection; a placeholder change on an empty field being edited isn't a blur; a placeholder colour change on a field being edited reaches its field editor, so it shows once the field is emptied, and its text keeps the field's own colour; a single-line field with pastedTypes pastes only those as plain text, line breaks folded as in Chrome's omnibox, a088913e, and a clipboard with neither reads its first item's file URL or the plain text of its RTFD, RTF or HTML instead of beeping (an image alone still beeps), every line terminator folded, #650; a container whose children change leaves the ones already in place alone instead of re-adding every one, 6d7277fd; a mouse touch matches its own down on the same button and is never recorded twice, so JS never gets a null touch, 8bd086c8; mounts go through one queue in layout order, and a live-resize layout, which React Native mounts on the main thread at once, first mounts every older one still queued, so a zoomed window never keeps an older layout and its views track the window during the animation, 2f4aa603; a network task's callback blocks are atomic and only one of
-  cancel, error and completion finishes it, so a cancel racing a completion never frees the block being called, #955; a React view whose parent and children are all React views leaves Auto Layout, which every macOS 26+ window engages and whose memory exploded with thousands of sidebar rows, #952; a view whose `overflow` changes redisplays its layer, so one that stops clipping at the same size stops masking its children; `measureInWindow` answers in the owning React root's points from its top left, and border images and decoded images use the view's own backing density, interface size included, and redraw when it changes; on a fractional pixel grid Yoga gives a node thinner than 3 device pixels one whole-pixel size wherever it sits, at least 1, so hairlines and 1 point rules neither vanish nor vary; a scroll tells hover once, from its RCTScrollView, not through an observer on every view in it; under a still pointer a view in it waits from the first step: it is left on the step that takes it out from under the pointer and none is entered until that list has been quiet for 60 ms (measured from its last real move), neither by the layout check nor by the enters AppKit sends for each view that scrolls under a real pointer, unless the pointer moved a point since hover last saw it before the scroll began, or since the last full hover check (then hover follows it at once), and a step that leaves the list where it was holds nothing; only views inside a list that just moved wait, each list on its own clock, so hover anywhere else is checked at once, and a row entered while the list coasts is left as soon as it scrolls away; an enter AppKit sends over the part of a view its scroll view clips, or one a scroll held, waits for the pointer to reach the shown part (one app-wide watch on mouse moves, kept only while something waits, tries it again), a leave goes only to a view that was entered, and a view that loses its hover handlers or leaves the window ends its hover state, with the leave it is owed; `removeClippedSubviews` hides the children further than 300 pt outside the scroll view's visible part instead of removing them, so AppKit skips them on each scroll step and measuring them still works, hides nothing while VoiceOver or Switch Control is on, never the child that holds the keyboard focus, and a hidden child that moves to another parent is shown there; a Pressable with no `onHoverIn` or `onHoverOut` asks for no mouse enter and leave, so its view gets no tracking area; a LayoutAnimation frame update sets the final frame at once and glides its layer there with additive Core Animation animations instead of AppKit's per-frame NSAnimationContext, and takes `controlPoints` for its curve, and a view still gliding (moving, or a clipping view's part not yet uncovered) takes no hits until it lands, #3660) and `expo-modules-core` (the JS
-  runtime is prepared on the JS thread only, 364f5f7e).
+- The Mac app is GPUI, in `crates/` (Cargo, root `Cargo.toml`, `rust-toolchain.toml`, Zed's GPUI vendored in
+  `third_party/gpui` with our changes kept by `scripts/gpui-patch.sh`):
+  - `ardia-app`: the `ardia` binary and the app layer: boot, windows, the control socket (`control_protocol.rs`,
+    `docs/control-socket.md`), plugins, sync, import, updates (Sparkle), WebKit tabs (`src/webkit`) and the page
+    scripts (`assets/`).
+  - `ardia-ui` the views, `ardia-state` the store and its files, `ardia-theme` the tokens and layout,
+    `ardia-telemetry` the events, `ardia-profile` the timing probes.
+  - `ardia-engine` the bridge to ArdiaCore: `build.rs` compiles `src/macos/bridge.mm` against
+    `engine/ardiacore/src/ardia/core/public/ArdiaCore.h`, `commands.rs` is the call table, `events.rs` the events, and
+    `src/page_script.js` the Chromium page script. `--mock-engine` (`ARDIA_MOCK_ENGINE=1`) runs the UI without Chromium.
+- **ArdiaCore** is the web engine: Chrome's own framework (`Chromium Framework.framework`, Chromium 158.0.8127.88 +
+  Helium 0.22.4 + our patch series, `docs/engine-build.md`) with our layer linked in. Chromium runs the process
+  (`NSApp` is Chrome's `BrowserCrApplication`) and the app runs inside its run loop. Passwords, autofill, extensions,
+  zoom and search engines call Chrome's services through our own Chromium code, `//chrome/browser/ardia`
+  (`engine/chromium`), exported as plain C (`ac_*`); ArdiaCore's own layer is `//ardia/core` (`engine/ardiacore`). No
+  chrome:// page is scripted.
+- The shared web UI, which Linux and Windows run until their GPUI port (#5077): `apps/browser/src` and
+  `packages/*/src`, zustand store, inline styles, built by `apps/desktop` (Vite, react-native-web). Its engine API is
+  `packages/ardiacore/src` (`engine.call("domain.verb", args)` and `on("domain.event", …)`, generated from
+  `packages/hostapi`).
+- `packages/core`: pure TS (omnibox parsing, suggestions) with tests, shared with the phone. `packages/core-rs`: the
+  Rust cores (sync, import, update, migration) GPUI and the phone link.
+- Turborepo + pnpm (hoisted `node_modules` at the repo root) for the shared UI, the phone, the site and the scripts.
+  **Patched dependencies** live in `patches/` and are listed under `patchedDependencies` in `pnpm-workspace.yaml`;
+  every `pnpm install` applies them. To change one: `pnpm patch <pkg>@<version> --edit-dir <scratch dir>`, edit there,
+  then `scripts/agent/locked pod -- pnpm patch-commit <scratch dir>`, and read the new `.patch`: pnpm can add bogus
+  `deleted file` entries (drop them and run `pnpm install` again under the same lock).
 
 ## The engine
-- ArdiaCore is built outside the repo in `~/chromium-build` (the tree and its patches: `engine/patches`,
+- **Which tree.** `mbp2:~/chromium-build-158-88` (Chromium 158.0.8127.88) was retired with `mbp2` (2026-12-01);
+  fresh Mac Chromium builds run on **`mbp1`** (and sync to `mini`), and Mac engine changes also build on CI
+  ([engine-ci.md](engine-ci.md)). Check `engine/patches/build/env.sh` against a local tree's `chrome/VERSION` before
+  building in it (older `~/chromium-build` trees on the Macs may still be 158.0.8127.36). When building in a named tree,
+  pass it on each engine command rather than exporting it, since `AC_LOCK_ROOT` moves every lock
+  `scripts/agent/locked` takes, cargo's and xcodebuild's included:
+  `T=~/chromium-build-158-88; AC_CHROMIUM_BUILD=$T CHROMIUM_SRC=$T/chromium_git/chromium/src AC_SERIES_BASE=$T/series-base AC_LOCK_ROOT=$T/lock scripts/agent/engine-build --as <you>`.
+  Build the app against what it made from a copy taken under that tree's lock, so a rebuild can't change it mid-copy:
+  `C=$(mktemp -d); AC_LOCK_ROOT=$T/lock scripts/agent/locked chromium --as <you> -- ditto "$T/chromium_git/chromium/src/out/Release_GN_arm64/Chromium Framework.framework" "$C/Chromium Framework.framework"`,
+  then `scripts/agent/run -- scripts/build-gpui-macos.sh --framework "$C/Chromium Framework.framework" --out <your dir>` (its
+  cargo slot stays in the shared root). Without it the GPUI build takes the published engine for the tree's key. Before building, run `series.py check` with the same
+  variables: it compares only the paths the series touches and lists the ones that differ. Check `env.sh` against the
+  tree's `chrome/VERSION` before trusting this line.
+  Linux x64 and Windows x64 engines, and an engine change you can push, build on CI ([engine-ci.md](engine-ci.md): a
+  dispatch of Engine CI on your branch), except a change to what a tree is seeded from, which Engine CI leaves out until
+  the tree is reseeded. Windows arm64 is seeded on CI; until main publishes it there (#5616), it's built on `mini`.
+- ArdiaCore is built outside the repo in that tree (the tree and its patches: `engine/patches`,
   `docs/engine-build.md` › "Rebuilding"; `engine/chromium/apply.sh` and `engine/ardiacore/apply.sh` copy our code in).
   Fresh Mac Chromium builds (full rebuilds and version bumps) run on `mbp1` (MacBook M5 Pro, when plugged in) and are
-  synced to `mbp2` and `mini`; incremental builds run on whichever Mac has resources free, prioritizing plugged-in
-  machines (`pmset -g batt`; if both MacBooks are on battery, use `mini`).
-  The app's build stages a copy of `out/Release_GN_arm64/Chromium Framework.framework`
-  (`packages/ardiacore/scripts/stage-framework.sh`: copied and signed once per engine build into
-  `apps/browser/build-ardiacore/staged`, then cloned into each build's own derived data, `ARDIACORE_STAGE_DIR`), links it
-  and embeds it (`embed.sh`), so every agent's next build picks up a new framework.
-- One agent at a time edits or builds `~/chromium-build`: hold the chromium lock for the whole edit → build cycle
-  (`scripts/agent/locked chromium --take <you>`, then each command as `scripts/agent/locked chromium --as <you> --
-  …`, and `--release <you>` at the end; an unreleased take expires after 60 min, so renew it by running commands
+  synced to `mini`; incremental builds run on whichever Mac (`mbp1` or `mini`) has resources free, prioritizing plugged-in
+  machines (`pmset -g batt`; if `mbp1` is on battery, use `mini`).
+  The GPUI build (`scripts/build-gpui-macos.sh`) bundles the published prebuilt engine for the tree's engine key
+  (`packages/ardiacore/prebuilt-engines.tsv`, cached in `ARDIA_ENGINE_CACHE`), or the one you built with
+  `--local-engine`, or any framework with `--framework <path>`.
+- One agent at a time edits or builds a tree: hold its chromium lock for the whole edit → build cycle
+  (`AC_LOCK_ROOT=$T/lock scripts/agent/locked chromium --take <you>`, then each command as
+  `AC_LOCK_ROOT=$T/lock scripts/agent/locked chromium --as <you> -- …`, and `--release <you>` with the same
+  `AC_LOCK_ROOT` at the end: every agent on a tree uses that tree's lock root, on every command; an unreleased take expires after 60 min, so renew it by running commands
   with `--as`). Builds are incremental only: `scripts/agent/engine-build [--as <you>] [target…]` (default
   `chrome_framework`; `--help`) runs both `apply.sh` and their checks, then autoninja, under the chromium lock; run it
   with `run_in_background`. By hand, after both `apply.sh`:
-  `cd ~/chromium-build/chromium_git/chromium/src && PATH=$HOME/chromium-build/depot_tools:$PATH DEPOT_TOOLS_UPDATE=0 ~/Documents/ardia/scripts/agent/locked chromium [--as <you>] -- autoninja -C out/Release_GN_arm64 chrome_framework`.
+  `T=~/chromium-build-158-88; cd "$T/chromium_git/chromium/src" && PATH=$T/depot_tools:$PATH DEPOT_TOOLS_UPDATE=0 AC_LOCK_ROOT=$T/lock ~/Documents/ardia/scripts/agent/locked chromium [--as <you>] -- autoninja -C out/Release_GN_arm64 chrome_framework`
+  (the tree named on the command, as above).
   `apply.sh` copies the whole working tree, so other agents' uncommitted engine files get compiled too.
-  A new framework changes every agent's next build, so say so in your report. To try one privately, build the app with
-  `ARDIACORE_FRAMEWORK=<framework> scripts/agent/build-app --as <you>` (it stages into your own derived data).
-- Every Mac build records its engine in the app's Info.plist (`ArdiaEngineMatch` exact, nearest or local, plus
-  `ArdiaEngineKey`, `ArdiaEngineVersion`, `ArdiaEngineSource`), from the `engine-match` line `fetch-engine.sh` writes
-  beside a published engine (`packages/ardiacore/scripts/engine-match.sh`). A nearest engine whose
-  `engine/ardiacore/src/ardia/core/public` differs from the checkout's stops the build before it compiles;
-  `ARDIACORE_ALLOW_PUBLIC_MISMATCH=1` builds anyway.
+  A new framework is what `--local-engine` builds pick up, so say so in your report. To try one privately, build the
+  app with `scripts/build-gpui-macos.sh --framework <framework> --out <your dir>`.
 - New engine code goes in `//chrome/browser/ardia` (`engine/chromium/src`) or `//ardia/core`
   (`engine/ardiacore/src`), never straight into the tree (`docs/engine-build.md` › "Our own code in the tree").
   `engine/patches/series` is the apply order of our patches to Chromium; `engine/patches/series.py check` proves the
@@ -88,40 +83,27 @@ variables) is in `docs/conventions.md`, enforced by `apps/browser/src/convention
   code"). Whether a Browser is ArdiaCore's is `WindowHost::ForBrowser`.
 
 ### ArdiaCore code map
-Engine files are in `engine/ardiacore/src/ardia/core`, app files in `packages/ardiacore/ios`, JS in `apps/browser/src`.
+Engine files are in `engine/ardiacore/src/ardia/core`; the Mac app reaches them through `crates/ardia-engine`, and the
+shared UI (Linux and Windows) through its JS in `apps/browser/src`. The React Native Mac app's side of each row is in
+git history.
 
-| Concern | Engine | App | JS |
-| --- | --- | --- | --- |
-| Windows, tab ownership | `ac_browser.h` (`WindowHost` in `ac_window_host*.mm`, `ACWebContentsDelegate` in `ac_web_contents_delegate.mm`, `TabBridge` in `ac_tab_bridge*.mm`), `ac_browser_window*.mm` | `ArdiaWindowController.mm`, `ArdiaChromeWindowHost.mm`, `ArdiaTabStrip.mm` | `state/tabs/chromeTabs.ts`, `state/tabs/liveTabs.ts` |
-| Tab activation | `ardiacore_window.mm` `-activateTab:`, `ac_window_host_tabs.mm` `ActiveTabChanged` | `ArdiaWebView+Tab.mm` `-tabActivatedByChrome:`, `ArdiaTabStrip.mm` | same |
-| Focus guard (test instances) | `ac_window_host.mm` (`WindowHost` activation) | `ArdiaActivation.mm` (`activation.log`), `ArdiaWindowFullScreen.mm` (acted-out occlusion), `ArdiaWebView+Focus.mm` | `packages/shell/ios/WindowManager.swift` |
-| Fullscreen | `ac_browser_window_exclusive_access.mm` (`ExclusiveAccessContext`), `ac_window_host_tabs.mm` `FullscreenChanged` | `ArdiaWindowFullScreen.mm` (acted out in test instances), `ArdiaPageCover.mm` | `components/window/ContentCard.tsx`, `state/tabs/pageState.ts` |
-| Picture in Picture | `ac_picture_in_picture.mm`; Dia's window and controls in `engine/chromium/…/ardia/pip/`; the auto-PiP hook in `engine/ardiacore/apply.sh` | `ArdiaPictureInPicture.mm` (monitors, `ardia_pip`), `ArdiaPiPController.mm` (+`Swipe`, +`Skip`, +`SelfTest`), `ArdiaPiPZoom.mm`, `ArdiaWebView+PictureInPicture.mm` | `state/media/pip.ts` |
-| Password and autofill bubbles | `ac_password_prompt.mm`, `ac_browser_window.h` (`ACAutofillBubbleHandler`), `ac_autofill_trigger.mm` (dropdown) | `ArdiaWindowController.mm` (`window:passwordPrompt:forTab:`) → `ArdiaWebView` event | `components/site/Prompts.tsx`, `site/Autofill.tsx` |
-| Share tab, screen share | `ardiacore_tab_media.mm` (`TabSharingDelegateFor`), `ac_desktop_capture.mm` | `ArdiaHost.mm` `shareTabInstead`, `MediaModule.swift` | `components/media/ShareBar.tsx`, `SharePicker.tsx` |
-| Restore, discard | `engine/chromium/…/ac_tab_restore.cc` (closed tabs), `ac_tab_restore_history.cc` (each tab's history) | `ArdiaWebView+Tab.mm` (`discard:`), `ArdiaWebView+Transfer.mm` (`transferKey`), `ArdiaTabParking.mm` | `state/tabs/tabLifecycle.ts`, `state/windows/windows.ts` |
-| Permissions | `ac_permissions.mm` | `ArdiaHostEngineDelegate.mm` (`permissionRequest`), `ArdiaPopupWindow.mm` | `state/site/permissions.ts`, `Prompts.tsx` |
-| Page script | `ac_page_channel.mm` (+`ac_page_channel_held.mm`, messages held for a page not shown yet), `renderer/ac_content_renderer_client.cc` | `page_script.js`, `ArdiaWebView+PageMessages.mm`, `ArdiaWebView+Peek.mm` | `onPageMessage` (`packages/ardiacore/src/WebView.tsx`) |
+| Concern | Engine | JS |
+| --- | --- | --- |
+| Windows, tab ownership | `ac_browser.h` (`WindowHost` in `ac_window_host*.mm`, `ACWebContentsDelegate` in `ac_web_contents_delegate.mm`, `TabBridge` in `ac_tab_bridge*.mm`), `ac_browser_window*.mm` | `state/tabs/chromeTabs.ts`, `state/tabs/liveTabs.ts` |
+| Tab activation | `ardiacore_window.mm` `-activateTab:`, `ac_window_host_tabs.mm` `ActiveTabChanged` | same |
+| Focus guard (test instances) | `ac_window_host.mm` (`WindowHost` activation) | the GPUI app's background mode (`crates/ardia-app/src/cli.rs`, `boot.rs`) |
+| Fullscreen | `ac_browser_window_exclusive_access.mm` (`ExclusiveAccessContext`), `ac_window_host_tabs.mm` `FullscreenChanged` | `components/window/ContentCard.tsx`, `state/tabs/pageState.ts` |
+| Picture in Picture | `ac_picture_in_picture.mm`; Dia's window and controls in `engine/chromium/…/ardia/pip/`; the auto-PiP hook in `engine/ardiacore/apply.sh` | `state/media/pip.ts` |
+| Password and autofill bubbles | `ac_password_prompt.mm`, `ac_browser_window.h` (`ACAutofillBubbleHandler`), `ac_autofill_trigger.mm` (dropdown) | `components/site/Prompts.tsx`, `site/Autofill.tsx` |
+| Share tab, screen share | `ardiacore_tab_media.mm` (`TabSharingDelegateFor`), `ac_desktop_capture.mm` | `components/media/ShareBar.tsx`, `SharePicker.tsx` |
+| Restore, discard | `engine/chromium/…/ac_tab_restore.cc` (closed tabs), `ac_tab_restore_history.cc` (each tab's history) | `state/tabs/tabLifecycle.ts`, `state/windows/windows.ts` |
+| Permissions | `ac_permissions.mm` | `state/site/permissions.ts`, `Prompts.tsx` |
+| Page script | `ac_page_channel.mm` (+`ac_page_channel_held.mm`, messages held for a page not shown yet), `renderer/ac_content_renderer_client.cc` | `onPageMessage` (`packages/ardiacore/src/WebView.tsx`) |
 
-- **Pod layout** (`packages/ardiacore/ios`): one class per file, or one category per file named `Class+Concern`.
-  A split class shares its ivars, private methods and helpers through one internal header (`ArdiaWebViewInternal.h`,
-  `ArdiaChromeWindowInternal.h`, `ArdiaEarlyWindowInternal.h`, `ArdiaPictureInPictureInternal.h`, `ArdiaSwipeInternal.h`,
-  `ArdiaContentBlockerInternal.h`, `ArdiaHostInternal.h`), and the helpers live in one C++ namespace per family
-  (`ardia_web_view`, `ardia_window`, `ardia_early_window`, `ardia_pip`, `ardia_swipe`, `ardia_content_blocker`,
-  `ardia_host`). Property accessors, `+initialize` and `dealloc` stay in the class's primary file, so no category
-  overrides them. `ArdiaWebView` is split into `+Transfer` (parking, launch and link tabs), `+Tab` (attach, detach,
-  Chrome's tab events, discard), `+Painting`, `+StandIn` (a closing page kept up for the next tab), `+Focus`, `+Reveals`, `+PageMessages`, `+Peek`, `+PictureInPicture`,
-  `+ContextMenu`, `+Navigation`, `+PageCommands`, `+Site` and `+InputMonitors`. `ArdiaTabRegistry.mm` holds tab
-  ↔ view, offered tabs and browser ids. Windows: `ArdiaWindowController`, `ArdiaChromeWindowHost` (+`Dev`, the dev harness),
-  `ArdiaTrafficLights`, `ArdiaWindowFullScreen`, `ArdiaPopupWindow`, `ArdiaReservedKeys`. Launch: `ArdiaHost+Launch`,
-  `ArdiaHostEngineDelegate`, `ArdiaProfiles`, `ArdiaEarlyWindow` (+`Pages`, `Layouts`, `Covers`, `ArdiaLaunchPicture`).
-- **Call path:** JS `call("domain.verb", args)` (`packages/ardiacore/src/engine/call.ts`) → that domain module's `call`
-  table (`<Domain>Module.swift`, `EngineCall.swift`) → `ArdiaHost` / `ArdiaServices` / `ArdiaWebView` or straight to an
-  `ac_*` export → `public/ArdiaCore.h` → `ardiacore_<class>.mm` → `ac_*.mm`. Replies cross as JSON, parsed once in JS.
-  App events go through `ArdiaEvents` (`emit:@"domain.event"`) to that domain module's one channel (its event name is the domain); a page's
-  events come back through an `ArdiaCore*Delegate` method and `-emit:payload:` to the view's one `onPageEvent` channel
-  (`PageEvents.swift`, only the names JS listens to), demuxed in `WebView.tsx`. Both page engines implement
-  `PageEngine` (`PageEngine.swift`): ids they minted (`wk-…` for WebKit) route to them natively.
+- **Call path:** the Mac: `crates/ardia-engine` (`commands.rs`) → `src/macos/bridge.mm` → `public/ArdiaCore.h` →
+  `ardiacore_<class>.mm` or an `ac_*` export → `ac_*.mm`; events come back through `events.rs`. Linux and Windows: JS
+  `call("domain.verb", args)` (`packages/ardiacore/src/engine/call.ts`) → the desktop host's routes → the same `ac_*`
+  exports. Replies cross as JSON.
 - **Engine layout** (`//ardia/core`, `//chrome/browser/ardia`): one class, or one category or concern, per file, named after
   it. `ArdiaCore.h`'s classes live in `ardiacore_engine.mm` (+`ardiacore_engine_tracing.mm`), `ardiacore_profile.mm`,
   `ardiacore_window.mm` and `ardiacore_tab.mm`, whose categories (`Navigation`, `Page`, `Commands`, `Media`,
@@ -131,16 +113,16 @@ Engine files are in `engine/ardiacore/src/ardia/core`, app files in `packages/ar
   `ac_<domain>_internal.h` in namespace `ardia::<domain>_internal`).
 - **Adding to `ArdiaCore.h`:** one form per call. Implement it in its class's file, or a category's (a new file goes in
   `BUILD.gn` `sources`); a member implemented in a category file is declared in that category in `ArdiaCore.h`. A new class
-  must be named `ArdiaCore*` to be exported (the `ardiacore.exports` wildcard). The pod reads `ArdiaCore.h` from the repo and
-  the app and the engine ship together, so the app calls new selectors directly (no `respondsToSelector:`).
+  must be named `ArdiaCore*` to be exported (the `ardiacore.exports` wildcard). `ardia-engine`'s bridge reads `ArdiaCore.h` from
+  the repo and the app and the engine ship together, so the app calls new selectors directly (no `respondsToSelector:`).
 - **Adding an engine call** (Chrome's services are `ac_*` C calls in `engine/chromium`, which the app finds with
-  dlsym through `ArdiaEngineBridge`): (1) write `AC_PROFILE_CALL(ac_<domain>_<verb>) { … }` in
+  dlsym): (1) write `AC_PROFILE_CALL(ac_<domain>_<verb>) { … }` in
   `engine/chromium/src/chrome/browser/ardia/ac_<domain>.cc` (`AC_ARGS_CALL` for a call that needs no profile; conventions
   in `public/ac_engine.h` and `ac_engine.h`; a new file goes in that `BUILD.gn`; `ac_engine.exports` exports every
   `ac_*`). A private window's calls arrive with `offTheRecord: true` and are refused unless the call says
-  `ardia::OffTheRecord::kAllow`: the engine alone decides which calls serve a private session; (2) `scripts/agent/engine-build`; (3) call it with
-  `ArdiaEngineBridge call:` (`callWithSecret:` for secrets); for JS, add the call to its domain's host API schema
-  (below), which generates the Mac call table's `EngineCall.passing("ac_<domain>_<verb>")` row and the TS types.
+  `ardia::OffTheRecord::kAllow`: the engine alone decides which calls serve a private session; (2) `scripts/agent/engine-build`; (3) call it from `crates/ardia-engine` for the Mac,
+  and for the shared UI add the call to its domain's host API schema (below), which generates the TS types and the
+  desktop route.
   **Host API schema:** every engine domain lives in `packages/hostapi/schema`, and `api.ts` merges only the generated
   domains; add a new call to its domain's schema file with its `service`, its
   explicit `desktop` binding (`route`, `custom` or `absent`) and any `mac`/`windows` override (`custom` when that host
@@ -151,13 +133,10 @@ Engine files are in `engine/ardiacore/src/ardia/core`, app files in `packages/ar
   overrides (default `forward`) and a `topic` when the engine topic isn't the event's own name (`engine.cliControl`
   comes from `cliControl`). Payload types come from paths relative to the generated folder or from a package
   `packages/ardiacore` depends on (`@ardia/core`). Then run `node packages/hostapi/generate.mjs --write`. It writes the domain's TS types and
-  manifest in `packages/ardiacore/src/engine/generated/`, its whole Swift module when every call is `passing` (or
-  `<Domain>Calls.swift`, a `<domain>CallTable(...)` function taking one handler per Mac `custom`
-  call, which the hand-written `<Domain>Module.swift` calls for its `calls`; `.dropping(...)` removes calls a launch
-  mode doesn't serve, as Tabs and WebKit do for test-instance calls), the shared desktop route table in
+  manifest in `packages/ardiacore/src/engine/generated/`, the shared desktop route table in
   `engine/ardiacore-desktop/src/ardia/desktop/generated/ac_desktop_routes.h`, and the bootstrap deadline map. Never edit generated files by hand. `pnpm -C packages/hostapi test`
-  checks they're current and that Linux's `EventName`, the Mac's `ForwardedTopics` and Windows'
-  `forwarded.json` agree with the schema.
+  checks they're current and that Linux's `EventName` and Windows' `forwarded.json` agree with the schema. The schema's
+  `mac` bindings describe what the old React Native host served; nothing generates Mac code from them any more.
   A domain Windows has no module for (`webKit`) is absent there call by call and never named in `forwarded.json`.
   **Module domains** (positional Expo functions: `shaders`, `shell`, `sync`, `import`) are listed in the schema's `moduleDomains`
   through `defineModuleDomain`: the package, then per Expo module (`ArdiaWindowBackdrop`) its functions, each with
@@ -166,20 +145,15 @@ Engine files are in `engine/ardiacore/src/ardia/core`, app files in `packages/ar
   explicit `mac` (`custom`/`absent`), `desktop` (`custom`, `adapted` when the UI answers in front of the host's own
   dispatch, `host` or `absent`) and `windows` (`custom`/`absent`) bindings, plus its `constants` and module events. The generator writes `<package>/src/generated/native.ts`
   (`<Name>Native` per module, `<Domain>Modules` for all of them; the package calls `requireNativeModule` through
-  them), `<package>/ios/<Domain>Native.swift` (a protocol of the Mac module's static functions, plus
-  `moduleName`, `<fn>Function` and `eventsDefinition` definitions), and the domain's entry under the manifest's
-  `modules`. The hand-written module conforms (`class WindowBackdropModule: Module, WindowBackdropNative`), writes
-  `Name(Self.moduleName)` and `Self.holdKeyLookFunction` in its `definition()` and implements the static bodies, so a
-  schema change that the body doesn't follow fails to compile (Swift keyword names are backticked). The manifest keeps
-  each written file's SHA-256, and `--write` never overwrites or deletes one that no longer matches it. The tests check
-  that conformance and that no function, event or name is registered by hand, that the package never types a module
+  them) and the domain's entry under the manifest's `modules`. The manifest keeps each written file's SHA-256, and
+  `--write` never overwrites or deletes one that no longer matches it. The tests check that the package never types a module
   past the generated map (both TypeScript scans use the compiler's syntax tree), that the desktop UI answers exactly the `custom` functions (a Promise when `async`), and
   that the Linux host (`if (method == …)` dispatch outside `bool` helpers, `SendEvent`) and Windows (`REACT_METHOD`, the `writtenInJs` object's
   members, `moduleDefaults` keys, `EmitEvent`/`emitNativeEvent`) serve exactly the functions and events bound to them.
-- **The page script** is `packages/ardiacore/ios/page_script.js`, a pod resource: `ArdiaHostEngineDelegate.mm` hands it to the
-  engine at launch and the renderer runs it in every http(s) and file frame. Changing it needs an app rebuild, not an
-  engine one. Its `post(kind, json)` crosses the page channel to `-[ArdiaWebView tab:didReceivePageMessage:…]` (`ArdiaWebView+PageMessages.mm`),
-  which handles it or emits `pageMessage` (JS `onPageMessage`).
+- **The page scripts**: the Mac's Chromium page script is `crates/ardia-engine/src/page_script.js`, and its WebKit
+  scripts are `crates/ardia-app/assets/webkit/*.js`. Linux's engine copies `packages/ardiacore/ios/page_script.js`
+  (`engine/ardiacore-linux/copies.tsv`, an engine-key input), so a change there needs a new Linux engine. The renderer
+  runs it in every http(s) and file frame; its `post(kind, json)` crosses the page channel (`ac_page_channel.mm`).
 - **CEF-era code** (removed in 6bdf66ce): `git show 6bdf66ce^:packages/cef/ios/<file>`. Comments citing
   `packages/cef/…` mean: `ACBrowserView.mm`, `ACClient.mm` → `ArdiaWebView*.mm`; `ACChromeWindow.mm`,
   `ACPopupWindow.mm` → `ArdiaWindowController.mm`, `ArdiaPopupWindow.mm`; `ACActivation`, `ACTabStrip`, `ACPictureInPicture`,
@@ -205,6 +179,22 @@ Engine files are in `engine/ardiacore/src/ardia/core`, app files in `packages/ar
   changes against that same merge base until the record holds exactly those changes and covers the touched crates'
   tests (every crate's when `Cargo.toml`, `Cargo.lock` or `third_party/gpui` changed). Changes that arrive by merging
   or rebasing on origin/main are CI's and need no new run; an edit that was checked but not pushed voids the record. `--touched` tests only those crates.
+  CI also runs its `check`, `clippy` and `test` steps on Linux x64 and Windows x64; catch their compile and lint
+  errors from a Mac first with `scripts/gpui-cross-check.sh linux|windows [check|clippy]` (`--help`). Platform code
+  Linux or Windows can't serve yet goes behind a `cfg` seam that says so, never a silent no-op.
+  **Opening a stacked PR** (one whose base is another branch, not main), run once in its checkout:
+  `git config branch.<your branch>.ardiaBase <base branch>`. The guard and `gpui-checks.sh` then measure against the
+  merge base with `origin/<base branch>`, so the base's commits (and a merge of its new tip) need no new run, provided
+  that merge base is on origin/main, carries no Rust change of its own, is covered by this checkout's record or a CI
+  run already confirmed in the run caches, or is a commit the guard let through on this Mac before. Each commit the
+  guard lets through (never one the owner's skip passed) is listed in `gpui-checks-verified` in the git common dir, so
+  pushing the base from any worktree here makes it count for every other worktree. Otherwise both fall back to
+  origin/main and say why: the base missing from origin, or its commit with no run recorded here. No GitHub call.
+  Merge main into the base branch first, then the base into the stack: main's changes merged straight into a stacked
+  branch count as its own, since nothing else has checked them on top of the base. A record counts only for a commit
+  that contains the base it was made on, and a verified line only for the same `--inputs` list. These records are
+  local files the guard trusts: they catch a forgotten run, not someone who writes them by hand. The guard and the
+  script ignore git replacement refs and grafts, so what they judge is what the push sends.
   On a Mac it runs through `scripts/agent/run`: a free cargo slot (`scripts/agent/locked cargo --who`), else the Agent
   check workflow on CI, whose passing run (recorded in `gpui-checks-ci`, verified against GitHub) the guard accepts too;
   `GPUI_CHECKS_CI=1` sends it to CI on purpose, for a test that fails only because of this Mac (FSEvents under load).
@@ -215,8 +205,12 @@ Engine files are in `engine/ardiacore/src/ardia/core`, app files in `packages/ar
   tool is judged by `guard-git --pre-push` with the same rules (`scripts/agent/worktree-setup` installs it too;
   a foreign pre-push hook or a `core.hooksPath` is left alone). `git push --no-verify` skips only that hook, and
   `agent-check/*` snapshot refs are never judged.
+- **Wait on CI gently.** The GitHub API allows 5,000 calls an hour for the whole account, shared by every agent and
+  tool. When you wait on a run, look up its id once, then ask one `gh run view <id> --json jobs` every 5 minutes or
+  more (`scripts/agent/await --every 300`). A 60-second, two-call poll emptied the quota on 2026-11-30 and paused
+  every agent's GitHub work for 20 minutes. At a 403 rate-limit, read `gh api rate_limit` and wait for its reset.
 - **A push that leaves a generated copy stale is refused.** `GENERATED_COPIES` in `scripts/agent/guard-git` lists each
-  checked-in copy CI rebuilds with `--check`: the meadow in `packages/shaders/ios/Meadow` and
+  checked-in copy CI rebuilds with `--check`: the meadow in `packages/shaders/assets/meadow` and
   `packages/shaders/windows/meadow/page.ts` (`packages/shaders/scripts/meadow.mjs`), the iPhone app's shared bundles
   (`apps/phone/scripts/bundle-shared.mjs`). When the pushed commits change an entry's inputs against the merge base
   with origin/main, the guard runs its check on the pushed commit (a scratch copy when the working tree differs) and
@@ -234,7 +228,7 @@ Engine files are in `engine/ardiacore/src/ardia/core`, app files in `packages/ar
   or a push that deletes a check's own generator, checker or baseline while changing its inputs is refused with one
   line saying what could not be judged; a repository that never had the check is not judged by it.
 - **Set up a worktree's dependencies with `scripts/agent/worktree-setup <worktree>`** (`--help`), never by
-  copying or APFS-cloning `node_modules` or `Pods`: a `cp -Rc` of the JS dependencies writes about 93k inodes and
+  copying or APFS-cloning `node_modules`: a `cp -Rc` of the JS dependencies writes about 93k inodes and
   keeps fseventsd above 100% CPU for its length, and its deletion costs the same again. The script links each
   `node_modules` folder entry by entry, in about 0.1 s, into one read-only pnpm install per set of install inputs
   (lockfile, `.npmrc`, workspace manifests, patches, platform and Node major) under `~/ardia-scratch/deps.noindex/<key>`.
@@ -249,10 +243,7 @@ Engine files are in `engine/ardiacore/src/ardia/core`, app files in `packages/ar
     and `apps/phone/scripts/build-sim-app` works (checked on a fresh worktree: 212 s, no tracked file changed).
   - In a linked worktree, never `pnpm install`: its `.pnpmfile.cjs` refuses, and the read-only tree stops a bypass.
     `pnpm run` and `pnpm exec` print the refusal and still run, but calling tools directly is quieter:
-    `node_modules/.bin/tsrs -p .`, `node --import ./src/test-loader.mjs --test …` in `apps/browser`, or
-    `node ../../node_modules/react-native/cli.js start --port <n>` there for Metro (react-native sits in the root
-    `node_modules`; launch with `ac launch … --js localhost:<n>`). `metro.config.js` reads the link
-    marker, so Metro, `js-bench.mjs bundle` and the Xcode bundle phase resolve through the links with no wrapper.
+    `node_modules/.bin/tsrs -p .` or `node --import ./src/test-loader.mjs --test …` in `apps/browser`.
   - Changing dependencies (a lockfile, a patch, `pnpm patch`) needs a real install: `--undo` first, then
     `pnpm install` under `scripts/agent/locked pod`; to link again afterwards, run the setup with `--replace`, which
     swaps that real install for links. After pulling a new lockfile, run the setup again;
@@ -260,11 +251,8 @@ Engine files are in `engine/ardiacore/src/ardia/core`, app files in `packages/ar
     worktree's cache stays claimed while git still has the worktree (`git worktree move` included); `git worktree
     remove` clears that, while a worktree deleted by hand keeps its cache until `git worktree prune` runs. A scratch
     export that moves must run the setup again.
-  - A native build needs the worktree's own `Pods`: `pod install` under `locked pod` works against the linked,
-    read-only `node_modules`. If a later build step must write into `node_modules`, it fails loudly on the
-    read-only tree rather than changing it: use a real install (`--undo`) for that worktree.
   - The script drops `.metadata_never_index` into the worktree, the cache, `~/ardia-scratch` and `~/ardia-wt`. On
-    the other Macs (`mbp2`, `mini`), run it there the same way, or `touch ~/ardia-scratch/.metadata_never_index` once.
+    `mini`, run it there the same way, or `touch ~/ardia-scratch/.metadata_never_index` once.
 - **Commit your own work to `main`** from the shared checkout, or push a branch from your worktree (`git add -p`
   or explicit paths, only your hunks). Never commit another agent's work in progress. The index and the working
   tree are shared, and `git commit -- <paths>` (`--only`) takes the whole working-tree file, other agents' hunks included: check `git diff --cached --stat` lists only your
@@ -275,8 +263,8 @@ Engine files are in `engine/ardiacore/src/ardia/core`, app files in `packages/ar
   - Launch the app only with `open -g` (never plain `open`, never `activate`) **and** with
     `ARDIA_BACKGROUND=1`: `open -g` alone does not stop LaunchServices from making the app
     frontmost once its windows appear (this stole the user's keystrokes). With it the process is
-    BackgroundOnly and every activation path is guarded (`packages/ardiacore/ios/ArdiaActivation.mm`); each
-    attempt is logged to `$ARDIA_DATA_DIR/activation.log`. `lsappinfo front` must never show
+    BackgroundOnly and every activation path is guarded (the GPUI app's background mode, `crates/ardia-app/src/boot.rs`,
+    and the engine's `WindowHost` activation). `lsappinfo front` must never show
     your pid. Its windows never come up over the owner's: every window (Chrome's bubbles and popups, panels, PiP,
     Little Ardia, sheets) has its level set a band below normal (normal at layer -1000000, floating at -999997), so
     it sits behind every other app's window, above the desktop, in production's order among its own and out of Mission
@@ -290,119 +278,57 @@ Engine files are in `engine/ardiacore/src/ardia/core`, app files in `packages/ar
     (`~/Library/Application Support/Dia`), nor any other browser's real profile data;
     use fixtures you create. Dia's app bundle (binary, assets) may be read.
 - **Isolated builds/instances** (several agents build and run at once). Use your agent name `<you>`:
-  - Build (with `run_in_background`): `scripts/agent/build-app --as <you>` (`--config Release`, `--force`; `--help`).
-    It prints only the errors, the warnings count, the result and the .app path (`app: …`; full log in
-    `build-<you>/build-app.log`). A JS-only change needs no build: it says so and stops (`--force` builds). Native
-    stamps already built on this Mac, in any worktree, come from the app cache as an APFS clone in seconds
-    (`scripts/agent/build-cache`; Release gets your JS bundled in). Otherwise a worktree with no build of its own
-    builds in a shared build slot (`~/ardia-scratch/build-slots/<n>`, synced file by file, so a tree near the slot's
-    last build compiles only what changed), and one that already has `build-<you>` keeps building there; `--plain`
-    forces that, `--slot` the slot. On a Mac outside the team's provisioning profile add `--adhoc`, and
-    `--prebuilt-engine` to use the published engine instead of a stale `~/chromium-build`. A new engine framework is staged
-    under the chromium lock: `--release` your chromium take first, or it uses your take (`--as`).
-    `/tmp/ac-<name>.holder` says who holds a lock. Every `scripts/agent` script takes `--help`.
-    To choose where a heavy build or test run goes, `scripts/agent/pick-host [min_free_gb]` prints the least
-    loaded Mac on AC power with enough disk and reserves it for 5 minutes, so parallel agents spread out.
-    When the main session runs the build train (`scripts/agent/train serve`: one shared build of the tree), don't
-    build yourself: `train request --as <you>`, then `train wait --as <you>` prints the app to run.
-  - Run: `scripts/agent/ac launch <the app build-app printed> --data <scratch>/data`
-    (hidden: `open -g -n`, `ARDIA_BACKGROUND=1`, its own data dir and DevTools port; prints the pid and port).
-    `ac eval|page|quit|status` take that data dir (`--help`); scripts use `scripts/lib/instance.mjs` (`launch`,
-    `attach`, `session`, `reporter`), whose pid is the DevTools port's listener, never a process-list diff
-    (`ARDIA_DATA_DIR` isolates Chrome's and the app's data; a Debug build refuses to start without one).
-    Quit only your own instance (`ac quit`), never `pkill Ardia`.
-  - Open a URL in your instance: CDP `Target.createTarget`, or the dev harness
-    (`ac.actions.openUrls([url])`); `open -a` routes to whichever instance macOS picks.
-  - Metro (JS dev server) is already running on :8081 and serves this working tree to every
-    instance. Don't start another one and don't kill it. Consequences:
-    - Every instance runs everyone's current JS, including instances built before your native
-      change. JS doesn't guard for older builds: when JS starts needing native code that older builds
-      lack (a module, function, view, event or field), bump `NATIVE_API_VERSION`
-      (`apps/browser/src/platform/nativeApi.ts`) and `apiVersion` (`packages/shell/ios/AppModule.swift`)
-      together. An instance built before then shows "Native API skew" in one window instead of the
-      app, and its dev harness answers every script with that error: rebuild it.
-    - A JS exception while modules load (an import cycle, say) opens LogBox, which crashes
-      react-native-macos (`RCTView didUpdateShadow`), so every instance dies at launch. Run
-      `pnpm -w typecheck` and relaunch your instance after risky import changes.
-    - Fast Refresh doesn't always apply (and has crashed Hermes' debugger). Relaunch your instance
-      before judging a change.
-  - `pod install` (after adding/removing native source files, changing a podspec, or adding native
-    packages) must hold the shared lock: `scripts/agent/locked pod -- sh -c 'cd apps/browser/macos &&
-    LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 pod install'`.
-    Same lock for `pnpm install` and edits to apps/browser/package.json. A new Expo module in an
-    existing source file only needs its `expo-module.config.json` entry (the build regenerates
-    the module provider).
-- **Shared files** several agents must touch — `packages/shell/ios/MainMenu.swift`,
+  - Build (with `run_in_background`): `CARGO_TARGET_DIR=<your own target dir> scripts/build-gpui-macos.sh --out <your
+    dir>` (`--release`, `--local-engine`, `--framework <path>`, `--no-framework`; `--help`). Never share a target dir
+    between trees: the first build of a fresh one compiles `third_party/gpui`. Before a push, `scripts/gpui-checks.sh`
+    runs CI's format, clippy, test and bundle steps; `scripts/check-fast.sh` is the one-minute subset
+    (`docs/gpui-checks.md`). To choose where a heavy build or test run goes, `scripts/agent/pick-host [min_free_gb]`
+    prints the least loaded Mac on AC power with enough disk and reserves it for 5 minutes, so parallel agents spread
+    out. `/tmp/ac-<name>.holder` says who holds a lock. Every `scripts/agent` script takes `--help`.
+  - Run hidden: `open -g -n --env ARDIA_BACKGROUND=1 --env ARDIA_DATA_DIR=<scratch>/data
+    [--env ARDIA_REMOTE_DEBUGGING_PORT=<port>] [--env ARDIA_TEST_INPUT=1] <your dir>/Ardia.app`, or run
+    `<your dir>/Ardia.app/Contents/MacOS/ardia --background --data-dir <scratch>/data` (`--help` lists the options;
+    `--mock-engine` runs the UI without Chromium). Quit only your own instance, never `pkill Ardia`.
+  - Drive it through its control socket, `<scratch>/data/ArdiaControl.sock`: newline-delimited JSON, and `methods`
+    lists every method (`docs/control-socket.md`); `input` sends real mouse and keys when the instance has
+    `ARDIA_TEST_INPUT=1`. Pages: CDP on the DevTools port (`http://localhost:<port>/json`, `Runtime.evaluate`,
+    `Page.captureScreenshot`, `Target.createTarget` to open a URL; `open -a` routes to whichever instance macOS picks).
+  - The shared UI (Linux and Windows) is checked with `pnpm -C apps/desktop typecheck`, `test:graph` and `test:host`,
+    its node tests (`apps/browser`), and on CI's Linux and Windows runners; it never runs on the Mac.
+- **Shared files** several agents must touch: `crates/ardia-app/src/app_commands.rs`,
+  `crates/ardia-app/src/control_protocol.rs`, `crates/ardia-state/src/settings.rs`,
   `apps/browser/src/state/commands/commands.ts`, `apps/browser/src/App.tsx`, `apps/browser/src/state/settings/settings.ts`,
-  `apps/browser/src/components/ui/theme.ts`, `packages/ardiacore/ios/ArdiaInternal.h`, `packages/ardiacore/ios/ArdiaCore.podspec`,
-  `packages/ardiacore/ios/ArdiaWebViewInternal.h`, `packages/ardiacore/scripts/acceptance.mjs`, ArdiaCore's `public/ArdiaCore.h`,
-  `ardiacore_*.mm` and `ac_browser*.mm`, the `expo-module.config.json` files: re-read right before each edit, keep
-  edits small and additive (add your case/item/field; don't restructure), and never undo someone else's lines.
-  Native files there compile into everyone's build: check one pod with `scripts/agent/typecheck-pod <Pod>` before saving more.
+  `apps/browser/src/components/ui/theme.ts`, ArdiaCore's `public/ArdiaCore.h`, `ardiacore_*.mm` and `ac_browser*.mm`:
+  re-read right before each edit, keep edits small and additive (add your case/item/field; don't restructure), and
+  never undo someone else's lines.
 - **Scratch files** go in a subdirectory of the session scratchpad named for your task; clean up only that
   subdirectory, never with globs in the shared root (other agents' files live there).
 - The store API is documented in `docs/store-api.md` (read it before touching app state).
 - Tests, test-instance variables and what background mode changes: `docs/testing.md`. Benchmarks and the perf gate:
   `docs/perf/README.md`.
 - The Bash tool runs zsh: quote globs (`--include='*.mm'`, `'/tmp/ac-*.holder'`) or use `git grep -n PAT -- '*.mm'`.
-- **Verify before reporting done.** At minimum: `pnpm -w typecheck` (or `pnpm exec tsrs -p <pkg>`)
-  passes for what you touched, the app builds, and you exercised the feature in a running
-  instance.
-  - Drive the app through the dev harness: `scripts/agent/ac eval <data dir> '<body>'` (a function body that
-    returns a value or promise; it fails at once if the instance died). `ac` = store, actions, runCommand, webviews, shell, …
-    (`components/dev/devHarness.ts`); Expo modules are on `globalThis.expo.modules`. `ac.runCommand` takes an object:
-    `ac.runCommand({ command: "importBrowserData", arg: null, windowId: null })`; the utility windows' ids are
-    `"settings"` and `"import"`.
-  - The ArdiaCore acceptance run (`docs/testing.md` › "ArdiaCore acceptance"): `node
-    packages/ardiacore/scripts/acceptance.mjs <Debug app> <scratch dir> --keep [check…]` once, then `--attach <scratch
-    dir> [check…]` for each try (no boot: seconds). `--list` names every check and what it needs; each check prints
-    one line, the details go to `<scratch dir>/data/acceptance.log`.
-  - Camera and microphone: a hidden instance captures only from Chrome's fake devices (`docs/testing.md`). Run
-    capture tests on a copy without the device entitlements (ad hoc, hardened runtime), so macOS refuses a real
-    device without asking (acceptance.mjs's media checks make one): on 2026-10-01 a Debug build's microphone stream
-    raised macOS's consent dialog on the owner's screen.
-  - Keyboard shortcuts: `ac.shell.devKeyEquivalent(windowId, { key, keyCode, modifiers, focus, asKey })` presses a
-    key as AppKit dispatches it (Chrome's window, then the menu bar), `ac.shell.devTypeKeys("key", text, ms)` types
-    into whatever window is key, and
-    `node apps/browser/scripts/shortcuts-test.mjs <Debug app>` checks every shortcut in every focus.
-    `expo.modules.ArdiaDev.devMenuBar()` returns the whole menu bar (titles, keys, hidden, checked, enabled) to diff
-    a menu change before and after. The menu's titles and default keys live in `state/commands/commandCatalog.ts`;
-    after editing it, run `node apps/browser/scripts/command-tables.mjs` to regenerate `BrowserCommand` and
-    `packages/shell/ios/CommandTable.swift`.
-  - Page content: `scripts/agent/ac page <data dir> <url part> '<expression>'`, or CDP on the instance's port
-    (`http://localhost:<port>/json`, `Runtime.evaluate`, `Page.captureScreenshot`). A `ARDIA_BACKGROUND` instance's windows answer NO to
-    `-[NSWindow isOccluded]` (`ArdiaHost+Launch.mm`), so a covered window shows a tab at once instead of after Chrome's 1 s
-    occlusion delay; launch with `--instance allowOcclusion` to test occlusion itself.
-  - CDP (`ARDIA_REMOTE_DEBUGGING_PORT`), argv and `ARDIA_INSTANCE` `chromiumSwitches` only reach Chrome where it runs on its mock
-    keychain: a scratch `ARDIA_DATA_DIR`, or a build without a team signature (ad hoc copies such as carryover.sh's). A
-    team-signed build on its real data dir forwards none of them (`ArdiaHost+Launch.mm`), and its browser process removes
-    every switch that opens the profile to outside control (remote debugging, unpacked extensions, automation, proxies,
-    certificate overrides, net-log), also after chrome://flags have been applied, and unsets `SSLKEYLOGFILE`
-    (`ac_main_delegate.cc`), so nothing drives or records the real profile, with its real Safe Storage key; Chrome 136
-    did the same for its default profile.
-  - Native UI: `screencapture -l <windowID> -o` (find the id with CGWindowList by owner PID; a test window's layer is negative). It captures the
-    window's own content even while the owner's windows cover it, which a test window's always may. Wrap every capture in `timeout 20`: with the screen locked they can hang instead of failing.
-    For the New Tab intro, launch with `--test shadersKeyWindow` (it only plays in a key window).
-  - The user's screen may be locked: screen captures then fail or deliver no frames. For the old app, fall back to
-    `ac.shell.devSnapshotWindow(windowId, path)` (`false` means it failed; the window's layers at 2x; Metal views
-    render blank; text opacity is applied twice, so a label at α reads 1 − (1 − α)², don't match colours on it; the
-    traffic lights and other window chrome are missing, so PR and owner-facing media use `screencapture -l` whenever the
-    screen is unlocked),
-    `globalThis.expo.modules.ArdiaAreaLight.debugSnapshot(dir)` (every Metal view, offscreen, with its frame),
-    the accessibility tree and store state, and list "needs visual check" items in your report.
-  - Hover and pressed states in a hidden instance (Debug builds): `ac.shell.devSetPointer(windowId, { x, y })` puts the
-    pointer at a window point (points from the window's top left) for every hover check, `null` gives the real pointer back.
-    The window id is the store's (`ac.store.getState().windowOrder[0]`); `"w1"` exists only in instances launched with a
-    session that names it, and an unknown id rejects. Hold a press with
-    `ac.engine.call("windows.dev", { window: <windows.list's hasRoot window>, action: "mouse:down:x,y" })`, capture, then
-    `mouse:up`. `ac.shell.devHoverStats(false).log` lists the enters and leaves the pointer caused. Controls that are
-    disabled (back, forward and reload on a New Tab) show no hover.
+- **Verify before reporting done.** At minimum: what you touched typechecks and builds (`scripts/check-fast.sh` and a
+  cargo build for `crates/`, `pnpm exec tsrs -p <pkg>` for the shared UI), and you exercised the feature in a running
+  instance through its control socket or CDP.
+  - Camera and microphone: a hidden instance captures only from Chrome's fake devices (`docs/testing.md`). Run capture
+    tests on a copy without the device entitlements (ad hoc, hardened runtime), so macOS refuses a real device without
+    asking: on 2026-10-01 a Debug build's microphone stream raised macOS's consent dialog on the owner's screen.
+  - Keyboard shortcuts: the Mac's menu and default keys live in `crates/ardia-app/src/app_commands.rs`, the shared UI's
+    in `state/commands/commandCatalog.ts`; after editing the catalog, run `node apps/browser/scripts/command-tables.mjs`
+    to regenerate `BrowserCommand`.
+  - CDP (`ARDIA_REMOTE_DEBUGGING_PORT`) and engine switches reach Chrome only on a scratch `ARDIA_DATA_DIR`: on the real
+    data dir the browser process removes every switch that opens the profile to outside control (remote debugging,
+    unpacked extensions, automation, proxies, certificate overrides, net-log), also after chrome://flags have been
+    applied, and unsets `SSLKEYLOGFILE` (`ac_main_delegate.cc`), so nothing drives or records the real profile.
+  - Native UI: `screencapture -l <windowID> -o` (find the id with CGWindowList by owner PID). It captures the window's
+    own content even while the owner's windows cover it. Wrap every capture in `timeout 20`: with the screen locked
+    they can hang instead of failing.
+  - The user's screen may be locked: screen captures then fail or deliver no frames. Render the views without a window
+    with `ARDIA_SHOTS=<dir> cargo test -p ardia-ui --test shots`, read state through the control socket, and list
+    "needs visual check" items in your report.
   - Trackpad scrolling in a hidden instance: `scripts/agent/trackpad <pid> <window-number> <x> <y> <dy> <steps>
-    [end|hold|momentum]` posts a phased two-finger scroll through the system event path, so a native scroll view
-    scrolls, coasts and rubber-bands as under a finger, with no pointer move or activation (`--help`). Use it for any
-    scroll, momentum or bounce check. `expo.modules.ArdiaSwipe.devSimulate` sends its events straight to `NSApp`, which
-    `NSScrollView`'s responsive scrolling never tracks: a list then shows only a few points of elastic pull and never
-    scrolls, so it can't prove scrolling works or doesn't.
+    [end|hold|momentum]` posts a phased two-finger scroll through the system event path, with no pointer move or
+    activation (`--help`).
 - Code style: read the surrounding code first and match its naming and idioms. No comments (AGENTS.md).
   Keep files cohesive; new features go in new files where sensible.
 - Dia fidelity: when you build UI, match Dia, and check it with numbers against a Dia capture
@@ -410,8 +336,7 @@ Engine files are in `engine/ardiacore/src/ardia/core`, app files in `packages/ar
 
 ## Driving a hidden GPUI build
 
-The GPUI app (`scripts/build-gpui-macos.sh`) has none of the old app's in-process snapshots or `ac.*` dev hooks.
-Drive and capture a hidden instance of it this way:
+Drive and capture a hidden instance of the GPUI app (`scripts/build-gpui-macos.sh`) this way:
 
 - **Keep it drawing.** A covered window stops drawing, so `screencapture -l <windowID> -o` returns its last frame
   (old chrome over moved pages). Launch with `ARDIA_FRAME_TAP=<scratch dir>` beside `ARDIA_BACKGROUND=1` (the tap is
@@ -433,25 +358,25 @@ Drive and capture a hidden instance of it this way:
 
 ## Launch variables
 
-The only variables the app and engine read, through `ArdiaLaunchConfig` (`packages/ardiacore/ios`; JS:
-`platform/launchConfig.ts`; the engine gets `--ardia-*` switches from it, `ac_launch_switches.cc`). Set them with
-`scripts/agent/ac launch … --instance K=V --test K[=V] --trace AREA`, or `launch(app, { instance, test, trace })` in
-`scripts/lib/instance.mjs`. A list splits at a comma unless the entry before it takes commas (paths, URLs,
+The GPUI app reads `ARDIA_DATA_DIR`, `ARDIA_BACKGROUND`, `ARDIA_REMOTE_DEBUGGING_PORT`, `ARDIA_MOCK_ENGINE`,
+`ARDIA_TEST_INPUT` and `ARDIACORE_FRAMEWORK` (`crates/ardia-app/src/cli.rs`, each with a command-line twin), plus the
+`ARDIA_TEST` and `ARDIA_TRACE` keys its tests name. The table is the launch contract the engine and the desktop hosts
+share (the engine gets `--ardia-*` switches, `ac_launch_switches.cc`; JS: `platform/launchConfig.ts`); scripts set it
+with `launch(app, { instance, test, trace })` in `scripts/lib/instance.mjs`. A list splits at a comma unless the entry before it takes commas (paths, URLs,
 `chromiumSwitches`); a bare key means `1`; an unknown key is logged and ignored.
 
 | Variable | Key / value | What it does |
 | --- | --- | --- |
-| `ARDIA_DATA_DIR` | path | Scratch data dir: Chrome's data in `<dir>/Chromium`, the app's documents, defaults, keychain items and Sparkle state (`packages/shell/ios/ArdiaIsolation.m`); Chrome gets `--use-mock-keychain`. A Debug build refuses to start without one |
+| `ARDIA_DATA_DIR` | path | Scratch data dir: Chrome's data in `<dir>/Chromium`, the app's documents, defaults, keychain items and Sparkle state; Chrome gets `--use-mock-keychain`. A Debug build refuses to start without one |
 | `ARDIA_BACKGROUND` | `1` (anything but empty or `0`) | Hidden test instance (Rules › never steal focus; `docs/testing.md`) |
 | `ARDIA_REMOTE_DEBUGGING_PORT` | port | CDP on that port, only on the mock keychain. CDP doesn't go through Settings › Advanced › Let programs control Ardia, so that switch can't be judged on an instance with a port: test it on one launched without |
-| `ARDIA_INSTANCE` | `jsLocation=host:port` | This launch's Metro (Debug builds) |
-| | `chromiumSwitches=--a --b=x,y` | Extra Chrome switches, space-separated, only on the mock keychain; background mode drops the auto-accept capture ones, and `--ardia-*` never passes |
+| `ARDIA_INSTANCE` | `chromiumSwitches=--a --b=x,y` | Extra Chrome switches, space-separated, only on the mock keychain; background mode drops the auto-accept capture ones, and `--ardia-*` never passes |
 | | `downloadsDir=<dir>` | Chrome's default download folder for this launch, never written to the profile |
 | | `updateFeed=<url>` | Sparkle's feed; a scratch instance checks for updates only with one |
 | | `allowAudio` · `allowOcclusion` | Background mode keeps sound · keeps Chrome's occlusion |
 | | `releaseNotes` | Opens the release notes as after an update (works on a Developer ID build: the release smoke) |
 | | `cliHome=<dir>` · `cliBinDir=<dir>` · `cliUrl=<url>` | Where the `ardia` command installs, links and downloads from (`docs/cli.md`); a test instance installs only with the first two, and links plugins' programs only into `cliBinDir` (`docs/plugins.md` › programs) |
-| | `syncFolder=<dir>` | The sync folder (`packages/sync/scripts/e2e.mjs`) |
+| | `syncFolder=<dir>` | The sync folder |
 | | `sharedFolders=<dir>` | Where Share Folder… creates shared folders and where Add Shared Folder… starts (`iCloud Drive › Ardia Shared` otherwise; a scratch data dir uses `<data dir>/Ardia Shared`), `docs/shared-folders.md` |
 | | `importSourceDir=<dir>` · `importSafariHome=<dir>` | Where import looks for other browsers and Safari's home, so a scratch instance never sees the owner's profiles |
 | `ARDIA_SWITCHES` | `name=on\|off,…` | Kill switches (`platform/killSwitches.ts` `SWITCHES`, at most 8, on by default) and experiments (`EXPERIMENTS`: `serverWindowDragAllOpen`, `dragRegionEveryMount`, off by default). Honoured in every build (`docs/kill-switches.md`) |
@@ -482,7 +407,7 @@ The only variables the app and engine read, through `ArdiaLaunchConfig` (`packag
 | | `bundledPlugins=<dir>` | Built-in plugins come from this folder instead of `Ardia.app/Contents/Resources/Plugins` (`docs/plugins.md` › Built-in plugins) |
 | | `legacySource=<home>` · `legacyCrashAfter=<step>` | The Netnyahoo → Ardia migration from a scratch home |
 | | `bangsUrl` · `onboarding` · `whatsNew` · `telemetry` · `liveMock=<url>` · `calendarFixture` | Debug builds only: bang list, run onboarding, show What's New, send telemetry, live folders from a mock, the calendar fixture |
-| | `cdpTabsVisible` | A tab that a DevTools-port client (`ARDIA_REMOTE_DEBUGGING_PORT`) attaches to stays visible to its renderer until that session detaches, as on the `ardia` command's token path (`ac_cli_visible_tabs.cc`; `docs/cli.md` › Input) |
+| | `cdpTabsVisible` | A tab that a DevTools-port client (`ARDIA_REMOTE_DEBUGGING_PORT`) attaches to stays visible to its renderer until that session detaches, as on the `ardia` command's token path (`ac_cli_visible_tabs.cc`; `docs/cli.md` › Input). The hold goes through `ardia::KeepTabVisible`, which the full screen controller discounts, so a page's full screen still reaches the window when no other visible capture is active |
 | | `nativeDragRefused` | The engine refuses every macOS drag session a page asks for, as when one is already open, and ends the page's drag (`drag-end-check.mjs`; `docs/engine-build.md`, `chromium-drag-always-ends.patch`) |
 | | `externalAppLaunch=1` | Windows self-check only: run each link in the data folder's `external-app-links.txt` through the real app-link gate and launch (`!` first marks one that must stay refused) |
 | | `loginsDelay=<profile\|account>:<ms>`, `loginsReleaseAfter=<profile\|account>`, `loginsTimeout=<s>` | Sync's password read (`ac_passwords_logins`): hold one store's answer, drop the read as a profile shutdown does once that store has answered, and the bridge's deadline (30 s otherwise) |
@@ -492,12 +417,12 @@ The only variables the app and engine read, through `ArdiaLaunchConfig` (`packag
 `ARDIA_TEST` and `ARDIA_TRACE` count only in a test instance: a build that isn't signed for distribution (Debug and
 train builds qualify; `release.sh` builds don't), a scratch `ARDIA_DATA_DIR`, and, in the engine, `--user-data-dir` at
 `<data dir>/Chromium` on the mock keychain. Otherwise they're ignored with one log line. Seams marked background mode
-also need `ARDIA_BACKGROUND`. A build from before ArdiaLaunchConfig gets the old variable names from
-`scripts/lib/launchEnv.mjs`, so benches and carry-over checks against the previous stable still work.
+also need `ARDIA_BACKGROUND`. A build from before the launch contract gets the old variable names from
+`scripts/lib/launchEnv.mjs`, so carry-over checks against old releases still work.
 
 ## Report format (your final message)
 1. What you built (bullets, user-visible terms first).
 2. Files created/changed.
 3. How you verified it (commands + results).
-4. Anything unfinished, known bugs, or changes you need from other areas (pod install,
+4. Anything unfinished, known bugs, or changes you need from other areas (a lockfile,
    files owned by others, integration points, a new engine framework).

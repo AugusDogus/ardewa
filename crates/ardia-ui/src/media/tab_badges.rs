@@ -1,5 +1,5 @@
 use ardia_state::tabs::Tab;
-use gpui::{AnyElement, IntoElement, ParentElement, Styled, div, rgba};
+use gpui::{AnyElement, InteractiveElement, IntoElement, ParentElement, Styled, div, rgba};
 
 use crate::host_data::CaptureBadge;
 use crate::primitives::icons::{Icon, icon};
@@ -53,6 +53,10 @@ pub fn capture_badge(c: &Chrome, badge: CaptureBadge, size: f32) -> AnyElement {
 pub fn with_badges(c: &Chrome, tab: &Tab, size: f32, favicon: AnyElement) -> AnyElement {
     match c.host.tab_capture(&tab.id) {
         Some(badge) => div()
+            .debug_selector({
+                let id = tab.id.clone();
+                move || format!("capture-badge:{}", id.as_str())
+            })
             .relative()
             .flex_none()
             .child(favicon)

@@ -9,11 +9,12 @@
 # - sync offered: the Your Mac's Tabs widget and its launcher shortcut enabled, not switched off by a resource;
 # - no profiling by the shell (the lab's), and the release version stamped;
 # - the main window locked to --orientation (portrait until landscape ships; "free to turn" for none);
+# - the launcher entry .MainActivity, the default app icon, enabled and opening BrowserActivity;
 # - check-names.py on it.
 # Uses ANDROID_HOME's newest build-tools.
 set -euo pipefail
 if [ $# -lt 1 ] || [ "$1" = "--help" ] || [ "$1" = "-h" ]; then
-  sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'
   [ $# -ge 1 ] && [ "$1" != "--help" ] && [ "$1" != "-h" ] && exit 64
   exit 0
 fi
@@ -75,7 +76,7 @@ offer() {
 shortcuts="$(printf '%s\n' "$resources" | grep -A1 "xml/phone_shortcuts" | sed -n 's/.*(file) \([^ ]*\).*/\1/p' | awk 'NR == 1')"
 check "the Your Mac's Tabs widget" "$(offer 'MacTabsWidgetReceiver"' <<<"$manifest")" "offered"
 check "the Your Mac's Tabs shortcut" "$( { [ -n "$shortcuts" ] && "$tools/aapt2" dump xmltree --file "$shortcuts" "$apk"; } | offer 'shortcutId[(]0x01010528[)]="mac-tabs"')" "offered"
-main_orientation="$(awk '/E: activity /{inside=0} /android:name\(0x01010003\)="com.ardia.browser.android.MainActivity"/{inside=1} inside && /android:screenOrientation/{sub(/.*=/, ""); print; exit}' <<<"$manifest")"
+main_orientation="$(awk '/E: activity /{inside=0} /android:name\(0x01010003\)="com.ardia.browser.android.BrowserActivity"/{inside=1} inside && /android:screenOrientation/{sub(/.*=/, ""); print; exit}' <<<"$manifest")"
 orientation_named() {
   case "$1" in
     1 | 0x1 | 0x00000001) echo portrait ;;
@@ -84,6 +85,8 @@ orientation_named() {
   esac
 }
 check "the main window's orientation" "$(orientation_named "$main_orientation")" "$orientation"
+default_launcher="$(awk '/^ *E: /{alias = ($0 ~ /E: activity-alias /); found = 0; next} alias && /android:name\(0x01010003\)="com.ardia.browser.android.MainActivity"/{found = 1} alias && found && /android:enabled\(/{sub(/.*\)=/, ""); enabled = $0} alias && found && /android:targetActivity\(/{sub(/.*\)="/, ""); sub(/".*/, ""); sub(/^\./, "com.ardia.browser.android."); target = $0} END{print target " " (enabled == "" || enabled ~ /(true|0xffffffff)$/ ? "enabled" : "disabled")}' <<<"$manifest")"
+check "the default icon's launcher entry" "$default_launcher" "com.ardia.browser.android.BrowserActivity enabled"
 check "the shell's profiling" "$(grep -A1 -E "E: profileable" <<<"$manifest" | grep -o -E 'shell[^=]*=(true|false|0x[0-9a-f]+)' | awk 'NR == 1' | sed 's/.*=//; s/^0x0*$/false/; s/^0xffffffff$/true/')" "false"
 if names="$(ARDIA_BUILD_ROOT="$root" python3 "$root/apps/phone/test/r8/check-names.py" "$apk" 2>&1)"; then
   echo "ok: check-names.py"

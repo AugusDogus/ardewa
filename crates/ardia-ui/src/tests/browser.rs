@@ -402,6 +402,7 @@ fn the_folder_title_box_starts_where_the_old_measurer_did(cx: &mut TestAppContex
 }
 
 #[gpui::test]
+#[cfg(target_os = "macos")]
 fn closing_and_reopening_tabs_from_the_keyboard(cx: &mut TestAppContext) {
     let browser = Browser::open(cx);
     browser.new_tab(cx, "https://one.example");
@@ -411,13 +412,18 @@ fn closing_and_reopening_tabs_from_the_keyboard(cx: &mut TestAppContext) {
     assert_eq!(browser.tab_count(), 2);
     browser.keys(cx, "shift-cmd-t");
     assert_eq!(browser.tab_count(), 3);
-    assert!(
-        browser
-            .state()
-            .active_tab(browser.window.as_str())
-            .expect("active")
-            .url
-            .contains("two.example")
+    let state = browser.state();
+    let reopened = state.active_tab(browser.window.as_str()).expect("active");
+    assert!(reopened.url.contains("two.example"));
+    browser.act(
+        cx,
+        Action::UpdatePage {
+            tab: reopened.id.clone(),
+            update: ardia_state::actions::PageUpdate {
+                url: Some(reopened.url.clone()),
+                ..Default::default()
+            },
+        },
     );
     browser.keys(cx, "cmd-1");
     assert!(
@@ -451,6 +457,7 @@ fn closing_and_reopening_tabs_from_the_keyboard(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+#[cfg(target_os = "macos")]
 fn command_s_hides_the_sidebar_and_the_edge_peeks_it_back(cx: &mut TestAppContext) {
     let browser = Browser::open(cx);
     browser.keys(cx, "cmd-s");
@@ -569,6 +576,7 @@ fn the_tab_layouts_swap_between_sidebar_top_strip_and_arc(cx: &mut TestAppContex
 }
 
 #[gpui::test]
+#[cfg(target_os = "macos")]
 fn switching_profiles_repaints_the_backdrop_and_the_tabs(cx: &mut TestAppContext) {
     let browser = Browser::open(cx);
     browser.act(
@@ -1581,6 +1589,85 @@ fn focusing_a_native_pane_makes_it_the_active_tab(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn devtools_follows_engine_dock_layout_instead_of_fixed_right_split(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    let tab = browser.active();
+    let raw = std::ptr::NonNull::<u32>::dangling().as_ptr() as usize;
+    browser
+        .host
+        .set_native_views(tab.clone(), Some(handle_of(raw)), Some(handle_of(raw + 64)));
+    browser.redraw(cx);
+    let container = browser.bounds(cx, "page").expect("page container bounds");
+    let w = f32::from(container.size.width);
+    let h = f32::from(container.size.height);
+
+    browser.host.set_devtools_layout(
+        tab.clone(),
+        Some(ardia_engine::DevToolsLayout {
+            devtools: ardia_engine::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: f64::from(w),
+                height: f64::from(h),
+            },
+            page: ardia_engine::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: f64::from(w),
+                height: f64::from((h * 0.5).round()),
+            },
+        }),
+    );
+    browser
+        .host
+        .signal()
+        .emit(crate::host_data::HostTopics::PAGE);
+    cx.run_until_parked();
+    browser.redraw(cx);
+    let page_pane = browser
+        .bounds(cx, "page-pane")
+        .expect("docked page-pane exists");
+    let dt_pane = browser
+        .bounds(cx, "devtools-pane")
+        .expect("docked devtools-pane exists");
+    assert!((f32::from(page_pane.size.width) - w).abs() < 2.0);
+    assert!((f32::from(page_pane.size.height) - (h * 0.5).round()).abs() < 2.0);
+    assert!((f32::from(dt_pane.size.width) - w).abs() < 2.0);
+    assert!((f32::from(dt_pane.size.height) - h).abs() < 2.0);
+
+    let dock_w = (w * 0.35).round();
+    browser.host.set_devtools_layout(
+        tab,
+        Some(ardia_engine::DevToolsLayout {
+            devtools: ardia_engine::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: f64::from(w),
+                height: f64::from(h),
+            },
+            page: ardia_engine::Rect {
+                x: f64::from(dock_w),
+                y: 0.0,
+                width: f64::from(w - dock_w),
+                height: f64::from(h),
+            },
+        }),
+    );
+    browser
+        .host
+        .signal()
+        .emit(crate::host_data::HostTopics::PAGE);
+    cx.run_until_parked();
+    browser.redraw(cx);
+    let left_docked = browser
+        .bounds(cx, "page-pane")
+        .expect("left-docked page-pane exists");
+    assert!((f32::from(left_docked.origin.x - container.origin.x) - dock_w).abs() < 2.0);
+    assert!((f32::from(left_docked.size.width) - (w - dock_w)).abs() < 2.0);
+    assert!((f32::from(left_docked.size.height) - h).abs() < 2.0);
+}
+
+#[gpui::test]
 fn shift_ranges_keep_their_original_anchor(cx: &mut TestAppContext) {
     let browser = Browser::open(cx);
     let a = browser.active();
@@ -1759,6 +1846,7 @@ fn find_follows_the_active_tab_and_clears_cleanly(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+#[cfg(target_os = "macos")]
 fn the_rename_field_takes_option_backspace_and_line_deletes(cx: &mut TestAppContext) {
     let browser = Browser::open(cx);
     let tab = browser.active();

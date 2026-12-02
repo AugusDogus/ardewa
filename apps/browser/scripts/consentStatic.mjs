@@ -10,10 +10,6 @@ const BUFFER_NAME = /Queue|queue|Pending|pending|Waiting|waiting|Inflight|inflig
 const RETRY_TEXT = /retry|retries|backoff|requeue|pending\.push|queue\.push|batch(?:es)?\.push/;
 const TELEMETRY_SINK = /\bcapture\(|\bqueueLog\(|\bnote[A-Z]\w*\(|\bcount[A-Z]\w*\(|\bwarnFor\(|\berrorFor\(|\bconsole\.(?:warn|error)\(/;
 const BUFFER_EXEMPT = new Set(["client", "daily", "transport", "localStore"].map((name) => `apps/browser/src/state/telemetry/${name}.ts`));
-const NATIVE_DIRS = ["packages/ardiacore/ios", "packages/shell/ios"];
-const NATIVE_FILE = /\.(?:mm|m|h|swift)$/;
-const EMIT = /\[ArdiaEvents\s+emit:\s*@"([^"]+)"|\bArdiaEvents\.emit\(\s*"([^"]+)"/g;
-const STAMP = /\bonto\s*[:(]/;
 const TAKE = /^take[A-Z]\w*$/;
 const PLATFORM_VARIANT = /\.(web|native|macos|ios|windows|linux|win|desktop)\.(tsx?)$/;
 const DRAINS = [
@@ -61,69 +57,6 @@ export function isTelemetryBuffer(file) {
 }
 
 export const queueSection = (files) => files.filter((file) => !BUFFER_EXEMPT.has(relOf(file)) && isTelemetryBuffer(file)).map(relOf);
-
-function balanced(text, start) {
-  let depth = 0;
-  for (let i = start; i < text.length; i++) {
-    const c = text[i];
-    if (c === '"') {
-      for (i++; i < text.length && text[i] !== '"'; i++) if (text[i] === "\\") i++;
-    } else if (c === "[" || c === "(" || c === "{") depth++;
-    else if ((c === "]" || c === ")" || c === "}") && --depth === 0) return text.slice(start, i + 1);
-  }
-  return text.slice(start);
-}
-
-const CONTROL = /^(?:if|for|while|switch|else|do|catch|guard|defer|repeat|@\w+)\b|\^\s*(?:\([^)]*\))?\s*$|\b(?:if|for|while|switch)\s*\(/;
-const FUNCTION_HEADER = (header) => /\bfunc\b|\binit\s*\(|^[-+]\s*\(/.test(header) || (/\)\s*$/.test(header) && !CONTROL.test(header));
-
-function enclosingFunctionStart(text, at) {
-  const opens = [];
-  for (let i = 0; i < at; i++) {
-    const c = text[i];
-    if (c === '"') {
-      for (i++; i < at && text[i] !== '"'; i++) if (text[i] === "\\") i++;
-    } else if (c === "{") opens.push(i);
-    else if (c === "}") opens.pop();
-  }
-  for (let k = opens.length - 1; k >= 0; k--) {
-    const open = opens[k];
-    const before = text.slice(0, open);
-    const header = before.slice(Math.max(before.lastIndexOf(";"), before.lastIndexOf("{"), before.lastIndexOf("}")) + 1).trim();
-    if (FUNCTION_HEADER(header)) return open;
-  }
-  return 0;
-}
-
-function stampedBefore(text, at, name, swift) {
-  const from = enclosingFunctionStart(text, at);
-  const assignments = [...text.slice(from, at).matchAll(new RegExp(`\\b${name}\\s*=(?!=)`, "g"))];
-  const last = assignments.at(-1);
-  if (!last) return false;
-  const rest = text.slice(from + last.index);
-  const end = swift ? rest.indexOf("\n") : rest.indexOf(";");
-  return STAMP.test(end < 0 ? rest : rest.slice(0, end));
-}
-
-export function unstampedEmits(rel, text) {
-  const swift = rel.endsWith(".swift");
-  const out = [];
-  for (const match of text.matchAll(EMIT)) {
-    const call = balanced(text, match[1] ? match.index : match.index + match[0].indexOf("("));
-    if (STAMP.test(call)) continue;
-    const data = /data:\s*([A-Za-z_]\w*)\s*[\])]$/.exec(call)?.[1];
-    if (data && stampedBefore(text, match.index, data, swift)) continue;
-    out.push(`${rel} | ${match[1] ?? match[2]}`);
-  }
-  return out;
-}
-
-export const arrivalStamps = () =>
-  walk("apps/desktop/src", /^host\w*\.tsx?$/)
-    .filter((rel) => !TEST_FILE.test(rel))
-    .flatMap((rel) => [...readFileSync(join(ROOT, rel), "utf8").matchAll(/name !== "(\w+)"[^\n]*\n(?:[^\n]*\n){0,3}?[^\n]*epoch: consentEpoch\(\)/g)].map((m) => `${rel} | ${m[1]}`));
-
-export const nativeEventSections = () => NATIVE_DIRS.flatMap((dir) => walk(dir, NATIVE_FILE)).flatMap((rel) => unstampedEmits(rel, readFileSync(join(ROOT, rel), "utf8")));
 
 function topFunctions(file) {
   const out = [];
@@ -173,9 +106,8 @@ function drainedFunctions(program, files) {
   return seen;
 }
 
-export const COUNTER_SCOPE = /^apps\/(?:browser|desktop)\/src\//;
-const LINUX_TELEMETRY = /^apps\/desktop\/src\/\w*[Tt]elemetry\w*\.tsx?$/;
-export const telemetryModule = (rel) => TELEMETRY.test(rel) || LINUX_TELEMETRY.test(rel);
+export const COUNTER_SCOPE = /^apps\/browser\/src\//;
+export const telemetryModule = (rel) => TELEMETRY.test(rel);
 
 export function unclearedCounters(program, files) {
   const drained = drainedFunctions(program, files);

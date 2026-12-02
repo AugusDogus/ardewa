@@ -85,6 +85,10 @@ pub struct HoverWakes {
 }
 
 impl HoverWakes {
+    pub fn is_empty(&self) -> bool {
+        self.woken.is_empty()
+    }
+
     pub fn has(&self, tab: &TabId) -> bool {
         self.woken.contains_key(tab)
     }

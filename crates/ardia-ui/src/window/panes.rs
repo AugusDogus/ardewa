@@ -91,6 +91,22 @@ impl ChromeProps {
             toast_focus: self.toast_focus.as_ref(),
         }
     }
+
+    pub fn with_window<R>(
+        &self,
+        window: &mut Window,
+        f: impl FnOnce(&Chrome<'_>, &mut Window) -> R,
+    ) -> R {
+        let mut ui = self.ui.clone();
+        ui.scale_bits = window.scale_factor().to_bits();
+        ui.snapshot_epoch = window.scene_snapshot_epoch();
+        ui.a11y_active = window.is_a11y_active();
+        let chrome = Chrome {
+            ui: &ui,
+            ..self.chrome()
+        };
+        f(&chrome, window)
+    }
 }
 
 pub trait PaneSpec: PartialEq + Clone + 'static {}
@@ -135,7 +151,9 @@ impl<S: PaneSpec> Render for Pane<S> {
         let body = drawing_in(pane, || {
             self.props.as_ref().map(|(props, spec)| {
                 crate::window::parts::building_in(pane, props, stamp, || {
-                    (self.draw)(&props.chrome(), spec, window, cx)
+                    props.with_window(window, |chrome, window| {
+                        (self.draw)(chrome, spec, window, cx)
+                    })
                 })
             })
         });
@@ -350,7 +368,7 @@ pub struct CardSpec {
     pub share_bar: f32,
     pub developer_bar: bool,
     pub page_bar: Option<PageBarMatch>,
-    pub sidebar_toggle: bool,
+    pub collapsed_toolbar: bool,
     pub share_tab: Option<TabId>,
 }
 
@@ -369,20 +387,13 @@ pub fn draw_card(c: &Chrome, spec: &CardSpec, window: &mut Window, cx: &mut App)
         .h(px(card.h))
         .rounded(px(c.layout.frame.radius))
         .map(|this| crate::content::split_view::card_fill(this, c, card, c.p.card))
-        .when(toolbar_row > 0.0, |this| {
+        .when(toolbar_row > 0.0 && !spec.collapsed_toolbar, |this| {
             this.child(match (c.active, &spec.page_bar) {
                 (Some(tab), _) if spec.developer_bar => {
                     crate::content::developer_bar::developer_bar(c, tab, card.w)
                 }
                 (Some(tab), Some(bar)) => crate::plugins::page_bar::page_bar(c, tab, bar, card.w),
-                _ => {
-                    let feed = crate::content::toolbar_extensions::feed_from_host(
-                        c.host.as_ref(),
-                        &c.window.id,
-                        c.active.map(|tab| &tab.id),
-                    );
-                    crate::content::toolbar::toolbar(c, card, spec.sidebar_toggle, &feed)
-                }
+                _ => crate::content::toolbar::toolbar(c, card, None),
             })
         })
         .when(bookmarks_bar > 0.0, |this| {

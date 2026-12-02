@@ -143,6 +143,13 @@ fn role(mut node: BookmarkNode, source: &Plist) -> BookmarkNode {
 }
 
 fn bookmark(source: &Plist) -> Option<BookmarkNode> {
+    bookmark_at(source, 0)
+}
+
+fn bookmark_at(source: &Plist, depth: usize) -> Option<BookmarkNode> {
+    if depth >= 64 {
+        return None;
+    }
     match source.get("WebBookmarkType").and_then(Plist::as_str)? {
         "WebBookmarkTypeLeaf" => {
             let url = source
@@ -157,7 +164,8 @@ fn bookmark(source: &Plist) -> Option<BookmarkNode> {
             let added = source
                 .get("ReadingList")
                 .and_then(|r| r.get("DateAdded"))
-                .and_then(Plist::unix_ms);
+                .and_then(Plist::unix_ms)
+                .and_then(super::bounded_timestamp_ms);
             Some(BookmarkNode::link(title, url, added))
         }
         "WebBookmarkTypeList" => {
@@ -166,7 +174,7 @@ fn bookmark(source: &Plist) -> Option<BookmarkNode> {
                 .map(Plist::as_array)
                 .unwrap_or_default()
                 .iter()
-                .filter_map(bookmark)
+                .filter_map(|child| bookmark_at(child, depth + 1))
                 .collect();
             if kids.is_empty() && source.get("WebBookmarkIdentifier").is_some() {
                 return None;
@@ -219,7 +227,8 @@ pub fn history(file: &Path) -> Result<Vec<HistoryEntry>, String> {
                     .unwrap_or(1)
                     .clamp(1, i64::from(u32::MAX)) as u32,
                 last_visit_ms: if seconds > 0 {
-                    (seconds as f64 + COCOA_EPOCH_SECONDS) * 1000.0
+                    super::bounded_timestamp_ms((seconds as f64 + COCOA_EPOCH_SECONDS) * 1000.0)
+                        .unwrap_or(0.0)
                 } else {
                     0.0
                 },
@@ -297,7 +306,7 @@ pub fn export_history(rows: &[Value]) -> Vec<HistoryEntry> {
                     .to_owned(),
                 visits: visits.clamp(1, u64::from(u32::MAX)) as u32,
                 last_visit_ms: if micros > 0 {
-                    micros as f64 / 1000.0
+                    super::bounded_timestamp_ms(micros as f64 / 1000.0).unwrap_or(0.0)
                 } else {
                     0.0
                 },

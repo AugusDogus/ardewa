@@ -62,3 +62,51 @@ test("unseen nested links stay beside their own opener", () => {
   s.windows.w.activeTabIds = { p: "a" };
   assert.deepEqual(recentTabIds(s, "w", NOW), ["a", "link", "nested", "b"]);
 });
+
+test("an unseen link stays beside the tab it came from after that tab forgot its opener (#1523)", () => {
+  const s = state(
+    tab("b", "loaded", 0),
+    tab("a", "loaded", HOUR),
+    tab("link", "loaded", 2 * HOUR, null, { openerId: null, linkOpenerId: "a", unseen: true, createdAt: NOW - 1 }),
+    tab("x", "loaded", 3 * HOUR),
+  );
+  s.windows.w.activeTabIds = { p: "b" };
+  assert.deepEqual(recentTabIds(s, "w", NOW), ["b", "a", "link", "x"]);
+});
+
+test("an unseen link whose source tab is no longer open comes after the tabs used before", () => {
+  const s = state(
+    tab("b", "loaded", 0),
+    tab("link", "loaded", HOUR, null, { openerId: null, linkOpenerId: "closed", unseen: true, createdAt: NOW - 1 }),
+    tab("x", "loaded", 2 * HOUR),
+  );
+  s.windows.w.activeTabIds = { p: "b" };
+  assert.deepEqual(recentTabIds(s, "w", NOW), ["b", "x", "link"]);
+});
+
+test("an unseen link whose source tab sleeps comes after the tabs used before", () => {
+  const s = state(
+    tab("b", "loaded", 0),
+    tab("a", "asleep", HOUR),
+    tab("link", "loaded", HOUR, null, { openerId: null, linkOpenerId: "a", unseen: true, createdAt: NOW - 1 }),
+    tab("x", "loaded", 2 * HOUR),
+  );
+  s.windows.w.activeTabIds = { p: "b" };
+  assert.deepEqual(recentTabIds(s, "w", NOW), ["b", "x", "link"]);
+});
+
+test("an unseen link whose source tab Memory Saver discarded comes after the tabs used before", () => {
+  const s = state(
+    tab("b", "loaded", 0),
+    tab("a", "loaded", HOUR),
+    tab("link", "loaded", 2 * HOUR, null, { openerId: null, linkOpenerId: "a", unseen: true, createdAt: NOW - 1 }),
+    tab("x", "loaded", 3 * HOUR),
+  );
+  s.windows.w.activeTabIds = { p: "b" };
+  useLifecycle.setState({ discarded: { a: true } });
+  try {
+    assert.deepEqual(sessionTabIds(s, "w", NOW - 4 * HOUR), ["b", "x", "link"]);
+  } finally {
+    useLifecycle.setState({ discarded: {} });
+  }
+});

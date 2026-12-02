@@ -171,9 +171,8 @@ scripts/prepare-assets.sh          # fonts, the logo (app icon, mark, its sun an
 python3 scripts/capture/sites/fetch-images.py   # CC0 / public-domain photos for the stand-in sites
 scripts/music/fetch-samples.sh     # the CC0 samples (public/music/samples)
 python3 scripts/music/score.py     # public/music/launch.wav, teaser.wav (numpy + scipy)
-# footage: a DEV build, captured hidden (needs Metro on :8081, like any DEV instance)
-../../scripts/agent/build-app --as videos
-scripts/capture/run-all.sh ../browser/build-videos/Build/Products/Debug/Ardia.app <scratch dir> [scene…]
+# footage: scripts/capture drove the React Native app's dev harness and is being ported to the GPUI app (#5188)
+scripts/capture/run-all.sh <app> <scratch dir> [scene…]
 ```
 
 ### How the footage is made

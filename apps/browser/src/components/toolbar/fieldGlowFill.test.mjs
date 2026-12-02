@@ -164,16 +164,3 @@ test("reduce motion stops a running pulse and prevents one from starting", (t) =
   }
 });
 
-test("the native geometry fixture is today's JavaScript plates, so the Swift test checks the native view against the real look", () => {
-  const saved = JSON.parse(readFileSync(new URL("../../../../../packages/shell/fieldglow-tests/fieldGlowFixture.json", import.meta.url), "utf8"));
-  assert.deepEqual(saved.cases, JSON.parse(JSON.stringify(fieldGlowFixture())));
-  const look = fieldGlowLook(colorRoles.dark.accent);
-  for (const key of ["glow", "tailFade", "capFade", "tail", "cap", "frontShare", "tailCeiling", "line", "floor"]) assert.deepEqual(saved.look[key], look[key]);
-});
-
-test("the native timing table is the fill's own motion tokens and curves, read from their source", async () => {
-  const { fieldGlowMotion } = await import("./fieldGlowMotion.mjs");
-  const saved = JSON.parse(readFileSync(new URL("../../../../../packages/shell/fieldglow-tests/fieldGlowFixture.json", import.meta.url), "utf8"));
-  assert.deepEqual(saved.motion, JSON.parse(JSON.stringify(fieldGlowMotion())));
-  assert.deepEqual(Object.keys(saved.motion).sort(), ["finish", "hide", "hold", "progress", "show"]);
-});

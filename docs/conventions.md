@@ -13,8 +13,8 @@ mismatched engine.
   checks, no metadata probes, no aliases for old names, no duplicate overloads. Keep `respondsToSelector` only for
   private AppKit or Chromium classes looked up at runtime.
 - What stays: versioned on-disk data migrations (Netnyahoo → Ardia included), the versioned sync payload (a nightly Mac
-  syncs with a stable Mac a version behind), and the one app/engine version assertion: `NATIVE_API_VERSION` and
-  `apiVersion` in `packages/shell/ios/AppModule.swift`. Bump both when the native surface changes.
+  syncs with a stable Mac a version behind). The Mac app and its engine bridge build together (`crates/ardia-engine`), so
+  there is no app/engine version skew to guard; the desktop hosts check theirs through `NATIVE_API_VERSION`.
 
 ## Folders and import direction (`apps/browser/src`)
 
@@ -285,8 +285,8 @@ writeDocument(DOC, versionedJson(data, VERSION));
 
 ## Workspaces
 
-- Two pnpm workspaces. The root one is the Mac app and its packages (`apps/browser`, `packages/*` but
-  `packages/phone`), on the Mac's Expo and react-native-macos. `apps/phone` is its own workspace with `packages/phone`,
+- Two pnpm workspaces. The root one is the shared web UI and its packages (`apps/browser`, `apps/desktop`, `packages/*`
+  but `packages/phone`), on react-native-web; the Mac app is Rust (`crates/`, Cargo). `apps/phone` is its own workspace with `packages/phone`,
   on the phone's Expo and React Native, with its own lockfile (docs/phone.md › Layout). They share only `@ardia/core`,
   plain TypeScript linked into the phone.
 - A package belongs to one workspace, never both. Install each from its own root under `scripts/agent/locked pod`.
@@ -295,11 +295,10 @@ writeDocument(DOC, versionedJson(data, VERSION));
 
 - Components are `PascalCase.tsx`; every other module is `camelCase.ts`. Tests sit next to the code as
   `camelCase.test.mjs` (or `PascalCase.test.mjs` for a component). A platform's twin of a file adds its suffix:
-  `.macos`, `.ios`, `.windows`, `.linux`, `.win`, `.mac`, `.desktop`, `.web`, `.native`. `apps/desktop` resolves
-  `.linux.*` (`--mode linux`), `.win.*` (`--mode win`) or `.mac.*` (`--mode mac`, the Mac WebUI shell), then
-  `.desktop.*` (the Chromium desktop host, shared by all three), ahead of `.web.*`.
-- At most 400 lines per TS/TSX file (`apps/browser/src`, `packages/*/src`), 600 per native file (`packages/*/ios`,
-  `engine/ardiacore/src`, `engine/chromium/src`). Tests, fixtures and generated files (`packages/core/src/bangList.ts`,
+  `.macos`, `.ios`, `.windows`, `.linux`, `.win`, `.mac`, `.desktop`, `.web`, `.native`. The site demo
+  (`packages/demo`) resolves `.web.*` first.
+- At most 400 lines per TS/TSX file (`apps/browser/src`, `packages/*/src`), 600 per native file (`crates/**/*.rs`,
+  `packages/phone`, `engine/ardiacore/src`, `engine/chromium/src`). Tests, fixtures and generated files (`packages/core/src/bangList.ts`,
   `packages/demo/src/shims/web/symbols/data.ts`, `apps/browser/src/lib/emojiData.ts` from `apps/browser/scripts/emoji-data.mjs`)
   are exempt, and so is `packages/ardiacore/ios/page_script.js`: it is
   injected as one closure into every frame, and its helpers share builtins captured before page code runs, so
@@ -322,14 +321,15 @@ writeDocument(DOC, versionedJson(data, VERSION));
 
 - App-side ObjC classes and their files are `Ardia<Thing>`; Swift types use plain names (the module namespaces them).
 - The engine's exported ObjC API is `ArdiaCore*`; engine C/C++ is `ac_*`.
-- No `Cef*`/`CEF`/`cef` names, no `AC*` or app-side `ArdiaCore*` classes in `packages/*/ios`.
+- No `Cef*`/`CEF`/`cef` names, no `AC*` or app-side `ArdiaCore*` classes outside the engine.
 - No `Netnyahoo` or `NN*` names outside migration code (`LegacyMigration.swift`, `legacy.ts`, `*Migration.swift`,
   `*migrations.ts`).
 
-## Translation layer (JS ↔ Expo modules ↔ ArdiaCore ↔ `ac_*`)
+## Translation layer (GPUI or JS ↔ ArdiaCore ↔ `ac_*`)
 
-- **One way to call the engine:** `engine.call("downloads.pause", args)`, typed from one table
-  (`packages/ardiacore/src/engine/api.ts`); native dispatches by name to the matching `ac_*` call. Only secrets
+- **One way to call the engine:** on the Mac, `crates/ardia-engine`'s command table (`commands.rs`); in the shared UI,
+  `engine.call("downloads.pause", args)`, typed from one table (`packages/ardiacore/src/engine/api.ts`). Both dispatch
+  by name to the matching `ac_*` call. Only secrets
   (`callWithSecret`) and views get dedicated functions.
 - **One error model:** engine errors reject with `{code, message}` (`ERR_ENGINE`, `ERR_UNKNOWN_CALL`,
   `ERR_CONTENT_BLOCKER`, `ERR_BAD_REPLY`, and `ERR_BAD_ARGS` when an argument is missing or of the wrong type: native
@@ -341,18 +341,15 @@ writeDocument(DOC, versionedJson(data, VERSION));
   adopt ids and Chrome's int tab ids stay internal, resolved by one native registry. Per-tab operations live on the
   tab's API.
 - **One `PageEngine` protocol** for the Chromium and WebKit page engines: same method names, one event table.
-- **One Expo module per domain** (`ArdiaTabs`, `ArdiaDownloads`, `ArdiaExtensions`, `ArdiaProfiles`,
-  `ArdiaPermissions`, `ArdiaWindows`, `ArdiaMenus`, `ArdiaSystem`, …), each in `<Domain>Module.swift`, registered as
-  `Ardia<Domain>`.
-- ArdiaShell links ArdiaCore directly and calls it with types: no selector strings or string notifications between
-  them.
+- **One host module per domain** in the shared UI (`ArdiaTabs`, `ArdiaDownloads`, `ArdiaExtensions`, `ArdiaProfiles`,
+  …), generated from `packages/hostapi`.
 - **One authority per rule:** the engine's off-the-record flag alone decides private profiles; one helper builds
   profile directory names.
 
 ## Environment variables
 
-Read once, in one place: `ArdiaLaunchConfig` (`packages/ardiacore/ios`) reads the environment at start and JS gets it
-from `platform/launchConfig.ts`. No `getenv`, `ProcessInfo…environment`, `base::Environment` or `process.env` anywhere
+Read once, in one place: the GPUI app reads the environment at start in `crates/ardia-app/src/cli.rs` (`LaunchConfig`),
+and the shared UI gets it from `platform/launchConfig.ts`. No `getenv`, `ProcessInfo…environment`, `base::Environment` or `process.env` anywhere
 else in app or engine code (scripts and tests outside the app runtime are free to). The engine reads command-line
 switches, never the environment: the app passes `--ardia-test=<list>`, `--ardia-trace=<list>`,
 `--ardia-switches=<list>` and `--ardia-<instance key>=<value>` to `ChromeMain`.

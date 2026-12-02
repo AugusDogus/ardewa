@@ -1272,3 +1272,126 @@ fn a_hold_left_alone_reaches_group_then_split_on_its_own_timers(cx: &mut TestApp
         spot_now(&browser)
     );
 }
+
+fn split_drag_list(cx: &mut TestAppContext) -> (Browser, TabId, TabId) {
+    use crate::sidebar::motion_clock;
+
+    motion_clock::step_by_hand();
+    let browser = Browser::open(cx);
+    let first = browser.active();
+    let second = browser.new_tab(cx, "https://second.test/");
+    browser.act(
+        cx,
+        Action::UpdateSettings {
+            patch: ardia_state::settings::SettingsPatch::new()
+                .set("addressBar", "sidebar")
+                .set("newTabButtonPosition", "top"),
+            from_sync: false,
+        },
+    );
+    browser.redraw(cx);
+    browser.settle_rows(cx);
+    (browser, first, second)
+}
+
+fn split_drag_frame(browser: &Browser, cx: &mut TestAppContext, elapsed: u64) {
+    let time = Duration::from_millis(elapsed);
+    crate::sidebar::motion_clock::advance(time);
+    cx.executor().advance_clock(time);
+    browser.redraw(cx);
+}
+
+#[gpui::test]
+fn split_drag_aim_stays_on_the_drawn_first_row(cx: &mut TestAppContext) {
+    use crate::sidebar::drag::{DropSpot, with_drag};
+
+    let (browser, target, source) = split_drag_list(cx);
+    let from = row(&browser, cx, &source).center();
+    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    lift(&mut visual, from, down(14.));
+    glide(&mut visual, from + down(23.));
+    split_drag_frame(&browser, cx, 160);
+    let new_tab = browser.bounds(cx, "new-tab-row").expect("New Tab").center();
+    let at = row(&browser, cx, &target).center();
+    glide(&mut visual, new_tab);
+    split_drag_frame(&browser, cx, crate::sidebar::drag::SPLIT_STAGE_MS + 10);
+    assert!(with_drag(browser.window.as_str(), |s| {
+        !matches!(s.spot, Some(DropSpot::Group(_) | DropSpot::Split(..)))
+    }));
+    let at = point(at.x, row(&browser, cx, &target).center().y);
+    glide(&mut visual, at);
+    let hold = crate::sidebar::drag::SPLIT_HOLD_MS;
+    let stage = crate::sidebar::drag::SPLIT_STAGE_MS;
+    split_drag_frame(&browser, cx, hold + 10);
+    split_drag_frame(&browser, cx, stage - hold + 10);
+    assert!(with_drag(browser.window.as_str(), |s| {
+        matches!(&s.spot, Some(DropSpot::Split(id, _)) if id == &target)
+    }));
+    release(&mut visual, at);
+    assert!(panes_of(&browser, &target).is_some());
+    crate::sidebar::motion_clock::run_freely();
+}
+
+#[gpui::test]
+fn split_drag_preview_and_drop_leave_the_first_row_in_place(cx: &mut TestAppContext) {
+    use crate::sidebar::drag::{DropSpot, with_drag};
+
+    let (browser, target, source) = split_drag_list(cx);
+    let target_row = row(&browser, cx, &target);
+    let top = target_row.top();
+    let from = row(&browser, cx, &source).center();
+    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    lift(&mut visual, from, down(14.));
+    glide(&mut visual, from + down(23.));
+    split_drag_frame(&browser, cx, 160);
+    let at = point(
+        target_row.origin.x + target_row.size.width * 0.75,
+        target_row.center().y,
+    );
+    glide(&mut visual, at);
+    let hold = crate::sidebar::drag::SPLIT_HOLD_MS;
+    let stage = crate::sidebar::drag::SPLIT_STAGE_MS;
+    split_drag_frame(&browser, cx, hold + 10);
+    split_drag_frame(&browser, cx, stage - hold + 10);
+    assert!(with_drag(browser.window.as_str(), |s| {
+        matches!(&s.spot, Some(DropSpot::Split(id, _)) if id == &target)
+    }));
+    split_drag_frame(&browser, cx, 160);
+    let preview_top = row(&browser, cx, &target).top();
+    release(&mut visual, at);
+    let state = browser.state();
+    let split = state.split_of(target.as_str()).expect("split created");
+    let landed = browser
+        .bounds(cx, selector("split-row", split.id.as_str()))
+        .expect("split row");
+    assert_eq!((preview_top, landed.top()), (top, top));
+    assert!(browser.bounds(cx, "sidebar-list-end-gap").is_none());
+    crate::sidebar::motion_clock::run_freely();
+}
+
+#[gpui::test]
+fn split_drag_out_keeps_the_remaining_pane_beside_new_tab(cx: &mut TestAppContext) {
+    let (browser, first, second) = split_drag_list(cx);
+    let split_key = split(&browser, cx, &[first.clone(), second.clone()]);
+    let new_tab_top = browser.bounds(cx, "new-tab-row").expect("New Tab").top();
+    let top = browser.bounds(cx, split_key).expect("split row").top();
+    let from = chip(&browser, cx, &first).center();
+    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    lift(&mut visual, from, down(14.));
+    let at = point(from.x, top + px(80.));
+    glide(&mut visual, at);
+    split_drag_frame(&browser, cx, 160);
+    let held = (
+        browser.bounds(cx, "new-tab-row").expect("New Tab").top(),
+        browser.bounds(cx, split_key).expect("split row").top(),
+    );
+    let gap = browser.bounds(cx, "sidebar-list-end-gap");
+    release(&mut visual, at);
+    assert_eq!(held, (new_tab_top, top));
+    assert!(gap.is_some_and(
+        |gap| gap.top() >= top + crate::scale::px(ardia_theme::layout::sidebar::row_height())
+    ));
+    assert_eq!(row(&browser, cx, &second).top(), top);
+    assert!(panes_of(&browser, &first).is_none());
+    crate::sidebar::motion_clock::run_freely();
+}

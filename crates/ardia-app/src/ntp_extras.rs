@@ -133,13 +133,22 @@ impl AppCoordinator {
         url: String,
     ) -> futures::channel::oneshot::Receiver<Option<String>> {
         let (mut answer, reply) = futures::channel::oneshot::channel();
-        let ready = suggest_url_allowed(&url)
-            .then(|| Some((self.engine()?, self.service_profile_dir(profile)?)))
-            .flatten();
-        let Some((engine, folder)) = ready else {
+        if !suggest_url_allowed(&url) {
+            let _ = answer.send(None);
+            return reply;
+        }
+        let Some(engine) = self.engine() else {
             let _ = answer.send(None);
             return reply;
         };
+        let Some(folder) = self.service_profile_dir(profile) else {
+            let _ = self.resolve_profile(profile);
+            let _ = answer.send(None);
+            return reply;
+        };
+        let engine_profile = self.engine_profile(profile);
+        let profile = profile.clone();
+        let me = self.weak();
         let id = NEXT_SUGGEST.fetch_add(1, Ordering::Relaxed);
         let call = engine.call_service(
             "ac_search_suggest",
@@ -164,7 +173,26 @@ impl AppCoordinator {
                 ardia_telemetry::counts::add_for(consent.as_ref(), "search_suggest_stops", 1);
                 return;
             };
-            let reply = reply.ok();
+            let reply = match reply {
+                Ok(reply) => Some(reply),
+                Err(problem) => {
+                    if let (Some(me), Some(engine_profile)) = (me.upgrade(), engine_profile)
+                        && (problem.is_gone()
+                            || problem
+                                .to_string()
+                                .to_ascii_lowercase()
+                                .contains("not loaded")
+                            || !crate::reconcile::engine_profile_live(
+                                engine.as_ref(),
+                                engine_profile,
+                            ))
+                    {
+                        me.recover_stale_engine_profile(engine_profile, &profile);
+                        let _ = me.resolve_profile(&profile);
+                    }
+                    None
+                }
+            };
             if let Some(status) = reply
                 .as_ref()
                 .filter(|r| r.get("stopped").and_then(Value::as_bool) != Some(true))

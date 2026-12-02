@@ -800,6 +800,7 @@
 				ARDIA_ENTITLEMENTS_YES = "Config/Ardia-DefaultBrowser.entitlements";
 				ARDIA_RELEASE_VERSION = "";
 				ARDIA_TEST_BUILD = NO;
+				ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES = "AppIcon-midnight AppIcon-daylight AppIcon-plum AppIcon-ocean AppIcon-mono AppIcon-noir AppIcon-default-flat AppIcon-midnight-flat AppIcon-daylight-flat AppIcon-plum-flat AppIcon-ocean-flat AppIcon-mono-flat AppIcon-noir-flat";
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = "$(ARDIA_ENTITLEMENTS_$(ARDIA_DEFAULT_BROWSER))";
 				CODE_SIGN_IDENTITY = "iPhone Developer";
@@ -961,6 +962,7 @@
 				ARDIA_ENTITLEMENTS_YES = "Config/Ardia-DefaultBrowser.entitlements";
 				ARDIA_RELEASE_VERSION = "";
 				ARDIA_TEST_BUILD = NO;
+				ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES = "AppIcon-midnight AppIcon-daylight AppIcon-plum AppIcon-ocean AppIcon-mono AppIcon-noir AppIcon-default-flat AppIcon-midnight-flat AppIcon-daylight-flat AppIcon-plum-flat AppIcon-ocean-flat AppIcon-mono-flat AppIcon-noir-flat";
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = "$(ARDIA_ENTITLEMENTS_$(ARDIA_DEFAULT_BROWSER))";
 				CODE_SIGN_IDENTITY = "iPhone Developer";

@@ -10,7 +10,7 @@ use crate::omnibox::{CommandPanel, view};
 use crate::primitives::tokens::Curve;
 use crate::sidebar::motion_clock;
 use crate::window::chrome::Chrome;
-use crate::window::layout::{ARC_FIELD_ROW, Rect};
+use crate::window::layout::Rect;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Drive {
@@ -86,6 +86,9 @@ pub fn surface_of(variant: Variant) -> Surface {
 }
 
 pub fn spec_of(variant: Variant) -> Spec {
+    if variant == Variant::Floating {
+        return CURRENT;
+    }
     let spec = spec_for(surface_of(variant));
     if variant.hero() {
         Spec {
@@ -307,10 +310,13 @@ fn ghost_of(snapshot: Snapshot, cx: &mut App) -> CommandPanel {
 }
 
 fn field_source(c: &Chrome, variant: Variant, frame: Frame) -> Rect {
-    match (variant, view::sidebar_field_anchor(c)) {
-        (Variant::Dropdown, Some(anchor)) => {
-            Rect::new(anchor.left, anchor.top, anchor.width, ARC_FIELD_ROW)
-        }
+    match (variant, view::dropdown_anchor(c)) {
+        (Variant::Dropdown, Some(anchor)) => Rect::new(
+            anchor.left,
+            anchor.top,
+            anchor.width,
+            view::dropdown_field_row(c),
+        ),
         _ => Rect::new(
             frame.left,
             frame.top,
@@ -396,14 +402,14 @@ pub fn panel_layer(
 ) -> Option<AnyElement> {
     let open = panel.is_open();
     let key = c.window.id.as_str().to_owned();
-    let tracked = PANELS.with(|p| p.borrow().contains_key(&key));
     let variant = if open {
         panel.variant
     } else {
         PANELS.with(|p| p.borrow().get(&key).map(|m| m.variant))?
     };
     let spec = spec_of(variant);
-    if spec == CURRENT && !tracked {
+    if spec == CURRENT {
+        PANELS.with(|panels| panels.borrow_mut().remove(&key));
         return open.then(|| view::command_panel(c, panel));
     }
     let now = motion_clock::now();
@@ -568,6 +574,11 @@ mod tests {
             last = v;
         }
         assert_eq!(f.value(mid + Duration::from_millis(400)), 120.0);
+    }
+
+    #[test]
+    fn the_floating_command_bar_opens_at_full_size() {
+        assert_eq!(spec_of(Variant::Floating), CURRENT);
     }
 
     #[test]

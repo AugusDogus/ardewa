@@ -13,7 +13,7 @@ use gpui::{
 use crate::content::toolbar::ink_for;
 use crate::host::UiHost;
 use crate::window::chrome::Chrome;
-use crate::window::layout::ChromeLayout;
+use crate::window::layout::{ChromeLayout, Rect};
 
 pub const STRIP_HEIGHT: f32 = 20.0;
 
@@ -193,9 +193,10 @@ pub fn toolbar_height(
 pub fn collapsed_bar(
     c: &Chrome,
     tab: &Arc<Tab>,
-    width: f32,
+    card: Rect,
+    height: f32,
     row_height: f32,
-    full: AnyElement,
+    full: impl FnOnce() -> AnyElement,
 ) -> AnyElement {
     let now = std::time::Instant::now();
     let (p, peek, running) =
@@ -204,19 +205,17 @@ pub fn collapsed_bar(
     let host = Arc::clone(c.host);
     let reveal = tab.id.clone();
     let label = ardia_state::omnibox::url::breadcrumb_host(&tab.url);
-    let height = c.layout.toolbar;
     let enter = c.window.id.clone();
     let leave = c.window.id.clone();
     let click_window = c.window.id.clone();
-    let controls = if peek { 1.0 } else { controls_fade(p) };
     div()
         .id("toolbar-collapsed")
         .debug_selector(|| "toolbar-collapsed".into())
         .absolute()
-        .left_0()
-        .top_0()
-        .w(px(width))
-        .h(px(row_height))
+        .left(px(card.x))
+        .top(px(card.y))
+        .w(px(card.w))
+        .h(px(if peek { row_height } else { height }))
         .child(
             canvas(
                 move |_, window, cx| {
@@ -235,8 +234,9 @@ pub fn collapsed_bar(
                 .absolute()
                 .left_0()
                 .top_0()
-                .w(px(width))
+                .w_full()
                 .h(px(height))
+                .rounded_t(px(c.layout.frame.radius))
                 .when_some(ink.fill, |this, fill| this.bg(fill))
                 .child(
                     div()
@@ -248,13 +248,13 @@ pub fn collapsed_bar(
                         .bg(ink.divider),
                 ),
         )
-        .child(
+        .children((!peek).then(|| {
             div()
                 .id("toolbar-collapsed-label")
                 .absolute()
                 .left_0()
                 .top_0()
-                .w(px(width))
+                .w_full()
                 .h(px(STRIP_HEIGHT))
                 .px(px(ardia_theme::tokens::space::L))
                 .flex()
@@ -290,8 +290,8 @@ pub fn collapsed_bar(
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(ink.secondary)
                         .child(SharedString::from(label)),
-                ),
-        )
+                )
+        }))
         .when(peek || p < 0.6, |this| {
             this.child(
                 div()
@@ -299,22 +299,26 @@ pub fn collapsed_bar(
                     .absolute()
                     .left_0()
                     .top_0()
-                    .w(px(width))
-                    .h(px(row_height))
-                    .opacity(controls)
-                    .when(peek, |this| {
-                        this.when_some(ink.fill, |this, fill| this.bg(fill))
-                    })
-                    .on_hover(move |hovered, window, _| {
-                        with_motion(&leave, |m| {
-                            if !m.peek {
-                                return;
-                            }
-                            m.leave_at = (!*hovered).then(std::time::Instant::now);
-                        });
-                        window.refresh();
-                    })
-                    .child(full),
+                    .w_full()
+                    .h_full()
+                    .when_else(
+                        peek,
+                        |this| {
+                            this.rounded_t(px(c.layout.frame.radius))
+                                .bg(ink.fill.unwrap_or_else(|| c.p.card.alpha(1.0)))
+                                .occlude()
+                                .on_hover(move |hovered, window, _| {
+                                    with_motion(&leave, |m| {
+                                        if m.peek {
+                                            m.leave_at = (!*hovered).then(std::time::Instant::now);
+                                        }
+                                    });
+                                    window.refresh();
+                                })
+                        },
+                        |this| this.opacity(controls_fade(p)).overflow_hidden(),
+                    )
+                    .child(full()),
             )
         })
         .into_any_element()

@@ -2,8 +2,14 @@
 
 #import <AppKit/AppKit.h>
 
+#include "base/apple/foundation_util.h"
 #include "base/auto_reset.h"
 #include "base/strings/sys_string_conversions.h"
+#include "chrome/browser/ui/select_file_policy/chrome_select_file_policy.h"
+#include "content/public/browser/file_select_listener.h"
+#include "content/public/browser/render_frame_host.h"
+#include "third_party/blink/public/mojom/choosers/file_chooser.mojom.h"
+#include "url/origin.h"
 #include "chrome/browser/lifetime/browser_shutdown.h"
 #include "chrome/browser/picture_in_picture/picture_in_picture_window_manager.h"
 #include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
@@ -48,6 +54,70 @@ ACWebContentsDelegate::~ACWebContentsDelegate() {
 }
 
 namespace {
+using ChooserMode = blink::mojom::FileChooserParams::Mode;
+
+NSString* ChooserModeName(ChooserMode mode) {
+  switch (mode) {
+    case ChooserMode::kOpen:
+      return @"open";
+    case ChooserMode::kOpenMultiple:
+      return @"openMultiple";
+    case ChooserMode::kUploadFolder:
+      return @"folder";
+    case ChooserMode::kSave:
+      return @"save";
+  }
+  return @"";
+}
+
+bool AnswerFileChooserFromHost(content::RenderFrameHost* frame,
+                               const scoped_refptr<content::FileSelectListener>& listener,
+                               const blink::mojom::FileChooserParams& params) {
+  if (!frame || !listener || !frame->IsActive() || params.mode == ChooserMode::kSave) {
+    return false;
+  }
+  content::WebContents* contents = content::WebContents::FromRenderFrameHost(frame);
+  if (!contents || frame->IsNestedWithinFencedFrame() ||
+      frame->GetOutermostMainFrame() != contents->GetPrimaryMainFrame()) {
+    return false;
+  }
+  if (!ChromeSelectFilePolicy(contents).CanOpenSelectFileDialog()) {
+    return false;
+  }
+  TabBridge* bridge = TabBridge::FromWebContents(contents);
+  ArdiaCoreTab* tab = bridge ? bridge->tab() : nil;
+  id<ArdiaCoreTabDelegate> delegate = tab.delegate;
+  if (!tab || ![delegate respondsToSelector:@selector(tab:answerFileChooser:)]) {
+    return false;
+  }
+  const url::Origin& origin = frame->GetLastCommittedOrigin();
+  NSArray<NSString*>* paths = [delegate tab:tab
+                          answerFileChooser:@{
+                            @"mode" : ChooserModeName(params.mode),
+                            @"mainFrame" : @(frame == contents->GetPrimaryMainFrame()),
+                            @"origin" : origin.opaque() ? @"" : base::SysUTF8ToNSString(origin.Serialize()),
+                            @"documents" : @(bridge->document_commits()),
+                          }];
+  if (![paths isKindOfClass:NSArray.class]) {
+    return false;
+  }
+  std::vector<blink::mojom::FileChooserFileInfoPtr> files;
+  for (id path in paths) {
+    if ([path isKindOfClass:NSString.class] && [path length]) {
+      files.push_back(blink::mojom::FileChooserFileInfo::NewNativeFile(blink::mojom::NativeFileInfo::New(
+          base::apple::NSStringToFilePath(path), std::u16string(), std::vector<std::u16string>())));
+    }
+  }
+  const bool fits = params.mode == ChooserMode::kOpenMultiple ? !files.empty()
+                                                               : files.size() == 1 && params.mode == ChooserMode::kOpen;
+  if (fits) {
+    listener->FileSelected(std::move(files), base::FilePath(), params.mode);
+  } else {
+    listener->FileSelectionCanceled();
+  }
+  return true;
+}
+
 bool IsWindowDisposition(WindowOpenDisposition d) {
   return d == WindowOpenDisposition::kNewPopup ||
          d == WindowOpenDisposition::kNewWindow;
@@ -126,6 +196,16 @@ content::WebContents* ACWebContentsDelegate::AddNewContents(
   return BrowserWebContentsDelegate::AddNewContents(
       source, std::move(new_contents), target_url, disposition,
       window_features, user_gesture, was_blocked);
+}
+
+void ACWebContentsDelegate::RunFileChooser(
+    content::RenderFrameHost* render_frame_host,
+    scoped_refptr<content::FileSelectListener> listener,
+    const blink::mojom::FileChooserParams& params) {
+  if (AnswerFileChooserFromHost(render_frame_host, listener, params)) {
+    return;
+  }
+  BrowserWebContentsDelegate::RunFileChooser(render_frame_host, std::move(listener), params);
 }
 
 void ACWebContentsDelegate::UpdateTargetURL(content::WebContents* source,

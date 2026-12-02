@@ -1,5 +1,5 @@
 import { getCollection } from "astro:content";
-import { newestFirst } from "./versions";
+import { newestReleaseFirst } from "./versions";
 
 export type Release = {
   version: string;
@@ -77,7 +77,7 @@ const asSections = (html: string, level: 2 | 3) =>
     .replace(/<\/table>/g, "</table></div>");
 
 export async function releases(sectionLevel: 2 | 3 = 3): Promise<Release[]> {
-  const notes = (await getCollection("releaseNotes")).sort((a, b) => newestFirst(a.id, b.id));
+  const notes = await getCollection("releaseNotes");
   return notes.map((n) => {
     const raw = n.rendered?.html ?? "";
     return {
@@ -90,7 +90,7 @@ export async function releases(sectionLevel: 2 | 3 = 3): Promise<Release[]> {
       description: describe(n.data.headline, raw),
       video: n.data.video,
     };
-  });
+  }).sort(newestReleaseFirst);
 }
 
 export const isoDate = (d: Date) => d.toISOString().slice(0, 10);

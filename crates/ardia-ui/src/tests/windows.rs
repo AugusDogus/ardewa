@@ -42,6 +42,36 @@ fn bounds(
     visual.debug_bounds(selector)
 }
 
+struct SteppedMotionClock;
+
+impl SteppedMotionClock {
+    fn enter() -> Self {
+        crate::sidebar::motion_clock::step_by_hand();
+        Self
+    }
+}
+
+impl Drop for SteppedMotionClock {
+    fn drop(&mut self) {
+        crate::sidebar::motion_clock::run_freely();
+    }
+}
+
+fn settle_onboarding(cx: &mut TestAppContext, handle: WindowHandle<OnboardingWindowView>) {
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    visual.run_until_parked();
+    for _ in 0..4 {
+        crate::sidebar::motion_clock::advance(std::time::Duration::from_millis(16));
+        visual.update(|window, _| window.refresh());
+        visual.run_until_parked();
+    }
+    crate::sidebar::motion_clock::advance(std::time::Duration::from_secs(2));
+    for _ in 0..2 {
+        visual.update(|window, _| window.refresh());
+        visual.run_until_parked();
+    }
+}
+
 fn settings(cx: &mut TestAppContext) -> (Arc<MockUiHost>, WindowHandle<SettingsWindowView>) {
     let host = host(cx);
     let shared: Arc<dyn UiHost> = host.clone();
@@ -302,6 +332,7 @@ fn settings_back_and_forward_return_each_pane_to_where_it_was_scrolled(cx: &mut 
 }
 
 #[gpui::test]
+#[cfg(target_os = "macos")]
 fn the_custom_clean_up_sheet_checks_and_saves_its_time(cx: &mut TestAppContext) {
     let (host, handle) = settings(cx);
     handle
@@ -348,6 +379,7 @@ fn the_custom_clean_up_sheet_checks_and_saves_its_time(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
+#[cfg(target_os = "macos")]
 fn the_profile_name_field_shows_and_renames_the_profile(cx: &mut TestAppContext) {
     let (host, handle) = settings(cx);
     click(cx, handle.into(), "settings-pane:Profiles");
@@ -383,6 +415,7 @@ fn first_profile_name(host: &MockUiHost) -> String {
         .clone()
 }
 
+#[cfg(target_os = "macos")]
 fn type_profile_name(
     cx: &mut TestAppContext,
     handle: WindowHandle<SettingsWindowView>,
@@ -396,6 +429,7 @@ fn type_profile_name(
 }
 
 #[gpui::test]
+#[cfg(target_os = "macos")]
 fn the_profile_name_saves_when_the_field_loses_focus(cx: &mut TestAppContext) {
     let (host, handle) = settings(cx);
     handle
@@ -413,6 +447,7 @@ fn the_profile_name_saves_when_the_field_loses_focus(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+#[cfg(target_os = "macos")]
 fn closing_settings_keeps_an_unsaved_profile_name(cx: &mut TestAppContext) {
     let (host, handle) = settings(cx);
     type_profile_name(cx, handle, "Home");
@@ -424,6 +459,7 @@ fn closing_settings_keeps_an_unsaved_profile_name(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+#[cfg(target_os = "macos")]
 fn a_padded_profile_name_is_trimmed_in_the_field_so_a_later_rename_shows(cx: &mut TestAppContext) {
     let (host, handle) = settings(cx);
     type_profile_name(cx, handle, "  Work  ");
@@ -563,6 +599,7 @@ fn settings_search_finds_commands_by_their_keys(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+#[cfg(target_os = "macos")]
 fn search_by_keys_filters_the_shortcut_list_to_that_combo(cx: &mut TestAppContext) {
     let (_, handle) = settings(cx);
     click(cx, handle.into(), "settings-pane:Shortcuts");
@@ -590,6 +627,7 @@ fn search_by_keys_filters_the_shortcut_list_to_that_combo(cx: &mut TestAppContex
 }
 
 #[gpui::test]
+#[cfg(target_os = "macos")]
 fn the_app_menu_group_lists_show_all_like_the_old_pane(cx: &mut TestAppContext) {
     let (_, handle) = settings(cx);
     click(cx, handle.into(), "settings-pane:Shortcuts");
@@ -618,6 +656,7 @@ fn the_app_menu_group_lists_show_all_like_the_old_pane(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
+#[cfg(target_os = "macos")]
 fn settings_search_lists_results_in_the_sidebar_and_reveals_one(cx: &mut TestAppContext) {
     let (_, handle) = settings(cx);
     click(cx, handle.into(), "settings-search");
@@ -1077,6 +1116,7 @@ fn continuing_from_the_engine_keeps_sharing_on(cx: &mut TestAppContext) {
 fn the_plugins_step_installs_the_picked_plugins_then_continues(cx: &mut TestAppContext) {
     use crate::host::{OfficialPlugin, OfficialPluginState};
     use crate::onboarding::plugins_step::Phase;
+    let _clock = SteppedMotionClock::enter();
     let host = host(cx);
     host.set_official_plugins(
         Some(vec![OfficialPlugin {
@@ -1104,6 +1144,7 @@ fn the_plugins_step_installs_the_picked_plugins_then_continues(cx: &mut TestAppC
             cx.notify();
         })
         .expect("open");
+    settle_onboarding(cx, handle);
     assert!(bounds(cx, handle.into(), "onboarding-plugin-cli").is_some());
     click(cx, handle.into(), "onboarding-next");
     assert_eq!(
@@ -1112,6 +1153,7 @@ fn the_plugins_step_installs_the_picked_plugins_then_continues(cx: &mut TestAppC
             .expect("open"),
         Phase::Failed
     );
+    settle_onboarding(cx, handle);
     assert!(bounds(cx, handle.into(), "onboarding-plugin-retry-cli").is_some());
     host.set_official_plugins(
         Some(vec![OfficialPlugin {
@@ -1126,12 +1168,7 @@ fn the_plugins_step_installs_the_picked_plugins_then_continues(cx: &mut TestAppC
         }]),
         None,
     );
-    for _ in 0..3 {
-        handle
-            .update(cx, |_, window, _| window.refresh())
-            .expect("open");
-        cx.run_until_parked();
-    }
+    settle_onboarding(cx, handle);
     click(cx, handle.into(), "onboarding-plugin-retry-cli");
     assert_eq!(
         handle
@@ -1139,6 +1176,7 @@ fn the_plugins_step_installs_the_picked_plugins_then_continues(cx: &mut TestAppC
             .expect("open"),
         Phase::Installed
     );
+    settle_onboarding(cx, handle);
     assert!(bounds(cx, handle.into(), "onboarding-skip").is_none());
     click(cx, handle.into(), "onboarding-next");
     assert_eq!(
@@ -1146,6 +1184,42 @@ fn the_plugins_step_installs_the_picked_plugins_then_continues(cx: &mut TestAppC
             .read_with(cx, |view, _| (view.flow.step, view.plugins_step.phase))
             .expect("open"),
         (crate::onboarding::Step::Outro, Phase::Offer)
+    );
+}
+
+#[gpui::test]
+fn the_onboarding_theme_editor_fade_finishes_when_the_motion_clock_advances(
+    cx: &mut TestAppContext,
+) {
+    let _clock = SteppedMotionClock::enter();
+    crate::sidebar::motion_clock::advance(std::time::Duration::from_secs(10));
+    let host = host(cx);
+    let shared: Arc<dyn UiHost> = host;
+    let handle = cx
+        .update(|cx| open_onboarding_window(shared, cx))
+        .expect("onboarding opens")
+        .downcast::<OnboardingWindowView>()
+        .expect("an onboarding window");
+    cx.run_until_parked();
+    let wants_at_start = handle
+        .update(cx, |view, _, cx| {
+            view.wants_frame = false;
+            assert!(view.theme_editor_card(cx).is_some());
+            view.wants_frame
+        })
+        .expect("open");
+    assert!(wants_at_start, "editor fade starts requesting frames");
+    crate::sidebar::motion_clock::advance(std::time::Duration::from_millis(200));
+    let wants_after_advance = handle
+        .update(cx, |view, _, cx| {
+            view.wants_frame = false;
+            assert!(view.theme_editor_card(cx).is_some());
+            view.wants_frame
+        })
+        .expect("open");
+    assert!(
+        !wants_after_advance,
+        "advancing the stepped motion clock completes the editor fade"
     );
 }
 

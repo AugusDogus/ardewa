@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
-use ardia_state::TabId;
 use ardia_state::model::TileFolder;
+use ardia_state::{ProfileId, TabId};
 
 use crate::primitives::a11y::Accessible;
 use crate::scale::px;
@@ -21,7 +21,7 @@ use ardia_state::unread::tab_unread;
 use crate::msg::{MenuTarget, Msg};
 use crate::primitives::controls::shadow;
 use crate::primitives::favicon::{Favicon, render_favicon};
-use crate::primitives::glass::{GlassState, PINNED_GRID_GLASS_GROUP, grouped_control_glass};
+use crate::primitives::glass::{GlassState, grouped_control_glass, pinned_grid_glass_group};
 use crate::primitives::icons::{Icon, icon};
 use crate::primitives::theme_bridge::hsla;
 use crate::primitives::unread::tile_unread;
@@ -294,6 +294,7 @@ pub(crate) fn refresh_shown(tab: &Tab, shown: bool) -> Option<Msg> {
 
 fn tile(
     c: &Chrome,
+    glass_group: u64,
     tab: &Arc<Tab>,
     width: f32,
     drops: &DropContext,
@@ -393,6 +394,7 @@ fn tile(
             }
         }
     };
+    let glyph = crate::media::tab_badges::with_badges(c, tab, c.look.icon_points(16.), glyph);
     let hover = if quiet {
         tokens.quiet_wash
     } else {
@@ -447,6 +449,7 @@ fn tile(
     let close_id = tab.id.clone();
     let drop_ctx = drops.clone();
     let double_click = refresh_shown(tab, active);
+    let defer_pick = c.layout.peek.is_some() && folder_press.is_none();
     let row = div()
         .id(row_id("tile", tab.id.as_str()))
         .a11y_button(crate::sidebar::tab_row::shown_title(c, tab))
@@ -475,7 +478,7 @@ fn tile(
                 } else {
                     GlassState::Rest
                 },
-                PINNED_GRID_GLASS_GROUP,
+                glass_group,
             ))
         })
         .when_some(
@@ -565,11 +568,15 @@ fn tile(
                 return;
             }
             hover_card::dismiss(&pick_key, window, cx);
+            let deferred = defer_pick && crate::sidebar::tab_row::plain_press(event);
             crate::press_telemetry::note_press_started(
                 pick_id.as_str(),
-                event.click_count < 2 && !event.modifiers.modified() && !active,
+                !deferred && event.click_count < 2 && !event.modifiers.modified() && !active,
                 window.is_window_active(),
             );
+            if deferred {
+                return;
+            }
             if event.click_count == 2 {
                 crate::press_telemetry::note_tile_double_click(match &double_click {
                     Some(Msg::Store(_)) => crate::press_telemetry::TileDoubleClick::Return,
@@ -590,6 +597,9 @@ fn tile(
                 window,
                 cx,
             );
+        })
+        .when(defer_pick, |tile| {
+            tile.on_click(crate::sidebar::tab_row::pick_on_click(c, tab))
         })
         .on_mouse_down(MouseButton::Right, move |event, window, cx| {
             cx.stop_propagation();
@@ -656,7 +666,13 @@ fn gap_tile(width: f32) -> AnyElement {
         .into_any_element()
 }
 
-fn folder_tile(c: &Chrome, folder: &TileFolder, members: &[Arc<Tab>], width: f32) -> AnyElement {
+fn folder_tile(
+    c: &Chrome,
+    glass_group: u64,
+    folder: &TileFolder,
+    members: &[Arc<Tab>],
+    width: f32,
+) -> AnyElement {
     let p = *c.p;
     let drag_source = members.first().map(|lead| {
         let mut ghost = Ghost::new(c, lead, DragKind::Tile, drag::row_ghost_width(c), width);
@@ -711,7 +727,7 @@ fn folder_tile(c: &Chrome, folder: &TileFolder, members: &[Arc<Tab>], width: f32
                 } else {
                     GlassState::Rest
                 },
-                PINNED_GRID_GLASS_GROUP,
+                glass_group,
             ))
         })
         .when(!glass, |this| {
@@ -779,15 +795,22 @@ fn folder_tile(c: &Chrome, folder: &TileFolder, members: &[Arc<Tab>], width: f32
         .into_any_element()
 }
 
-fn cell_element(c: &Chrome, cell: &TileCell, width: f32, drops: &DropContext) -> AnyElement {
+fn cell_element(
+    c: &Chrome,
+    glass_group: u64,
+    cell: &TileCell,
+    width: f32,
+    drops: &DropContext,
+) -> AnyElement {
     match cell {
-        TileCell::Tab(tab) => tile(c, tab, width, drops, None, None),
+        TileCell::Tab(tab) => tile(c, glass_group, tab, width, drops, None, None),
         TileCell::Folder { folder, members } => match folders::shown_folder_tab(c, members) {
             Some(tab) => div()
                 .relative()
                 .flex_none()
                 .child(tile(
                     c,
+                    glass_group,
                     &tab,
                     width,
                     drops,
@@ -796,7 +819,7 @@ fn cell_element(c: &Chrome, cell: &TileCell, width: f32, drops: &DropContext) ->
                 ))
                 .child(folders::folder_badge(c))
                 .into_any_element(),
-            None => folder_tile(c, folder, members, width),
+            None => folder_tile(c, glass_group, folder, members, width),
         },
     }
 }
@@ -909,7 +932,14 @@ fn folderable(c: &Chrome) -> std::rc::Rc<std::collections::HashSet<TabId>> {
     ids
 }
 
-pub fn pinned_grid(c: &Chrome, tiles: &[Arc<Tab>], inner_width: f32, floor: f32) -> AnyElement {
+pub fn pinned_grid(
+    c: &Chrome,
+    profile: &ProfileId,
+    tiles: &[Arc<Tab>],
+    inner_width: f32,
+    floor: f32,
+) -> AnyElement {
+    let glass_group = pinned_grid_glass_group(profile.as_str());
     let balanced = c.state.settings.balanced_top_apps;
     let dragging = drag::snapshot(c);
     let dragged_tile = dragging
@@ -987,7 +1017,7 @@ pub fn pinned_grid(c: &Chrome, tiles: &[Arc<Tab>], inner_width: f32, floor: f32)
     let mut children: Vec<AnyElement> = cells
         .iter()
         .map(|cell| {
-            let element = cell_element(c, cell, width, &drops);
+            let element = cell_element(c, glass_group, cell, width, &drops);
             let ring = cell_head(cell).and_then(|head| {
                 rings
                     .iter()

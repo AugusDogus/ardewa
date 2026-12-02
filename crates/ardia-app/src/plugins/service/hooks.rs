@@ -770,6 +770,7 @@ impl PluginService {
             )));
         }
         let me = self.me.clone();
+        let ticket = crate::request_ticket::current();
         let (plugin, tool) = (plugin.to_owned(), tool.to_owned());
         self.when_ready(
             &plugin.clone(),
@@ -790,15 +791,19 @@ impl PluginService {
                 let mut body = Map::new();
                 body.insert("tool".into(), Value::String(tool));
                 body.insert("input".into(), input);
-                service.call_plugin_from(
-                    &plugin,
-                    body,
-                    caller,
-                    asking,
-                    Some(run),
-                    timeout,
-                    Box::new(move |outcome| done(outcome.map_err(|message| ("failed", message)))),
-                );
+                crate::request_ticket::under(ticket, || {
+                    service.call_plugin_from(
+                        &plugin,
+                        body,
+                        caller,
+                        asking,
+                        Some(run),
+                        timeout,
+                        Box::new(move |outcome| {
+                            done(outcome.map_err(|message| ("failed", message)))
+                        }),
+                    );
+                });
             }),
         );
     }
@@ -918,5 +923,5 @@ impl PluginService {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests;

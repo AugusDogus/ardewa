@@ -26,7 +26,7 @@ fn open_without_following(path: &str) -> Option<std::fs::File> {
 fn trash_the_downloaded_file(
     store: &ardia_state::BrowserStore,
     request: &TrashRequest,
-    move_to_trash: fn(&str) -> bool,
+    move_to_trash: crate::native_ui::MoveToTrash,
 ) -> bool {
     let state = store.snapshot();
     let current = state.downloads.get(request.download.id.as_str());
@@ -34,10 +34,7 @@ fn trash_the_downloaded_file(
         return trash_by_path(request, current, move_to_trash);
     };
     let opened = open_without_following(request.path());
-    let on_disk = opened
-        .as_ref()
-        .and_then(|file| file.metadata().ok())
-        .map(|found| FileIdentity::from_metadata(&found));
+    let on_disk = opened.as_ref().and_then(FileIdentity::of_file);
     let still_there = || {
         FileIdentity::without_following(request.path())
             .is_some_and(|entry| entry.same_file(&downloaded))
@@ -46,10 +43,38 @@ fn trash_the_downloaded_file(
         ardia_telemetry::counts::count("download_trash_skipped_changed");
         return false;
     }
-    let moved = move_to_trash(request.path());
+    let trashed = move_to_trash(request.path());
     drop(opened);
-    moved
+    let crate::native_ui::Trashed::Moved { landed } = trashed else {
+        return false;
+    };
+    let Some((landed, seen)) = landed.and_then(|landed| {
+        let seen = FileIdentity::without_following(&landed)?;
+        Some((landed, seen))
+    }) else {
+        ardia_telemetry::counts::count(TRASH_LANDING_UNKNOWN);
+        return true;
+    };
+    if seen.same_file(&downloaded) {
+        return true;
+    }
+    ardia_telemetry::counts::count(TRASH_SWAP_SEEN);
+    if put_back(&landed, seen, request.path()) {
+        log::warn!(
+            "another file took the download's place as it moved to the Trash, so it was put back"
+        );
+    } else {
+        ardia_telemetry::counts::count(TRASH_PUT_BACK_FAILED);
+        log::warn!(
+            "another file took the download's place as it moved to the Trash and couldn't be put back"
+        );
+    }
+    false
 }
+
+pub const TRASH_SWAP_SEEN: &str = "download_trash_swap_seen";
+pub const TRASH_PUT_BACK_FAILED: &str = "download_trash_put_back_failed";
+pub const TRASH_LANDING_UNKNOWN: &str = "download_trash_landing_unknown";
 
 fn downloaded_file(shown: Option<&Download>, download: &Download) -> Option<FileIdentity> {
     if download.state != DownloadState::Finished {
@@ -62,10 +87,96 @@ fn downloaded_file(shown: Option<&Download>, download: &Download) -> Option<File
     }
 }
 
+pub(crate) fn put_back(landed: &str, seen: FileIdentity, to: &str) -> bool {
+    let Some(folder) = std::path::Path::new(landed).parent() else {
+        return false;
+    };
+    let mut tag = uuid::Uuid::new_v4().simple().to_string();
+    tag.truncate(12);
+    let held = folder
+        .join(format!("Ardia put back {tag}"))
+        .to_string_lossy()
+        .into_owned();
+    if !exclusive_rename_path(landed, &held) {
+        return false;
+    }
+    let still_seen =
+        FileIdentity::without_following(&held).is_some_and(|entry| entry.same_file(&seen));
+    if still_seen && exclusive_rename_path(&held, to) {
+        return true;
+    }
+    if !exclusive_rename_path(&held, landed) {
+        log::warn!(
+            "an item Ardia tried to put back stays in the Trash as \"Ardia put back {tag}\", because its old name there was taken"
+        );
+    }
+    false
+}
+
+#[cfg(unix)]
+fn exclusive_rename_path(from: &str, to: &str) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let c_path =
+        |path: &str| std::ffi::CString::new(std::path::Path::new(path).as_os_str().as_bytes());
+    let (Ok(c_from), Ok(c_to)) = (c_path(from), c_path(to)) else {
+        return false;
+    };
+    exclusive_rename(&c_from, &c_to)
+}
+
+#[cfg(windows)]
+fn exclusive_rename_path(from: &str, to: &str) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
+    }
+    if from.contains('\0') || to.contains('\0') {
+        return false;
+    }
+    let encode = |path: &str| -> Vec<u16> {
+        std::ffi::OsStr::new(path)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    };
+    let from = encode(from);
+    let to = encode(to);
+    unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) != 0 }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn exclusive_rename_path(_: &str, _: &str) -> bool {
+    false
+}
+
+#[cfg(target_os = "macos")]
+fn exclusive_rename(from: &std::ffi::CStr, to: &std::ffi::CStr) -> bool {
+    unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) == 0 }
+}
+
+#[cfg(target_os = "linux")]
+fn exclusive_rename(from: &std::ffi::CStr, to: &std::ffi::CStr) -> bool {
+    unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        ) == 0
+    }
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+fn exclusive_rename(_: &std::ffi::CStr, _: &std::ffi::CStr) -> bool {
+    false
+}
+
 fn trash_by_path(
     request: &TrashRequest,
     current: Option<&ardia_state::downloads::Download>,
-    move_to_trash: fn(&str) -> bool,
+    move_to_trash: crate::native_ui::MoveToTrash,
 ) -> bool {
     let regular = std::fs::symlink_metadata(request.path()).is_ok_and(|entry| entry.is_file());
     if !request.still_names(current) || !regular {
@@ -73,7 +184,7 @@ fn trash_by_path(
         return false;
     }
     ardia_telemetry::counts::count("download_trash_unrecorded_by_path");
-    move_to_trash(request.path())
+    move_to_trash(request.path()).moved()
 }
 
 const ARCHIVE_ENDINGS: [&str; 13] = [
@@ -398,7 +509,7 @@ impl AppCoordinator {
     pub(crate) fn trash_download_with(
         &self,
         request: TrashRequest,
-        move_to_trash: fn(&str) -> bool,
+        move_to_trash: crate::native_ui::MoveToTrash,
     ) -> oneshot::Receiver<bool> {
         let (answer, reply) = oneshot::channel();
         let store = Arc::clone(self.store());
@@ -586,6 +697,21 @@ impl AppCoordinator {
         reply
     }
 
+    pub fn hold_confirmations(&self) {
+        self.bridge.lock().confirm_hold.get_or_insert_with(Vec::new);
+    }
+
+    pub fn held_confirmations(&self) -> usize {
+        self.bridge.lock().confirm_hold.as_ref().map_or(0, Vec::len)
+    }
+
+    pub fn answer_held_confirmations(&self, yes: bool) {
+        let held = self.bridge.lock().confirm_hold.take().unwrap_or_default();
+        for answer in held {
+            let _ = answer.send(yes);
+        }
+    }
+
     pub fn ask_in_window(
         &self,
         window: &WindowId,
@@ -614,6 +740,16 @@ impl AppCoordinator {
             return reply;
         }
         let (answer, reply) = oneshot::channel();
+        let answer = {
+            let mut bridge = self.bridge.lock();
+            match bridge.confirm_hold.as_mut() {
+                Some(held) => {
+                    held.push(answer);
+                    return reply;
+                }
+                None => answer,
+            }
+        };
         #[cfg(target_os = "macos")]
         {
             use ardia_engine::macos::dialogs::Alert;
@@ -672,6 +808,35 @@ impl AppCoordinator {
         let carries_settled =
             holds_carries.then(|| crate::webkit::site_data::begin_site_data_clear(&carry_profile));
         let data_dir = self.config().data_dir.clone();
+        struct BrowsingClearGuard {
+            data_dir: Option<std::path::PathBuf>,
+            profile: Option<String>,
+            site_data: bool,
+            history: bool,
+        }
+        impl BrowsingClearGuard {
+            fn finish(&mut self, site_data: bool, history: bool) {
+                if let Some(profile) = self.profile.take() {
+                    crate::webkit::site_data::end_site_data_clear(
+                        self.data_dir.as_deref(),
+                        &profile,
+                        site_data,
+                        history,
+                    );
+                }
+            }
+        }
+        impl Drop for BrowsingClearGuard {
+            fn drop(&mut self) {
+                self.finish(self.site_data, self.history);
+            }
+        }
+        let mut clear_guard = holds_carries.then(|| BrowsingClearGuard {
+            data_dir: data_dir.clone(),
+            profile: Some(carry_profile.clone()),
+            site_data: false,
+            history: false,
+        });
         let since = request.since.map(|ms| ms as f64);
         let me = self.weak();
         let consent = crate::counted::token();
@@ -713,13 +878,8 @@ impl AppCoordinator {
             }
             if let Some(cleared) = cleared {
                 let ok = cleared.await;
-                if holds_carries {
-                    crate::webkit::site_data::end_site_data_clear(
-                        data_dir.as_deref(),
-                        &carry_profile,
-                        request.site_data,
-                        request.history,
-                    );
+                if let Some(guard) = clear_guard.as_mut() {
+                    guard.finish(request.site_data, request.history);
                 }
                 ardia_telemetry::counts::add_for(
                     consent.as_ref(),
@@ -735,13 +895,8 @@ impl AppCoordinator {
                     let _ = answer.send(false);
                     return;
                 }
-            } else if holds_carries {
-                crate::webkit::site_data::end_site_data_clear(
-                    data_dir.as_deref(),
-                    &carry_profile,
-                    request.site_data,
-                    request.history,
-                );
+            } else if let Some(guard) = clear_guard.as_mut() {
+                guard.finish(request.site_data, request.history);
             }
             if request.history
                 && let Some(me) = me.upgrade()

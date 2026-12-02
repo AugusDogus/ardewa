@@ -53,6 +53,7 @@ pub struct ChangeSet {
     pub windows: Vec<WindowId>,
     pub profiles: Vec<ProfileId>,
     pub groups: Vec<GroupId>,
+    pub closed_cast_dialogs: Vec<i32>,
     pub splits: Vec<SplitId>,
     pub cosmetic_only: bool,
     pub in_memory: bool,
@@ -68,6 +69,7 @@ impl Default for ChangeSet {
             windows: Vec::new(),
             profiles: Vec::new(),
             groups: Vec::new(),
+            closed_cast_dialogs: Vec::new(),
             splits: Vec::new(),
             cosmetic_only: true,
             in_memory: false,
@@ -75,6 +77,44 @@ impl Default for ChangeSet {
             progress_only: false,
         }
     }
+}
+
+pub(crate) fn settle_cast_popovers<'a>(
+    before: &BrowserState,
+    after: &mut BrowserState,
+    windows: impl IntoIterator<Item = &'a WindowId>,
+    dismissed: &mut Vec<i32>,
+) -> bool {
+    let mut changed = false;
+    for window in windows {
+        let cast = after
+            .windows
+            .get(window)
+            .and_then(|w| match &w.chrome.popover {
+                Some(Popover::Cast(tab, id)) => Some((tab, *id)),
+                _ => None,
+            });
+        let shown = cast
+            .filter(|(tab, _)| after.tab_is_active_or_peek(window.as_str(), tab))
+            .map(|(_, id)| id);
+        if let Some(Popover::Cast(_, previous)) = before
+            .windows
+            .get(window)
+            .and_then(|w| w.chrome.popover.as_ref())
+            && shown != Some(*previous)
+        {
+            push_unique(dismissed, previous);
+        }
+        if let Some((_, id)) = cast
+            && shown.is_none()
+            && let Some(w) = Arc::make_mut(&mut after.windows).get_mut(window)
+        {
+            Arc::make_mut(w).chrome.popover = None;
+            push_unique(dismissed, &id);
+            changed = true;
+        }
+    }
+    changed
 }
 
 pub(super) fn push_unique<T: PartialEq + Clone>(list: &mut Vec<T>, id: &T) {

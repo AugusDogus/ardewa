@@ -171,3 +171,60 @@ fn a_hold_that_is_overtaken_never_cancels_the_next_rows_hover(cx: &mut TestAppCo
         "the earlier hold's timer doesn't clear the hover of the row the pointer went on to"
     );
 }
+
+#[gpui::test]
+fn a_calendar_preview_stays_reachable_across_the_top_of_the_next_tile(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    let calendar = browser.new_tab(cx, "https://calendar.google.com/");
+    let neighbour = browser.new_tab(cx, "https://example.org/");
+    browser.host.stage(|staged| {
+        staged.live = Some(std::sync::Arc::new(ardia_state::live::LiveState::default()));
+        staged.calendar = Some(std::sync::Arc::new(crate::live::CalendarView {
+            access: crate::live::CalendarAccess::FullAccess,
+            ..Default::default()
+        }));
+    });
+    for tab in [&calendar, &neighbour] {
+        browser.act(
+            cx,
+            ardia_state::Action::SetPin {
+                tab: tab.clone(),
+                pin: Some(ardia_state::model::TabPin::TILE),
+            },
+        );
+    }
+    browser.settle_rows(cx);
+    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    let tile = |id: &ardia_state::TabId| -> &'static str {
+        Box::leak(format!("tile:{id}").into_boxed_str())
+    };
+    let origin = visual.debug_bounds(tile(&calendar)).unwrap();
+    let adjacent = visual.debug_bounds(tile(&neighbour)).unwrap();
+    let enter = point(origin.right() - px(6.), origin.origin.y + px(2.));
+    visual.simulate_mouse_move(enter, None, Modifiers::none());
+    visual.run_until_parked();
+    visual.simulate_mouse_move(enter + point(px(1.), px(0.)), None, Modifiers::none());
+    visual.run_until_parked();
+    visual.executor().advance_clock(Duration::from_millis(900));
+    visual.run_until_parked();
+    let preview = visual
+        .debug_bounds("tab-hover-card")
+        .expect("calendar preview");
+    assert!(preview.origin.x > adjacent.right());
+    let crossing = point(adjacent.origin.x + px(2.), origin.origin.y + px(1.));
+    visual.simulate_mouse_move(crossing, None, Modifiers::none());
+    visual.run_until_parked();
+    assert_eq!(shown_tab(browser.window.as_str()), Some(calendar.clone()));
+    visual.executor().advance_clock(Duration::from_millis(245));
+    visual.run_until_parked();
+    assert_eq!(
+        shown_tab(browser.window.as_str()),
+        Some(calendar.clone()),
+        "the preview remains available during the 245 ms crossing"
+    );
+    visual.simulate_mouse_move(preview.center(), None, Modifiers::none());
+    visual.run_until_parked();
+    visual.executor().advance_clock(Duration::from_millis(250));
+    visual.run_until_parked();
+    assert_eq!(shown_tab(browser.window.as_str()), Some(calendar));
+}

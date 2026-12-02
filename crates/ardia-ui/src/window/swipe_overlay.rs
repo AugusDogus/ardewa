@@ -594,11 +594,11 @@ impl SwipeOverlay {
         let w = self.w.value(now);
         let h = self.h.value(now);
         let top = self.top.value(now) + self.nudge;
-        let corner = self.corner.value(now);
         let confirm = self.confirm.value(now);
         let list = self.list.value(now);
         let fade = self.fade.value(now).clamp(0.0, 1.0);
         let scale = self.scale.value(now).max(0.0);
+        let corner = px(self.corner.value(now) * scale);
         let left = if back { self.x } else { pane.w - self.x - w };
         let (sw, sh) = (w * scale, h * scale);
         let icon_opacity = (0.5 + 0.5 * confirm) * (1.0 - list);
@@ -611,7 +611,7 @@ impl SwipeOverlay {
             .w(px(sw))
             .h(px(sh))
             .opacity(fade)
-            .rounded(px(corner * scale))
+            .rounded(corner)
             .bg(p.popover_fill)
             .shadow(vec![BoxShadow {
                 color: colors.shadow,
@@ -626,6 +626,7 @@ impl SwipeOverlay {
                     div()
                         .absolute()
                         .inset_0()
+                        .rounded(corner)
                         .bg(colors.confirmed_wash)
                         .opacity(confirm),
                 )
@@ -656,7 +657,7 @@ impl SwipeOverlay {
                 div()
                     .absolute()
                     .inset_0()
-                    .rounded(px(corner * scale))
+                    .rounded(corner)
                     .border(px(1.0))
                     .border_color(colors.rim),
             );

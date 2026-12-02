@@ -521,8 +521,26 @@ mod tests {
         assert_eq!(parsed(json!({"type": {}})).0, None);
     }
 
+    struct ActiveLookGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Drop for ActiveLookGuard {
+        fn drop(&mut self) {
+            set_active_look(None);
+        }
+    }
+
+    fn isolated_active_look() -> ActiveLookGuard {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let lock = LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        set_active_look(None);
+        ActiveLookGuard { _lock: lock }
+    }
+
     #[test]
     fn radii_keep_their_defaults_until_a_theme_sets_them() {
+        let _guard = isolated_active_look();
         use crate::tokens::radius;
         assert_eq!(
             [
@@ -546,6 +564,7 @@ mod tests {
 
     #[test]
     fn the_default_type_scale_is_the_old_apps_and_a_theme_scales_it() {
+        let _guard = isolated_active_look();
         let old = [9.0, 10.0, 11.0, 12.0, 13.0, 15.0, 17.0];
         let old_lines = [11.0, 13.0, 14.0, 15.0, 16.0, 20.0, 22.0];
         for (index, (_, size)) in TYPE_SIZES.iter().enumerate() {

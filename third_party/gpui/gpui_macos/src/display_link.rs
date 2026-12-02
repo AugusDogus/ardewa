@@ -407,11 +407,94 @@ impl MetalFrames {
         }
     }
 
+    pub fn supports_gesture_present(&self) -> bool {
+        self.gesture.is_some()
+    }
+
     /// Whether gesture mode is on for this window.
     pub fn is_in_gesture_mode(&self) -> bool {
         self.gesture
             .as_ref()
             .is_some_and(|gesture| gesture.presenter.borrow().is_active())
+    }
+
+    pub fn note_material_motion(&self) {
+        if let Some(gesture) = &self.gesture {
+            gesture
+                .presenter
+                .borrow_mut()
+                .note_material_motion(host_time_seconds());
+        }
+    }
+
+    pub fn enter_material_motion_mode(
+        &self,
+        renderer: &mut crate::renderer::Renderer,
+        refresh_interval: f64,
+    ) -> bool {
+        let Some(gesture) = &self.gesture else {
+            return false;
+        };
+        if self.is_attached() && gesture.presenter.borrow().is_active() {
+            gesture.presenter.borrow_mut().abandon();
+        }
+        let transition = gesture
+            .presenter
+            .borrow_mut()
+            .enter_for_material_motion(host_time_seconds());
+        if transition == GestureTransition::Enter {
+            self.enter_gesture_mode(renderer, refresh_interval);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn mark_gesture_wanted(&self) {
+        if let Some(gesture) = &self.gesture {
+            gesture.wanted.set(true);
+        }
+    }
+
+    pub fn set_refresh_interval(&self, refresh_interval: f64) {
+        if let Some(gesture) = &self.gesture {
+            let interval = if refresh_interval.is_finite() && refresh_interval > 0.0 {
+                refresh_interval
+            } else {
+                FALLBACK_REFRESH_INTERVAL
+            };
+            gesture.refresh_interval.set(interval);
+        }
+    }
+
+    pub fn abandon_gesture_mode(&self) {
+        if let Some(gesture) = &self.gesture {
+            gesture.presenter.borrow_mut().abandon();
+            gesture.wanted.set(false);
+        }
+    }
+
+    pub fn gesture_frame_started(&self) -> Option<f64> {
+        let gesture = self.gesture.as_ref()?;
+        gesture
+            .presenter
+            .borrow()
+            .is_active()
+            .then(|| gesture.frame_started.get())
+    }
+
+    pub fn record_deferred_gesture_present(&self, started: f64) {
+        if let Some(gesture) = &self.gesture {
+            let committed = host_time_seconds();
+            gesture
+                .frame_committed
+                .borrow()
+                .store(committed.to_bits(), Ordering::Relaxed);
+            gesture
+                .presenter
+                .borrow_mut()
+                .presented(started.max(committed), committed);
+        }
     }
 
     /// Starts an event's dispatch, which [`Self::end_dispatch`] ends with
@@ -510,12 +593,11 @@ impl MetalFrames {
         }
     }
 
-    /// Ends a gesture draw that `used_drawable` or not.
-    pub fn end_gesture_frame(&self, used_drawable: bool) {
+    pub fn end_gesture_frame(&self, used_drawable: bool, deferred: bool) {
         let Some(gesture) = &self.gesture else {
             return;
         };
-        if used_drawable {
+        if used_drawable && !deferred {
             let committed = host_time_seconds();
             gesture
                 .frame_committed
@@ -1107,12 +1189,12 @@ mod tests {
         let mut renderer =
             crate::renderer::MetalRenderer::new(Default::default(), false, false).unwrap();
         frames.enter_gesture_mode(&mut renderer, 10.0);
-        frames.end_gesture_frame(false);
+        frames.end_gesture_frame(false, false);
         frames.wake();
         assert!(frames.gesture_frame_due());
         let gesture = frames.gesture.as_ref().unwrap();
         gesture.frame_started.set(host_time_seconds());
-        frames.end_gesture_frame(true);
+        frames.end_gesture_frame(true, false);
         assert!(
             !frames.gesture_frame_due(),
             "the frame counts from when it started drawing"

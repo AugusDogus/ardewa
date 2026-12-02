@@ -2239,3 +2239,134 @@ fn a_view_first_drawn_as_the_generation_wraps_is_never_taken_for_painted(cx: &mu
         .expect("read quads");
     assert_eq!(child_quads, 1, "a view never painted paints once it shows");
 }
+
+#[gpui::test]
+fn capture_scene_snapshot_does_not_corrupt_cached_view_paint_ranges(cx: &mut TestAppContext) {
+    struct SnapshotWrapper {
+        child: Entity<QuadChild>,
+        capture: bool,
+    }
+    impl Render for SnapshotWrapper {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let child = self.child.clone();
+            let capture = self.capture;
+            div()
+                .size_full()
+                .child(div().h(px(20.)).w(px(20.)).bg(rgb(0x111111)))
+                .child(div().h(px(20.)).w(px(20.)).bg(rgb(0x222222)))
+                .child(
+                    crate::canvas(
+                        move |bounds, window, cx| {
+                            let mut el = child
+                                .cached(StyleRefinement::default().w(px(100.)).h(px(40.)))
+                                .into_any_element();
+                            el.layout_as_root(crate::Size::from(bounds.size), window, cx);
+                            if capture {
+                                let (_, dropped_deferred) = window.prepaint_inert_for_snapshot(
+                                    Bounds::new(point(px(0.), px(0.)), bounds.size),
+                                    |window| el.prepaint_at(point(px(0.), px(0.)), window, cx),
+                                );
+                                assert!(!dropped_deferred);
+                            } else {
+                                el.prepaint_at(bounds.origin, window, cx);
+                            }
+                            el
+                        },
+                        move |bounds, mut el, window, cx| {
+                            if capture {
+                                let snap = window.capture_scene_snapshot(
+                                    Bounds::new(point(px(0.), px(0.)), bounds.size),
+                                    |window| el.paint(window, cx),
+                                );
+                                window.replay_scene_snapshot_translated(
+                                    &snap,
+                                    bounds.origin,
+                                    window.content_mask().bounds,
+                                );
+                            } else {
+                                el.paint(window, cx);
+                            }
+                        },
+                    )
+                    .w(px(100.))
+                    .h(px(40.)),
+                )
+        }
+    }
+
+    let child = cx.new(|_| QuadChild);
+    let window = cx.open_window(size(px(300.), px(300.)), {
+        let child = child.clone();
+        move |_, _| SnapshotWrapper {
+            child,
+            capture: false,
+        }
+    });
+    for capture in [false, true, false, false] {
+        cx.update_window(window.into(), |root, window, cx| {
+            root.downcast::<SnapshotWrapper>()
+                .expect("root")
+                .update(cx, |root, cx| {
+                    root.capture = capture;
+                    cx.notify();
+                });
+            window.draw(cx).clear(cx);
+        })
+        .expect("draw");
+        let count = window
+            .update(cx, |_, window, _| {
+                let color = crate::Background::from(rgb(0x5500aa));
+                window
+                    .rendered_frame
+                    .scene
+                    .quads
+                    .iter()
+                    .filter(|quad| quad.background == color)
+                    .count()
+            })
+            .expect("quads");
+        assert_eq!(count, 1);
+    }
+}
+
+#[crate::test]
+fn prepaint_inert_for_snapshot_reports_dropped_deferred_draws(cx: &mut TestAppContext) {
+    let saw_dropped = Rc::new(Cell::new(false));
+    struct DeferredWrapper {
+        saw_dropped: Rc<Cell<bool>>,
+    }
+    impl Render for DeferredWrapper {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let saw_dropped = self.saw_dropped.clone();
+            crate::canvas(
+                move |bounds, window, cx| {
+                    let mut el = div()
+                        .size_full()
+                        .child(crate::deferred(
+                            div().w(px(20.)).h(px(20.)).bg(rgb(0xaa0055)),
+                        ))
+                        .into_any_element();
+                    el.layout_as_root(crate::Size::from(bounds.size), window, cx);
+                    let (_, dropped) = window.prepaint_inert_for_snapshot(
+                        Bounds::new(point(px(0.), px(0.)), bounds.size),
+                        |window| el.prepaint_at(point(px(0.), px(0.)), window, cx),
+                    );
+                    saw_dropped.set(dropped);
+                    el
+                },
+                |_, _, _, _| {},
+            )
+            .w(px(100.))
+            .h(px(40.))
+        }
+    }
+    let window = cx.open_window(size(px(300.), px(300.)), {
+        let saw_dropped = saw_dropped.clone();
+        move |_, _| DeferredWrapper { saw_dropped }
+    });
+    cx.update_window(window.into(), |_, window, cx| {
+        window.draw(cx).clear(cx);
+    })
+    .expect("draw");
+    assert!(saw_dropped.get());
+}

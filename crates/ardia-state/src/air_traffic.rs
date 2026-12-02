@@ -535,11 +535,130 @@ fn wildcard_matches(pattern: &str, href: &str) -> bool {
         .any(|h| glob_matches(&glob, &format!("{h}{rest}")))
 }
 
+const MAX_LINK_UNWRAPS: usize = 3;
+
+fn is_google_host(host: &str) -> bool {
+    let bare = host.strip_prefix("www.").unwrap_or(host);
+    let Some(rest) = bare.strip_prefix("google.") else {
+        return false;
+    };
+    let mut parts = rest.split('.');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(a), None, None) => {
+            (2..=3).contains(&a.len()) && a.bytes().all(|b| b.is_ascii_lowercase())
+        }
+        (Some(a), Some(b), None) => {
+            (2..=3).contains(&a.len())
+                && a.bytes().all(|c| c.is_ascii_lowercase())
+                && b.len() == 2
+                && b.bytes().all(|c| c.is_ascii_lowercase())
+        }
+        _ => false,
+    }
+}
+
+fn wrapper_params(host: &str, path: &str) -> Option<&'static [&'static str]> {
+    if is_google_host(host) && path == "/url" {
+        return Some(&["q", "url"]);
+    }
+    if host == "slack-redir.net" && path == "/link" {
+        return Some(&["url"]);
+    }
+    if host.ends_with(".safelinks.protection.outlook.com") && (path.is_empty() || path == "/") {
+        return Some(&["url"]);
+    }
+    if matches!(
+        host,
+        "l.facebook.com" | "lm.facebook.com" | "l.messenger.com"
+    ) && path == "/l.php"
+    {
+        return Some(&["u"]);
+    }
+    if matches!(host, "l.instagram.com" | "l.threads.com") && (path.is_empty() || path == "/") {
+        return Some(&["u"]);
+    }
+    if matches!(host, "youtube.com" | "www.youtube.com" | "m.youtube.com") && path == "/redirect" {
+        return Some(&["q"]);
+    }
+    if host == "out.reddit.com" && path.starts_with('/') {
+        return Some(&["url"]);
+    }
+    if matches!(host, "linkedin.com" | "www.linkedin.com")
+        && matches!(path, "/redir/redirect" | "/redir/redirect/")
+    {
+        return Some(&["url"]);
+    }
+    if host == "steamcommunity.com" && matches!(path, "/linkfilter" | "/linkfilter/") {
+        return Some(&["url", "u"]);
+    }
+    if matches!(host, "away.vk.com" | "vk.com") && path == "/away.php" {
+        return Some(&["to"]);
+    }
+    if host == "t.umblr.com" && path == "/redirect" {
+        return Some(&["z"]);
+    }
+    None
+}
+
+fn unwrap_once(href: &str) -> Option<String> {
+    let url = web_address(href)?;
+    let host = url.host_str()?.to_lowercase();
+    let params = wrapper_params(&host, url.path())?;
+    for name in params {
+        for (key, value) in url.query_pairs() {
+            if key != *name {
+                continue;
+            }
+            let candidate = value.trim();
+            if web_address(candidate).is_some() {
+                return Some(candidate.to_owned());
+            }
+        }
+    }
+    None
+}
+
+pub fn link_destination(href: &str) -> String {
+    let mut current = href.to_owned();
+    for _ in 0..MAX_LINK_UNWRAPS {
+        let Some(next) = unwrap_once(&current) else {
+            break;
+        };
+        current = next;
+    }
+    current
+}
+
+fn decode_percent_all(text: &str) -> Option<String> {
+    if !text.contains('%') {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if let Some(byte) = hex_byte(bytes, at) {
+            out.push(byte);
+            at += 3;
+        } else {
+            out.push(bytes[at]);
+            at += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 impl LinkCondition {
-    pub fn matches(&self, href: &str) -> bool {
+    fn matches_one(&self, href: &str) -> bool {
         match self {
             LinkCondition::Any => true,
-            LinkCondition::Contains(text) => link_text(href).contains(&link_text(text)),
+            LinkCondition::Contains(text) => {
+                let needle = link_text(text);
+                let hay = link_text(href);
+                hay.contains(&needle)
+                    || decode_percent_all(&hay)
+                        .is_some_and(|decoded| decoded.to_lowercase().contains(&needle))
+            }
             LinkCondition::Equals(text) => {
                 web_address(href).is_some_and(|u| Some(page_of(&u)) == exact_address(text))
             }
@@ -552,6 +671,14 @@ impl LinkCondition {
             LinkCondition::Site(host) => parse_match_pattern(&format!("*://*.{host}/*"))
                 .is_ok_and(|spec| matches_url(&spec, href)),
         }
+    }
+
+    pub fn matches(&self, href: &str) -> bool {
+        if self.matches_one(href) {
+            return true;
+        }
+        let destination = link_destination(href);
+        destination != href && self.matches_one(&destination)
     }
 
     fn from_value(value: &Value) -> Option<LinkCondition> {
@@ -952,5 +1079,34 @@ mod tests {
         assert_eq!(config.rules[0].id.as_str(), "r99");
         assert!(config.remove("r99"));
         assert!(!config.remove("r99"));
+    }
+
+    #[test]
+    fn wrapped_links_and_percent_encoded_contains_match_destination_rules() {
+        let site = LinkCondition::Site("company.atlassian.net".into());
+        assert!(site.matches(
+            "https://slack-redir.net/link?url=https%3A%2F%2Fcompany.atlassian.net%2Fwiki%2Fspaces"
+        ));
+        assert!(site.matches(
+            "https://nam12.safelinks.protection.outlook.com/?url=https%3A%2F%2Fcompany.atlassian.net%2Fbrowse%2FENG-1&data=1"
+        ));
+        assert!(site.matches(
+            "https://www.google.com/url?q=https%3A%2F%2Fcompany.atlassian.net%2Fwiki&sa=D"
+        ));
+        assert!(!site.matches("https://www.google.com/url?q=javascript:alert(1)"));
+        let pattern = LinkCondition::Pattern("*atlassian*".into());
+        assert!(pattern.matches(
+            "https://slack-redir.net/link?url=https%3A%2F%2Fcompany.atlassian.net%2Fwiki"
+        ));
+        let contains = LinkCondition::Contains("company.atlassian.net/wiki".into());
+        assert!(contains.matches(
+            "https://id.atlassian.com/login/authorize?continue=https%3A%2F%2Fcompany.atlassian.net%2Fwiki%2Fspaces"
+        ));
+        assert!(contains.matches(
+            "https://slack-redir.net/link?url=https%3A%2F%2Fcompany.atlassian.net%2Fwiki%2Fspaces"
+        ));
+        assert!(contains.matches(
+            "https://id.atlassian.com/login/authorize?continue=https%3A%2F%2Fcompany.atlassian.net%2F%57iki%2Fspaces"
+        ));
     }
 }

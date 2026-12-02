@@ -30,7 +30,15 @@ impl AppCoordinator {
     }
 
     pub fn favicon_inker(&self, url: &str) -> Option<ardia_ui::primitives::favicon::FaviconInker> {
-        self.bridge.lock().icons.get(url)?.template.as_ref()?;
+        let bridge = self.bridge.lock();
+        let entry = bridge.icons.get(url)?;
+        if let Some(image) = &entry.dark_contrast {
+            return Some(ardia_ui::primitives::favicon::FaviconInker::DarkClassic(
+                Arc::clone(image),
+            ));
+        }
+        entry.template.as_ref()?;
+        drop(bridge);
         let me = self.weak();
         let url = url.to_owned();
         Some(ardia_ui::primitives::favicon::FaviconInker::new(

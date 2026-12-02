@@ -1,8 +1,8 @@
 #!/bin/bash
-# Prints the least loaded build Mac (mbp1, mbp2 or mini) on AC power with enough free disk,
+# Prints the least loaded build Mac (mbp1 or mini) on AC power with enough free disk,
 # and reserves it for 5 minutes so the next caller sees the load it is about to add.
 #   pick-host [min_free_gb]   default 30; prints the host name, falls back to this Mac
-#   PICK_HOSTS="mbp2 mini"    limits the candidates
+#   PICK_HOSTS="mini"         limits the candidates
 # Callers on this Mac take turns: each one probes, picks and reserves under one lock, so two started together
 # never pick the same host from the same counts.
 #   PICK_HOST_RESERVATIONS     the reservations file (default /tmp/ac-pick-host.reservations), for tests
@@ -32,7 +32,7 @@ is_self() {
 }
 best=""
 best_score=""
-for h in ${PICK_HOSTS:-mbp1 mbp2 mini}; do
+for h in ${PICK_HOSTS:-mbp1 mini}; do
   probe='uptime; df -g /System/Volumes/Data | tail -1; sysctl -n hw.ncpu; pmset -g batt | head -1'
   if is_self "$h"; then
     info=$(bash -c "$probe")
@@ -54,7 +54,7 @@ for h in ${PICK_HOSTS:-mbp1 mbp2 mini}; do
   fi
 done
 if [[ -z $best ]]; then
-  for h in ${PICK_HOSTS:-mbp1 mbp2 mini}; do is_self "$h" && best=$h; done
+  for h in ${PICK_HOSTS:-mbp1 mini}; do is_self "$h" && best=$h; done
   best=${best:-localhost}
 fi
 echo "$best $now" >> "$resv"

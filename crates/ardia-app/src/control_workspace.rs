@@ -492,27 +492,22 @@ impl crate::coordinator::AppCoordinator {
             };
             if !warm {
                 let weak = me.weak();
-                let carried = crate::counted::carried();
-                let spawned = std::thread::Builder::new()
-                    .name("ardia-usage-sample".into())
-                    .spawn(move || {
-                        let _counting = carried.enter();
-                        std::thread::sleep(FIRST_SAMPLE);
-                        match weak.upgrade() {
-                            Some(me) => me.post(move |me| {
-                                LAST_USAGE_READ.store(
-                                    ardia_state::store::now_ms(),
-                                    std::sync::atomic::Ordering::Release,
-                                );
-                                me.sample_usage(ask, true, done)
-                            }),
-                            None => {
-                                done(Err(ControlError::new("failed", "Ardia is shutting down.")))
-                            }
-                        }
-                    });
-                if spawned.is_err() {
-                    log::debug!("the usage sampler couldn't start a thread");
+                let started = crate::counted::schedule_under(
+                    "usage-sample",
+                    FIRST_SAMPLE,
+                    move || match weak.upgrade() {
+                        Some(me) => me.post(move |me| {
+                            LAST_USAGE_READ.store(
+                                ardia_state::store::now_ms(),
+                                std::sync::atomic::Ordering::Release,
+                            );
+                            me.sample_usage(ask, true, done)
+                        }),
+                        None => done(Err(ControlError::new("failed", "Ardia is shutting down."))),
+                    },
+                );
+                if !started {
+                    log::debug!("the usage sampler couldn't schedule a timer");
                 }
                 return;
             }

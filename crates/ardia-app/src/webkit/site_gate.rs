@@ -4,12 +4,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use ardia_state::TabId;
 use parking_lot::Mutex;
 
 pub const GATE_DEADLINE: Duration = Duration::from_millis(600);
 pub const CARRY_DEADLINE: Duration = Duration::from_millis(450);
 
-pub type GateHook = Arc<dyn Fn(String, String, String) + Send + Sync>;
+pub struct Owner {
+    pub tab: TabId,
+    pub generation: u64,
+}
+
+pub type GateHook = Arc<dyn Fn(String, String, String, Option<Owner>) + Send + Sync>;
 pub type Proceed = Box<dyn FnOnce()>;
 
 static WATCHING: AtomicBool = AtomicBool::new(false);
@@ -76,6 +82,7 @@ pub fn hold(
     profile: &str,
     url: &str,
     current: Option<&str>,
+    owner: Option<Owner>,
     proceed: Proceed,
 ) -> Result<(), Proceed> {
     let Some(origin) = gate_origin(profile, url, current) else {
@@ -91,7 +98,7 @@ pub fn hold(
         gates.1.insert(id.clone(), proceed);
         id
     });
-    hook(id, profile.to_owned(), origin);
+    hook(id, profile.to_owned(), origin, owner);
     Ok(())
 }
 
@@ -137,7 +144,7 @@ mod tests {
         set_watching(true);
         let asked: Arc<Mutex<Vec<(String, String, String)>>> = Arc::default();
         let seen = Arc::clone(&asked);
-        set_hook(Some(Arc::new(move |id, profile, origin| {
+        set_hook(Some(Arc::new(move |id, profile, origin, _| {
             seen.lock().push((id, profile, origin))
         })));
         let ran = Rc::new(Cell::new(0));
@@ -145,6 +152,7 @@ mod tests {
         let held = hold(
             "Profile 1",
             "https://x.test/a",
+            None,
             None,
             Box::new(move || counter.set(counter.get() + 1)),
         );
@@ -162,6 +170,7 @@ mod tests {
             "",
             "https://x.test/b",
             Some("https://x.test/"),
+            None,
             Box::new(|| {}),
         );
         assert!(free.is_err());

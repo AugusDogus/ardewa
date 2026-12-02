@@ -86,12 +86,13 @@ const REASONS: Record<string, string> = {
 };
 
 function armRefusal(reason: string, path?: string, arm?: string): OpError {
-  if (reason === "noTab") return new OpError("no_window", "That tab has no page loaded; wake it first.");
+  if (reason === "noTab" || reason === "noPage") return new OpError("no_window", "That tab has no page loaded; wake it first.");
+  if (reason === "navigated") return new OpError("refused", "The tab navigated while Ardia armed it, so nothing is armed.");
   if (reason === "tooMany") return new OpError("refused", `At most ${MAX_ARMS} file arms wait at once; clear some with files.disarm.`);
   if (reason === "onceForFile") return new OpError("bad_request", "A download path names one file; arm again for the next one, or name a folder to keep answering.");
   if (reason === "unsupported") return new OpError("refused", UNSUPPORTED);
   if (reason === "stopped") return new OpError("failed", STOPPED);
-  if (reason === "windowBusy") return new OpError("refused", `Upload arm ${arm ?? "another arm"} already waits in this tab's window, and a file chooser names only its window; clear it with files.disarm first.`);
+  if (reason === "tabBusy" || reason === "windowBusy") return new OpError("refused", `Upload arm ${arm ?? "another arm"} already waits in this tab; clear it with files.disarm first.`);
   const why = REASONS[reason];
   if (why) return new OpError("bad_request", `${path ? path.slice(0, 200) : "The path"} ${why}.`);
   return new OpError("failed", `Ardia couldn't arm that (${reason.slice(0, 40)}).`);

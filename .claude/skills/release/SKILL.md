@@ -16,8 +16,9 @@ deployed with the new entry — otherwise that tab opens on a page that doesn't 
 
 There are two channels (`docs/releasing.md` › Channels):
 
-- **Nightly** (`0.2.37-nightly.1`): fast iteration, one fix at a time. Only the focused checks for what changed run;
-  no perf ratchet, no perf gate, no landing-page refresh. It's a GitHub prerelease, so the site's download,
+- **Nightly** (`0.2.37-nightly.1`): fast iteration, one fix at a time. Only the focused checks for what changed run,
+  plus the quick perf gate (5 rows against the previous nightly, step 5); no perf ratchet, no stable perf gate, no
+  landing-page refresh. It's a GitHub prerelease, so the site's download,
   the README and fetch-engine (all on `releases/latest`) keep pointing at stable.
 - **Stable** (`0.2.37`): everything below. From the candidate to publish, the checks take about 45 min: the smoke
   test, the update test, the ratchet and the perf gate's preparation side by side (about 5 min), then the gate's two
@@ -51,7 +52,21 @@ For each fix:
      appcast item twice: a copy of the previous build on Stable must not be offered it, one on Nightly must install it.
      All of it must pass, as for stable. To test CI's own build instead of a local one, see "Smoke-testing CI's build"
      in step 5.
-   - Publish: commit and push the bump and notes, then
+   - Quick perf gate: commit and push the bump and notes, dispatch a dry run
+     (`gh workflow run release.yml -R ardia-browser/ardia -f version=<version>`, "Smoke-testing CI's build" below), and
+     as soon as its `release` artifact exists start, with `run_in_background`:
+     ```bash
+     .claude/skills/release/scripts/nightly-gate.sh <version> <dry-run id>    # about 15 min on mini
+     ```
+     It runs `apps/browser/scripts/perf/quick-gate.sh` on mini under the perflab lock: CI's signed candidate against
+     the previous published nightly (its DMG from GitHub), two interleaved rounds, five rows (launch → window with
+     its content, tab switch → shown, idle wakeups at 1 tab in the browser process, profile swipe → main-thread turn
+     p99, new window → on screen; `docs/perf/README.md` › The quick nightly gate). The smoke test of the same
+     candidate runs beside it. Exit 0 passes; 1 is a FAIL: don't publish, report the failing rows with both medians
+     and the per-round deltas, and find the cause like any regression; 2 is an invalid round: run it again. Publish
+     over a FAIL only when the owner says so in the thread ("publish over the gate"), and say in the report which rows
+     failed and that the owner overrode them.
+   - Publish: only after the quick gate passed (or the owner overrode it),
      `gh workflow run release.yml -R ardia-browser/ardia -f version=<version> -f dry_run=false` and
      watch it (`gh run watch <id> --exit-status`, in pieces under 10 minutes). It builds, tags, and runs
      `.claude/skills/release/scripts/publish.sh <version>` (a prerelease with the DMG, zip, appcast and CLI
@@ -66,7 +81,7 @@ For each fix:
      `.claude/skills/release/scripts/site-version.mjs <version>`. It points `release.json`'s `linux` at the nightly when
      the release carries `Ardia-<version>-linux-x64.tar.xz` and leaves it on the last one that did otherwise; commit it
      as "Site: Linux download <version>" and push (another deploy).
-   - Report in two lines: the version, the fix, the smoke result.
+   - Report in two lines: the version, the fix, the smoke result and the quick gate's verdict.
 
 **Batches, cut lines and freezes.**
 - When the owner sets a cut line for a nightly, estimate every running task on a waterfall, ship whatever is finished
@@ -81,16 +96,16 @@ For each fix:
 - Never run Sparkle's `generate_keys`, `sign_update` or `generate_appcast` locally without `--ed-key-file` pointing at
   a throwaway key: without it they use, or create, the signing key in the login keychain.
 
-**The GPUI app as the nightly** (`docs/releasing.md` › The GPUI app as the nightly): the same loop, dispatched with
-`-f mac_app=gpui` (and `-f gpui_ref=<the port's full commit SHA, its checks green>` while `crates/ardia-app` isn't on
-the release commit; the same SHA for the dry run and the release). CI builds the port as `com.ardia.browser`, refuses
-an engine older than the newest release's Chromium, signs and notarizes it like the React Native app, and its
-`gpui-smoke` job (`gpui-smoke.sh`: Sparkle and, on CI, the delta from the newest published nightly, entitlement
-parity, then `carryover.sh --gpui`) must pass before publish; it runs for every release, so the way back is checked
-too. Locally: `GPUI_TREE=<port> RELEASE_PROVISIONING_PROFILE=<Developer ID profile> scripts/release.sh <version> --app
-gpui`, then `gpui-smoke.sh dist/<version> <version>` (`SPARKLE_SDK=<folder with the Sparkle release's
-Sparkle.framework>` without Pods, `SMOKE_SIGNING_IDENTITY=<hash>` without an Apple Development identity). Stable
-releases refuse `--app gpui`. The rollback for everyone is the next nightly built with `mac_app=react-native`.
+**The Mac app is the GPUI app** (`docs/releasing.md` › The GPUI app as the nightly): dispatch the loop above with
+`version` and `dry_run`; `gpui_ref` defaults to the dispatched commit, whose checks must be green. CI builds
+`crates/ardia-app` as `com.ardia.browser`, refuses an engine older than the newest release's Chromium, signs and
+notarizes it, and its `gpui-smoke` job (`gpui-smoke.sh`: Sparkle and, on CI, the delta from the newest published
+nightly, entitlement parity, then `carryover.sh --gpui`) must pass before publish. Locally:
+`RELEASE_PROVISIONING_PROFILE=<Developer ID profile> scripts/release.sh <version>`, then `gpui-smoke.sh dist/<version>
+<version>` (`SPARKLE_SDK=<folder with the Sparkle release's Sparkle.framework>`, else `scripts/release/sparkle.sh`
+fetches it; `SMOKE_SIGNING_IDENTITY=<hash>` without an Apple Development identity). `release.sh` refuses a stable until
+a GPUI perf gate exists (#5188). The rollback for everyone is the React Native app released again as the next nightly
+from a branch off the `mac-rn-final` tag, with a higher build number.
 
 Batch nightlies when fixes land close together; never hold a fix back for a stable. A stable release's notes cover
 everything since the previous stable, nightlies included.
@@ -174,14 +189,13 @@ scriptlets when that version changes, so our patches reach existing profiles), a
 the release is odd (no digest, a version mismatch): keep the old pin and say so in the report.
 
 ```bash
-sed -i '' 's/MARKETING_VERSION = <previous>;/MARKETING_VERSION = <version>;/; s/CURRENT_PROJECT_VERSION = <n>;/CURRENT_PROJECT_VERSION = <n+1>;/' \
-  apps/browser/macos/Ardia.xcodeproj/project.pbxproj
-git add docs/release-notes/<version>.md apps/browser/macos/Ardia.xcodeproj/project.pbxproj
+sed -i '' 's/^ARDIA_VERSION=.*/ARDIA_VERSION=<version>/; s/^ARDIA_BUILD=.*/ARDIA_BUILD=<n+1>/' version.env
+git add docs/release-notes/<version>.md version.env
 git commit -m "Release <version>"
 scripts/release.sh <version>     # ~15–25 min with notarization; run it in the background and wait
 ```
 
-For a nightly, set `MARKETING_VERSION` to `<version>` (`0.2.37-nightly.1`) the same way, commit as "Nightly <version>",
+For a nightly, set `ARDIA_VERSION` in `version.env` to `<version>` (`0.2.37-nightly.1`) the same way, commit as "Nightly <version>",
 and run `scripts/release.sh <version>`: the version alone makes it a nightly.
 
 Before any of that, check the commit in about a second:
@@ -191,13 +205,13 @@ scripts/release/preflight.mjs <version>    # --mode dry-run as the CI dry run ch
 ```
 
 It reads the published appcast once and fails on everything that would stop the release later: a version that fits
-no channel, missing, empty or unreadable notes, `MARKETING_VERSION` or `CURRENT_PROJECT_VERSION` with more than one
-value across the project's configurations or a version that isn't `<version>`, an `Info.plist` that stopped reading
-them from the build settings, an Arch `pkgver` that `update-pkgbuild.sh` wouldn't derive from `<version>`, a stable
+no channel, missing, empty or unreadable notes, `ARDIA_VERSION`, `ARDIA_BUILD` or `ARDIA_MIN_MACOS` set more than
+once in `version.env` or a version that isn't `<version>`, a GPUI `Info.plist` template that stopped taking them from
+the build (`@VERSION@`, `@BUILD@`), an Arch `pkgver` that `update-pkgbuild.sh` wouldn't derive from `<version>`, a stable
 that isn't above the latest stable in the feed, and a build number that isn't above every build in it (stable and
 nightly share one feed). `release.sh` and the
 Release workflow's `preflight` job run it first, so a stale build number fails in seconds instead of after the engine
-fetch and `pod install`.
+fetch and the build.
 
 `release.sh` checks everything first, then runs the stages in `scripts/release/` in order: `archive.sh`,
 `export-sign.sh`, `verify.sh`, `launch-check.sh`, `notarize.sh`, `package.sh`, `notes.sh`, `appcast.sh`. When one
@@ -214,9 +228,9 @@ scripts/publish-engine.sh              # the engine-<tree> prerelease, never lat
 git add packages/ardiacore/prebuilt-engines.tsv && git commit -m "Prebuilt engine: <tree>" && git push origin main
 ```
 
-`CURRENT_PROJECT_VERSION` is the build number Sparkle compares — it must go up every release, nightlies included
-(release.sh refuses one that isn't above every build in the published feed; read the current value with `grep CURRENT_PROJECT_VERSION …project.pbxproj | sort -u`). release.sh refuses to run
-if `MARKETING_VERSION` doesn't match, the notes file is missing, the tree has uncommitted app or engine
+`ARDIA_BUILD` in `version.env` is the build number Sparkle compares — it must go up every release, nightlies included
+(release.sh refuses one that isn't above every build in the published feed; read the current value with `grep ARDIA_BUILD version.env`). release.sh refuses to run
+if `ARDIA_VERSION` doesn't match, the notes file is missing, the tree has uncommitted app or engine
 changes, or the engine framework is stale (`docs/releasing.md` lists what it checks). It notarizes the app and the DMG with the
 `ardia` notarytool profile (an App Store Connect API key in the login keychain, set up 2026-09-26) and
 ends with "Notarized and stapled." If it says "NOT notarized.", the profile is gone or invalid
@@ -542,23 +556,8 @@ run `scripts/linux/release.sh <version>` and the `gh release upload` line it pri
 
 ### 5e. Windows installers
 
-The Release workflow's `windows` job calls `windows.yml` at the release commit with the version: the x64 and arm64
-builds with the engine pinned in `scripts/windows/engine/prebuilt.json` (a draft release in ardia-browser/ardia, read
-with the run's token), the same launch, tour and install checks as CI, and `Ardia-<version>-windows-<cpu>-setup.exe`
-with a `.sha256` for each, and the engine's source `Ardia-<version>-windows-source.tar.xz` with its `.sha256`
-(`scripts/windows/engine-source.sh`). `publish.sh` attaches the six files to the release, nightly or stable, and
-refuses the installers without their source. After `publish`, the
-`windows-update` job runs `scripts/windows/publish-alpha.sh --installers` on them, which puts them on the
-`windows-alpha` prerelease and points `windows-update.json` at them, so installed Windows apps offer the release. A dry
-run checks the files in `publish.sh --dry-run` and packs the feed with `publish-alpha.sh --dry-run`; nothing goes up.
-
-`-f windows=false` on the dispatch skips the `windows` job when the owner wants a Mac-focused release: `publish` ships without the
-installers and `windows-update` leaves the feed on the build before, as after a failed job. A failed `windows` job never blocks the Mac: `publish` warns, the release ships without Windows and the feed stays on
-the build before. Say so in the report. Don't re-run the release's failed jobs for it (that re-runs `publish`). If the
-cause is outside the code, dispatch `windows.yml` at `v<version>` with `-f version=<version>`, then upload its
-`windows-release-*` files and run `publish-alpha.sh --installers` (`docs/windows.md` › Releases has the four lines). If it's
-in the code, fix it on `main` and Windows ships with the next release. If only `windows-update` failed, re-run that
-job alone.
+None until Windows runs on the GPUI app (#5416): the Release workflow has no Windows job, and installed Windows apps
+stay on the last `windows-alpha` build. Say so in the report.
 
 ## 6. Deploy the site
 
