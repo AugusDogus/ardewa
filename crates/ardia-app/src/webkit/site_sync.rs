@@ -312,7 +312,7 @@ struct CookieObservation {
     epoch: u64,
     grants: HashMap<String, u64>,
     announce: bool,
-    previous_keys: Base,
+    unconfirmed_deletions: BTreeMap<String, ObservedDeletion>,
 }
 
 impl CookieObservation {
@@ -328,7 +328,12 @@ impl CookieObservation {
         }
     }
 
-    fn fingerprint(self, at: Instant, cookies: &[PageCookie]) -> CookieUpdate {
+    fn fingerprint(
+        self,
+        at: Instant,
+        cookies: &[PageCookie],
+        grants_at_snapshot: HashMap<String, u64>,
+    ) -> CookieUpdate {
         CookieUpdate {
             snapshot: CookieSnapshot {
                 epoch: self.epoch,
@@ -337,6 +342,7 @@ impl CookieObservation {
             },
             observation: self,
             at,
+            grants_at_snapshot,
         }
     }
 }
@@ -345,6 +351,7 @@ struct CookieUpdate {
     observation: CookieObservation,
     at: Instant,
     snapshot: CookieSnapshot,
+    grants_at_snapshot: HashMap<String, u64>,
 }
 
 impl CookieObservations {
@@ -369,11 +376,20 @@ impl CookieObservations {
         next
     }
 
+    fn queued_grants(&self, epoch: u64) -> HashMap<String, u64> {
+        self.pending
+            .as_ref()
+            .map(Counted::get)
+            .filter(|pending| pending.epoch == epoch)
+            .map_or_else(HashMap::new, |pending| pending.grants.clone())
+    }
+
     fn settle(&mut self, update: CookieUpdate) -> Vec<String> {
         let CookieUpdate {
             observation,
             at,
             snapshot,
+            grants_at_snapshot,
         } = update;
         let before = self.snapshot.replace(snapshot);
         let Some(before) = before else {
@@ -402,16 +418,13 @@ impl CookieObservations {
         let grants = Arc::new(observation.grants);
         let hosts: Vec<_> = grants.keys().map(|origin| host_of_origin(origin)).collect();
         let mut pending = pending.map(|next| {
-            let hosts: Vec<_> = next
-                .grants
-                .keys()
-                .map(|origin| host_of_origin(origin))
-                .collect();
-            (next, hosts)
+            let mut queued = grants_at_snapshot;
+            retain_unchanged_grants(&mut queued, &next.grants);
+            let hosts: Vec<_> = queued.keys().map(|origin| host_of_origin(origin)).collect();
+            (next, Arc::new(queued), hosts)
         });
-        let mut previous = observation.previous_keys;
-        previous.extend(before.keys);
-        for (key, fingerprint) in previous {
+
+        for (key, fingerprint) in before.keys {
             if snapshot.keys.contains_key(&key) {
                 continue;
             }
@@ -426,10 +439,29 @@ impl CookieObservations {
                         grants: grants.clone(),
                     },
                 );
-            } else if let Some((next, hosts)) = &mut pending
+            } else if let Some((next, queued, hosts)) = &mut pending
                 && hosts.iter().any(|host| cookie_reaches_host(domain, host))
             {
-                next.previous_keys.insert(key, fingerprint);
+                next.unconfirmed_deletions.insert(
+                    key,
+                    ObservedDeletion {
+                        at,
+                        fingerprint,
+                        grants: queued.clone(),
+                    },
+                );
+            }
+        }
+        for (key, deletion) in observation.unconfirmed_deletions {
+            let domain = domain_of_key(&key);
+            if !snapshot.keys.contains_key(&key)
+                && deletion.grants.iter().any(|(origin, grant)| {
+                    grants.get(origin) == Some(grant)
+                        && cookie_reaches_host(domain, &host_of_origin(origin))
+                })
+            {
+                changed.push(bare_domain(domain));
+                self.deletions.insert(key, deletion);
             }
         }
         changed.sort_unstable();
@@ -834,13 +866,21 @@ impl AppCoordinator {
                 HashMap::new()
             },
             announce,
-            previous_keys: Base::new(),
+            unconfirmed_deletions: BTreeMap::new(),
         };
         with_sync(|sync| {
             sync.observations
                 .entry(profile.to_owned())
                 .or_default()
                 .request(observation)
+        })
+    }
+
+    fn queued_cookie_grants(&self, profile: &str, epoch: u64) -> HashMap<String, u64> {
+        with_sync(|sync| {
+            sync.observations
+                .get(profile)
+                .map_or_else(HashMap::new, |book| book.queued_grants(epoch))
         })
     }
 
@@ -917,7 +957,8 @@ impl AppCoordinator {
     ) -> impl FnOnce(&[PageCookie]) + 'a {
         let observation = self.request_cookie_observation(profile, true).unwrap();
         move |cookies| {
-            let update = observation.fingerprint(Instant::now(), cookies);
+            let queued_grants = self.queued_cookie_grants(profile, observation.epoch);
+            let update = observation.fingerprint(Instant::now(), cookies, queued_grants);
             self.settle_webkit_cookies(profile, Some(update), false);
         }
     }
@@ -979,12 +1020,13 @@ impl AppCoordinator {
         if native::read_all(&reading, move |cookies| {
             if let Some(coordinator) = me.upgrade() {
                 let at = Instant::now();
+                let queued_grants = coordinator.queued_cookie_grants(&profile, observation.epoch);
                 let posted = refresh.clone();
                 let fallback = profile.clone();
                 let app = coordinator.clone();
                 let spawned =
                     crate::counted::thread_under("ardia-cookie-fingerprints", refresh, move || {
-                        let update = observation.fingerprint(at, &cookies);
+                        let update = observation.fingerprint(at, &cookies, queued_grants);
                         app.post_under(posted, move |c| {
                             c.settle_webkit_cookies(&profile, Some(update), true);
                         });
@@ -1150,8 +1192,14 @@ mod tests {
     }
 
     #[test]
-    fn cookie_observer_confirms_batched_deletions_on_the_follow_up_snapshot() {
-        for cookie_returns in [false, true] {
+    fn cookie_observer_confirms_only_absences_with_a_grant_queued_before_the_snapshot() {
+        for (cookie_returns, grant_before_snapshot, grant_replaced, grant_revoked) in [
+            (false, true, false, false),
+            (true, true, false, false),
+            (false, false, false, false),
+            (false, true, true, false),
+            (false, true, false, true),
+        ] {
             let mut book = CookieObservations::default();
             let now = Instant::now();
             let login = cookie("a.test", "login", "signed-in");
@@ -1159,30 +1207,39 @@ mod tests {
                 epoch: 0,
                 grants,
                 announce: true,
-                previous_keys: Base::new(),
+                unconfirmed_deletions: BTreeMap::new(),
             };
             let baseline = book.request(observation(HashMap::new())).unwrap();
-            book.settle(baseline.fingerprint(now, std::slice::from_ref(&login)));
+            book.settle(baseline.fingerprint(now, std::slice::from_ref(&login), HashMap::new()));
             assert!(book.finish(0).is_none());
 
             let first = book.request(observation(HashMap::new())).unwrap();
-            let notified = HashMap::from([("https://a.test".into(), 1)]);
-            assert!(book.request(observation(notified)).is_none());
-            book.settle(first.fingerprint(now, &[]));
+            let notified = |grant| observation(HashMap::from([("https://a.test".into(), grant)]));
+            if grant_before_snapshot {
+                assert!(book.request(notified(1)).is_none());
+            }
+            let first = first.fingerprint(now, &[], book.queued_grants(0));
+            if !grant_before_snapshot || grant_replaced {
+                assert!(book.request(notified(2)).is_none());
+            }
+            book.settle(first);
             assert!(book.deletions.is_empty());
 
-            let next = book.finish(0).expect("follow-up snapshot");
+            let mut next = book.finish(0).expect("follow-up snapshot");
+            if grant_revoked {
+                next.get_mut().grants.clear();
+            }
             let cookies = if cookie_returns {
                 std::slice::from_ref(&login)
             } else {
                 &[]
             };
-            let changed = next.run(|next| book.settle(next.fingerprint(now, cookies)));
-            assert_eq!(changed, ["a.test"]);
-            assert_eq!(
-                book.deletions.contains_key(&cookie_key(&login)),
-                !cookie_returns
-            );
+            let changed =
+                next.run(|next| book.settle(next.fingerprint(now, cookies, HashMap::new())));
+            let signed_out =
+                !cookie_returns && grant_before_snapshot && !grant_replaced && !grant_revoked;
+            assert_eq!(!changed.is_empty(), cookie_returns || signed_out);
+            assert_eq!(book.deletions.contains_key(&cookie_key(&login)), signed_out);
             assert!(book.finish(0).is_none());
         }
     }
@@ -1194,7 +1251,7 @@ mod tests {
             epoch,
             grants,
             announce: true,
-            previous_keys: Base::new(),
+            unconfirmed_deletions: BTreeMap::new(),
         };
         let first = book.request(observe(0, HashMap::new())).unwrap();
         assert!(first.grants.is_empty());
