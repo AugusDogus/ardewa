@@ -3509,17 +3509,39 @@ impl UiHost for AppCoordinator {
         if self.webkit_reload(&tab, ignore_cache) {
             return;
         }
-        if self.engine_tab(&tab).is_none() {
+        let Some(engine_tab) = self.engine_tab(&tab) else {
             self.retry_unmaterialized_tab(&tab, ignore_cache);
             return;
-        }
-        self.with_engine_tab(&tab, "reload", |engine, id| {
-            if ignore_cache {
-                engine.reload_ignoring_cache(id)
-            } else {
-                engine.reload(id)
+        };
+        let Some(engine) = self.engine() else {
+            log::debug!("{tab} has no page yet to reload");
+            return;
+        };
+        let result = if ignore_cache {
+            engine.reload_ignoring_cache(engine_tab)
+        } else {
+            engine.reload(engine_tab)
+        };
+        match result {
+            Ok(()) => {
+                if !ignore_cache {
+                    self.bridge.lock().hard_reload_on_bind.remove(&tab);
+                }
             }
-        });
+            Err(ardia_engine::EngineError::Failed(message))
+                if message.contains("still opening") =>
+            {
+                let mut bridge = self.bridge.lock();
+                if ignore_cache {
+                    bridge.hard_reload_on_bind.insert(tab);
+                } else {
+                    bridge.hard_reload_on_bind.remove(&tab);
+                }
+            }
+            Err(problem) => {
+                log::warn!("{tab} couldn't reload: {problem}");
+            }
+        }
     }
 
     fn stop_loading(&self, tab: TabId) {

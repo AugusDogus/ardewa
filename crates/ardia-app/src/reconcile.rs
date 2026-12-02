@@ -1497,6 +1497,7 @@ impl AppCoordinator {
                 {
                     self.recover_stale_engine_profile(*original_engine, original);
                     let _ = self.resolve_profile(original);
+                    self.mark_dirty();
                     return;
                 }
                 self.profile_failed(profile, &problem);
@@ -1914,7 +1915,11 @@ impl AppCoordinator {
             if woke {
                 applied.asleep = false;
             }
-            if let Some(listed) = listed
+            let confirmed_open = native
+                .as_ref()
+                .is_some_and(|info| info.tab_id > 0 && !info.closed);
+            if confirmed_open
+                && let Some(listed) = listed
                 && profile.is_some()
                 && bridge.profiles.engine_of(&listed.profile_id) == profile
                 && state
@@ -3558,6 +3563,178 @@ mod tests {
                 .engine
                 .calls()
                 .contains(&MockCall::Tab(woke, TabCommand::ReloadIgnoringCache))
+        );
+    }
+
+    #[test]
+    fn provisional_desktop_bind_does_not_clear_stale_profile_recoveries() {
+        let world = World::new(1);
+        let tab = world.front.clone();
+        let profile = world.app.store().snapshot().tabs[&tab].profile_id.clone();
+        let old = world.app.engine_tab(&tab).expect("front materialized");
+        world.app.unbind_tab(&tab);
+        let _ = world.engine.close_now(old);
+        world
+            .app
+            .bridge
+            .lock()
+            .stale_profile_recoveries
+            .insert(profile.clone(), 2);
+        world.engine.defer_tab_opens(true);
+
+        world.app.reconcile();
+
+        let opening = world.app.engine_tab(&tab).expect("provisional tab bound");
+        assert_eq!(world.engine.tab_info(opening).unwrap().tab_id, 0);
+        assert_eq!(
+            world
+                .app
+                .bridge
+                .lock()
+                .stale_profile_recoveries
+                .get(&profile)
+                .copied(),
+            Some(2)
+        );
+
+        world.engine.finish_tab_open(opening);
+        world.pump();
+
+        assert!(
+            !world
+                .app
+                .bridge
+                .lock()
+                .stale_profile_recoveries
+                .contains_key(&profile)
+        );
+    }
+
+    #[test]
+    fn late_incognito_unknown_profile_reply_after_replacement_schedules_reconcile() {
+        let world = World::new(0);
+        let window = world.app.store().snapshot().window_order[0].clone();
+        let work = world
+            .app
+            .dispatch_action(Action::CreateProfile {
+                name: "Work".into(),
+                color: None,
+                icon: None,
+            })
+            .unwrap()
+            .profile
+            .expect("work profile");
+        world
+            .app
+            .dispatch_action(Action::SwitchProfile {
+                window,
+                profile: work.clone(),
+            })
+            .unwrap();
+        world.pump();
+        let private_window = world
+            .app
+            .dispatch_action(Action::OpenWindow {
+                kind: WindowKind::Incognito,
+                profile: Some(work.clone()),
+                url: Some("https://private.example/late".into()),
+                frame: None,
+            })
+            .unwrap()
+            .window
+            .expect("private window");
+        world.pump();
+        let (private_profile, private_tab, expected_folder) = {
+            let state = world.app.store().snapshot();
+            let listed = state
+                .window(private_window.as_str())
+                .expect("private window");
+            (
+                listed.profile_id.clone(),
+                listed.tab_ids[0].clone(),
+                state.engine_profile(&work),
+            )
+        };
+        let old_private = world
+            .app
+            .engine_profile(&private_profile)
+            .expect("private loaded");
+        if let Some(engine_tab) = world.app.engine_tab(&private_tab) {
+            world.app.unbind_tab(&private_tab);
+            let _ = world.engine.close_now(engine_tab);
+        }
+        world.app.forget_engine_profile(old_private);
+        let _ = world.engine.release_profile(old_private);
+        let stale_gen_a = world.engine.default_profile().unwrap();
+        let live_gen_b = world.app.engine_profile(&work).expect("work live");
+        assert_ne!(stale_gen_a, live_gen_b);
+        let wait_id = {
+            let mut bridge = world.app.bridge.lock();
+            bridge.next_profile_wait = bridge.next_profile_wait.wrapping_add(1).max(1);
+            let id = bridge.next_profile_wait;
+            bridge.profile_waits.insert(private_profile.clone(), id);
+            id
+        };
+        world.pump();
+        assert_eq!(world.app.engine_tab(&private_tab), None);
+
+        world.app.profile_ready(
+            &private_profile,
+            wait_id,
+            ExpectedProfile::Private {
+                original: work.clone(),
+                original_engine: stale_gen_a,
+                expected_folder,
+            },
+            Err(EngineError::UnknownProfile(stale_gen_a)),
+        );
+        world.pump();
+
+        assert_eq!(world.app.engine_profile(&work), Some(live_gen_b));
+        let recovered = world
+            .app
+            .engine_tab(&private_tab)
+            .expect("late UnknownProfile reply must mark dirty so private tab recovers");
+        assert_eq!(
+            world.engine.tab_info(recovered).unwrap().url,
+            "https://private.example/late"
+        );
+    }
+
+    #[test]
+    fn hard_reload_during_deferred_open_after_regular_reload_flushes_when_inserted() {
+        use ardia_engine::mock::MockCall;
+        use ardia_ui::UiHost;
+        let world = World::new(1);
+        let tab = world.front.clone();
+        let old = world.app.engine_tab(&tab).expect("front materialized");
+        world.app.unbind_tab(&tab);
+        let _ = world.engine.close_now(old);
+        world.engine.defer_tab_opens(true);
+
+        world.app.reload(tab.clone(), false);
+        world.pump();
+        let opening = world.app.engine_tab(&tab).expect("provisional tab bound");
+        assert!(!world.app.bridge.lock().hard_reload_on_bind.contains(&tab));
+
+        world.app.reload(tab.clone(), true);
+        assert!(world.app.bridge.lock().hard_reload_on_bind.contains(&tab));
+        assert!(
+            !world
+                .engine
+                .calls()
+                .contains(&MockCall::Tab(opening, TabCommand::ReloadIgnoringCache))
+        );
+
+        world.engine.finish_tab_open(opening);
+        world.pump();
+
+        assert!(!world.app.bridge.lock().hard_reload_on_bind.contains(&tab));
+        assert!(
+            world
+                .engine
+                .calls()
+                .contains(&MockCall::Tab(opening, TabCommand::ReloadIgnoringCache))
         );
     }
 }

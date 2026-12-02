@@ -119,7 +119,7 @@ struct MockState {
     redirects: HashMap<String, String>,
     profile_info_errors: HashMap<EngineProfileId, EngineError>,
     defer_tab_opens: bool,
-    opening_tabs: HashMap<EngineTabId, Vec<EngineEvent>>,
+    opening_tabs: HashMap<EngineTabId, (i32, Vec<EngineEvent>)>,
 }
 
 impl MockState {
@@ -635,7 +635,15 @@ impl MockBrowserEngine {
     }
 
     pub fn finish_tab_open(&self, tab: EngineTabId) {
-        let events = self.state.lock().opening_tabs.remove(&tab);
+        let events = {
+            let mut state = self.state.lock();
+            state.opening_tabs.remove(&tab).map(|(tab_id, events)| {
+                if let Some(entry) = state.tabs.get_mut(&tab) {
+                    entry.info.tab_id = tab_id;
+                }
+                events
+            })
+        };
         if let Some(events) = events {
             self.publish_all(events);
         }
@@ -1487,7 +1495,14 @@ impl BrowserEngine for MockBrowserEngine {
                 &mut events,
             );
             if state.defer_tab_opens {
-                state.opening_tabs.insert(tab, std::mem::take(&mut events));
+                let real_id = state.tabs.get_mut(&tab).map_or(0, |entry| {
+                    let id = entry.info.tab_id;
+                    entry.info.tab_id = 0;
+                    id
+                });
+                state
+                    .opening_tabs
+                    .insert(tab, (real_id, std::mem::take(&mut events)));
             }
             tab
         };
