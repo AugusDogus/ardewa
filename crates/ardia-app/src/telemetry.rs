@@ -161,8 +161,7 @@ pub fn memory_gb() -> Option<u64> {
 
 pub fn app_info(scratch: bool) -> AppInfo {
     AppInfo {
-        app_version: crate::system_probe::app_version()
-            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned()),
+        app_version: crate::cli::current_app_version(),
         app_build: Some("gpui".to_owned()),
         os_version: os_version(),
         dev: cfg!(debug_assertions),

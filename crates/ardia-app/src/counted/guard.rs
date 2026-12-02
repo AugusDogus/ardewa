@@ -83,7 +83,6 @@ const REVIEWED: &[(&str, &str)] = &[
     ("native_messaging.rs observe_activation block", "per-event"),
     ("notifications.rs post block", "no-telemetry"),
     ("ntp_extras.rs change thread", "no-telemetry"),
-    ("ntp_extras.rs preload thread", "no-telemetry"),
     ("ntp_extras.rs set_sharing thread", "no-telemetry"),
     ("page_swipe.rs hit_chain block", "per-event"),
     ("page_window_drag.rs install block", "per-event"),

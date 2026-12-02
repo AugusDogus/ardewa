@@ -8,6 +8,7 @@ pub const BACKGROUND_ENV: &str = "ARDIA_BACKGROUND";
 pub const MOCK_ENGINE_ENV: &str = "ARDIA_MOCK_ENGINE";
 pub const REMOTE_DEBUGGING_PORT_ENV: &str = "ARDIA_REMOTE_DEBUGGING_PORT";
 pub const FRAMEWORK_ENV: &str = "ARDIACORE_FRAMEWORK";
+pub const FORCE_RELEASE_NOTES_ENV: &str = "ARDIA_FORCE_RELEASE_NOTES";
 
 pub const USAGE: &str = "\
 Usage: ardia [options] [url ...] [-- engine switches]
@@ -48,6 +49,7 @@ pub struct LaunchConfig {
     pub framework: Option<PathBuf>,
     pub onboarding: bool,
     pub ipc: bool,
+    pub force_release_notes: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -96,6 +98,18 @@ pub const APP_VERSION: &str = match option_env!("ARDIA_RELEASE_VERSION") {
 
 pub fn app_version() -> &'static str {
     APP_VERSION
+}
+
+pub fn resolved_app_version(bundle_version: Option<&str>, fallback: &str) -> String {
+    bundle_version
+        .map(str::trim)
+        .filter(|version| !version.is_empty())
+        .unwrap_or(fallback)
+        .to_owned()
+}
+
+pub fn current_app_version() -> String {
+    resolved_app_version(crate::system_probe::app_version().as_deref(), APP_VERSION)
 }
 
 pub fn prewarm_only(env: &dyn Fn(&str) -> Option<String>) -> bool {
@@ -251,7 +265,7 @@ pub fn parse(
         match name.as_str() {
             "--" => engine_only = true,
             "-h" | "--help" => return exit(0, USAGE),
-            "--version" => return exit(0, format!("Ardia {APP_VERSION}")),
+            "--version" => return exit(0, format!("Ardia {}", current_app_version())),
             "--data-dir" => match value("a folder") {
                 Ok(dir) => data_dir = Some(PathBuf::from(dir)),
                 Err(outcome) => return outcome,
@@ -301,6 +315,8 @@ pub fn parse(
     let allow_audio = ardia_engine::launch::instance_flag(instance.as_deref(), "allowAudio");
     let allow_occlusion =
         ardia_engine::launch::instance_flag(instance.as_deref(), "allowOcclusion");
+    let force_release_notes = flag_on(env(FORCE_RELEASE_NOTES_ENV))
+        || ardia_engine::launch::instance_flag(instance.as_deref(), "releaseNotes");
     CliOutcome::Run(Box::new(LaunchConfig {
         program,
         data_dir,
@@ -319,6 +335,7 @@ pub fn parse(
         framework,
         onboarding,
         ipc,
+        force_release_notes,
     }))
 }
 
@@ -795,5 +812,29 @@ mod tests {
             same_folder(&home.path().join("not-yet"), &home.path().join("NOT-YET")),
             "folders that don't exist yet compare without case on macOS"
         );
+    }
+
+    #[test]
+    fn force_release_notes_flag_honors_env_and_instance_flag() {
+        assert!(!config(&[], &[]).force_release_notes);
+        assert!(config(&[], &[("ARDIA_FORCE_RELEASE_NOTES", "1")]).force_release_notes);
+        assert!(config(&[], &[("ARDIA_FORCE_RELEASE_NOTES", "true")]).force_release_notes);
+        assert!(!config(&[], &[("ARDIA_FORCE_RELEASE_NOTES", "0")]).force_release_notes);
+        assert!(config(&[], &[("ARDIA_INSTANCE", "releaseNotes")]).force_release_notes);
+        assert!(config(&[], &[("ARDIA_INSTANCE", "allowAudio,releaseNotes")]).force_release_notes);
+    }
+
+    #[test]
+    fn resolved_app_version_prefers_bundle_version_over_crate_version() {
+        assert_eq!(
+            resolved_app_version(Some("0.2.50-nightly.3"), "0.3.0"),
+            "0.2.50-nightly.3"
+        );
+        assert_eq!(
+            resolved_app_version(Some("  0.2.50-nightly.4  "), "0.3.0"),
+            "0.2.50-nightly.4"
+        );
+        assert_eq!(resolved_app_version(Some("  "), "0.3.0"), "0.3.0");
+        assert_eq!(resolved_app_version(None, "0.3.0"), "0.3.0");
     }
 }

@@ -237,8 +237,7 @@ pub fn device_name() -> String {
 }
 
 pub fn this_device_details() -> DeviceDetails {
-    let version =
-        crate::system_probe::app_version().or_else(|| Some(env!("CARGO_PKG_VERSION").to_owned()));
+    let version = Some(crate::cli::current_app_version());
     let os = os_version().map(|v| format!("macOS {v}"));
     DeviceDetails { version, os }
 }

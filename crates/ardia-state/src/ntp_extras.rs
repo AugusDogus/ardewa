@@ -146,12 +146,28 @@ pub fn save_release_notes(dir: &DataDir, doc: &ReleaseNotesDoc) -> bool {
     .unwrap_or(false)
 }
 
-pub fn track_app_version(
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrackedReleaseNotes {
+    pub doc: ReleaseNotesDoc,
+    pub updated: bool,
+}
+
+pub fn track_release_notes(
     saved: Option<ReleaseNotesDoc>,
     version: &str,
     has_saved_session: bool,
     now: Millis,
-) -> ReleaseNotesDoc {
+) -> TrackedReleaseNotes {
+    let version = version.trim();
+    if version.is_empty() {
+        return TrackedReleaseNotes {
+            doc: saved.unwrap_or_else(|| ReleaseNotesDoc {
+                last_version: String::new(),
+                pending: None,
+            }),
+            updated: false,
+        };
+    }
     let updated = saved
         .as_ref()
         .map_or(has_saved_session, |s| s.last_version != version);
@@ -168,10 +184,22 @@ pub fn track_app_version(
     {
         pending = None;
     }
-    ReleaseNotesDoc {
-        last_version: version.to_owned(),
-        pending,
+    TrackedReleaseNotes {
+        doc: ReleaseNotesDoc {
+            last_version: version.to_owned(),
+            pending,
+        },
+        updated,
     }
+}
+
+pub fn track_app_version(
+    saved: Option<ReleaseNotesDoc>,
+    version: &str,
+    has_saved_session: bool,
+    now: Millis,
+) -> ReleaseNotesDoc {
+    track_release_notes(saved, version, has_saved_session, now).doc
 }
 
 pub fn check_in_due(trial_started: Option<Millis>, done: Option<Millis>, now: Millis) -> bool {
@@ -375,24 +403,42 @@ impl NtpExtras {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LoadedNtpExtras {
+    pub extras: NtpExtras,
+    pub updated: bool,
+}
+
+pub fn load_ntp_extras_with_update(
+    dir: &DataDir,
+    app_version: &str,
+    has_saved_session: bool,
+    now: Millis,
+) -> LoadedNtpExtras {
+    let saved = load_release_notes(dir);
+    let tracked = track_release_notes(saved.clone(), app_version, has_saved_session, now);
+    if !tracked.doc.last_version.is_empty() && saved.as_ref() != Some(&tracked.doc) {
+        save_release_notes(dir, &tracked.doc);
+    }
+    let check_in = load_check_in(dir);
+    LoadedNtpExtras {
+        extras: NtpExtras {
+            check_in: check_in_due(check_in.trial_started, check_in.done, now),
+            telemetry: load_telemetry(dir),
+            existing_user: check_in.onboarding_completed,
+            release_notes: tracked.doc.pending.and_then(|p| notes_for(&p.version)),
+        },
+        updated: tracked.updated,
+    }
+}
+
 pub fn load_ntp_extras(
     dir: &DataDir,
     app_version: &str,
     has_saved_session: bool,
     now: Millis,
 ) -> NtpExtras {
-    let saved = load_release_notes(dir);
-    let tracked = track_app_version(saved.clone(), app_version, has_saved_session, now);
-    if saved.as_ref() != Some(&tracked) {
-        save_release_notes(dir, &tracked);
-    }
-    let check_in = load_check_in(dir);
-    NtpExtras {
-        check_in: check_in_due(check_in.trial_started, check_in.done, now),
-        telemetry: load_telemetry(dir),
-        existing_user: check_in.onboarding_completed,
-        release_notes: tracked.pending.and_then(|p| notes_for(&p.version)),
-    }
+    load_ntp_extras_with_update(dir, app_version, has_saved_session, now).extras
 }
 
 pub fn persist_change(
@@ -429,8 +475,10 @@ mod tests {
     use super::*;
 
     fn temp() -> (std::path::PathBuf, DataDir) {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!(
-            "ardia-ntp-extras-{}-{}",
+            "ardia-ntp-extras-{}-{id}-{}",
             std::process::id(),
             crate::store::now_ms()
         ));
@@ -511,6 +559,62 @@ mod tests {
             String::new,
         );
         assert_eq!(load_release_notes(&dir).and_then(|d| d.pending), None);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn track_release_notes_reports_updates_for_version_bumps_and_existing_sessions() {
+        let bumped = track_release_notes(
+            Some(ReleaseNotesDoc {
+                last_version: "0.2.50-nightly.2".into(),
+                pending: None,
+            }),
+            "0.2.50-nightly.3",
+            true,
+            100,
+        );
+        assert!(bumped.updated);
+        assert_eq!(bumped.doc.last_version, "0.2.50-nightly.3");
+
+        let same = track_release_notes(Some(bumped.doc.clone()), "0.2.50-nightly.3", true, 200);
+        assert!(!same.updated);
+        assert_eq!(same.doc.last_version, "0.2.50-nightly.3");
+
+        let existing_missing = track_release_notes(None, "0.2.50-nightly.3", true, 100);
+        assert!(existing_missing.updated);
+        assert_eq!(existing_missing.doc.last_version, "0.2.50-nightly.3");
+
+        let fresh_missing = track_release_notes(None, "0.2.50-nightly.3", false, 100);
+        assert!(!fresh_missing.updated);
+        assert_eq!(fresh_missing.doc.last_version, "0.2.50-nightly.3");
+
+        let empty = track_release_notes(Some(bumped.doc), "  ", true, 300);
+        assert!(!empty.updated);
+        assert_eq!(empty.doc.last_version, "0.2.50-nightly.3");
+    }
+
+    #[test]
+    fn load_ntp_extras_with_update_persists_new_version_and_skips_subsequent_same_version() {
+        let (root, dir) = temp();
+        assert!(save_release_notes(
+            &dir,
+            &ReleaseNotesDoc {
+                last_version: "0.3.0".into(),
+                pending: None,
+            },
+        ));
+        let upgraded = load_ntp_extras_with_update(&dir, "0.2.50-nightly.4", true, 100);
+        assert!(upgraded.updated);
+        assert_eq!(
+            load_release_notes(&dir).map(|doc| doc.last_version),
+            Some("0.2.50-nightly.4".into())
+        );
+        let relaunched = load_ntp_extras_with_update(&dir, "0.2.50-nightly.4", true, 200);
+        assert!(!relaunched.updated);
+        assert_eq!(
+            load_release_notes(&dir).map(|doc| doc.last_version),
+            Some("0.2.50-nightly.4".into())
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 }

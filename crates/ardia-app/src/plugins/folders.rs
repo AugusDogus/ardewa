@@ -479,7 +479,7 @@ fn listing(
             )],
             newer: false,
         },
-        Some(m) => match app_problems(m, APP_VERSION) {
+        Some(m) => match app_problems(m, &crate::cli::current_app_version()) {
             problems if problems.is_empty() => read,
             problems => ManifestRead {
                 manifest: None,

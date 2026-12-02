@@ -13,7 +13,6 @@ use ardia_telemetry::{AskPlacement, SharingSource};
 
 use crate::coordinator::AppCoordinator;
 
-pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const SESSION_DOC: &str = "session.json";
 const BLOCKED_STATUS: [u64; 2] = [403, 429];
 const MAX_SUGGEST_URL: usize = 2048;
@@ -29,11 +28,12 @@ static NEXT_SUGGEST: AtomicU64 = AtomicU64::new(1);
 fn store(dir: &Path) -> &'static Store {
     STORE.get_or_init(|| {
         let has_session = dir.join(SESSION_DOC).exists();
+        let version = crate::cli::current_app_version();
         Store {
             dir: dir.to_path_buf(),
             extras: Mutex::new(ntp_extras::load_ntp_extras(
                 &DataDir::new(dir),
-                APP_VERSION,
+                &version,
                 has_session,
                 now_ms(),
             )),
@@ -41,13 +41,22 @@ fn store(dir: &Path) -> &'static Store {
     })
 }
 
-pub fn preload(dir: &Path) {
-    let dir = dir.to_path_buf();
-    let _ = std::thread::Builder::new()
-        .name("ardia-ntp-extras".into())
-        .spawn(move || {
-            store(&dir);
-        });
+pub fn load_for_launch_with_version(dir: &Path, version: &str, has_saved_session: bool) -> bool {
+    let loaded = ntp_extras::load_ntp_extras_with_update(
+        &DataDir::new(dir),
+        version,
+        has_saved_session,
+        now_ms(),
+    );
+    let _ = STORE.set(Store {
+        dir: dir.to_path_buf(),
+        extras: Mutex::new(loaded.extras),
+    });
+    loaded.updated
+}
+
+pub fn load_for_launch(dir: &Path, has_saved_session: bool) -> bool {
+    load_for_launch_with_version(dir, &crate::cli::current_app_version(), has_saved_session)
 }
 
 pub fn extras(dir: &Path) -> NtpExtras {
@@ -71,14 +80,11 @@ pub fn change(dir: &Path, change: NtpExtrasChange) {
         return;
     }
     let folder = shown.dir.clone();
+    let version = crate::cli::current_app_version();
     std::thread::spawn(move || {
-        ntp_extras::persist_change(
-            &DataDir::new(&folder),
-            change,
-            now_ms(),
-            APP_VERSION,
-            || uuid::Uuid::new_v4().to_string(),
-        );
+        ntp_extras::persist_change(&DataDir::new(&folder), change, now_ms(), &version, || {
+            uuid::Uuid::new_v4().to_string()
+        });
     });
 }
 
@@ -100,8 +106,9 @@ pub fn set_sharing(dir: &Path, on: bool, source: SharingSource, placement: Optio
         return;
     }
     let folder = shown.dir.clone();
+    let version = crate::cli::current_app_version();
     std::thread::spawn(move || {
-        ntp_extras::set_sharing(&DataDir::new(&folder), on, now_ms(), APP_VERSION, || {
+        ntp_extras::set_sharing(&DataDir::new(&folder), on, now_ms(), &version, || {
             uuid::Uuid::new_v4().to_string()
         });
     });
@@ -259,5 +266,41 @@ mod tests {
         );
         assert!(suggest_url_allowed("https://suggest.example/?q=a"));
         assert!(!suggest_url_allowed("file:///etc/passwd"));
+    }
+
+    #[test]
+    fn launch_version_tracking_writes_bundle_version_instead_of_crate_version_once() {
+        let dir = tempfile::tempdir().expect("dir");
+        let data = DataDir::new(dir.path());
+        assert!(ntp_extras::save_release_notes(
+            &data,
+            &ntp_extras::ReleaseNotesDoc {
+                last_version: env!("CARGO_PKG_VERSION").to_owned(),
+                pending: None,
+            },
+        ));
+        assert!(load_for_launch_with_version(
+            dir.path(),
+            "0.2.50-nightly.4",
+            true,
+        ));
+        assert_eq!(
+            ntp_extras::load_release_notes(&data).map(|doc| doc.last_version),
+            Some("0.2.50-nightly.4".into())
+        );
+        assert!(!load_for_launch_with_version(
+            dir.path(),
+            "0.2.50-nightly.4",
+            true,
+        ));
+        assert!(load_for_launch_with_version(
+            dir.path(),
+            "0.2.50-nightly.5",
+            true,
+        ));
+        assert_eq!(
+            ntp_extras::load_release_notes(&data).map(|doc| doc.last_version),
+            Some("0.2.50-nightly.5".into())
+        );
     }
 }

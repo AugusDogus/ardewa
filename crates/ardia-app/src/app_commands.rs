@@ -70,6 +70,7 @@ pub fn about_links(version: &str) -> [(&'static str, String); 3] {
     ]
 }
 
+pub const RELEASE_NOTES_KEY: &str = "ACReleaseNotesURL";
 pub const VIDEO_TOUR_KEY: &str = "ACVideoTourURL";
 
 pub fn video_tour_url_of(raw: Option<&str>) -> Option<String> {
@@ -112,16 +113,63 @@ fn info_string(_key: &str) -> Option<String> {
     None
 }
 
+pub fn configured_release_notes_page() -> Option<String> {
+    info_string(RELEASE_NOTES_KEY)
+}
+
+pub fn release_notes_page_of(configured: Option<&str>) -> &str {
+    configured
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .unwrap_or(crate::menu_bridge::RELEASE_NOTES_URL)
+}
+
 pub fn release_notes_url(page: &str, version: &str) -> Option<String> {
+    let page = page.trim();
     let lower = page.to_ascii_lowercase();
-    if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+    let scheme_ends = lower.find("://")?;
+    if !matches!(&lower[..scheme_ends], "http" | "https") || page.len() <= scheme_ends + 3 {
         return None;
     }
+    let version = version.trim();
     Some(if version.is_empty() {
         page.to_owned()
     } else {
         format!("{page}#{version}")
     })
+}
+
+pub fn configured_release_notes_url(
+    configured_page: Option<&str>,
+    version: &str,
+) -> Option<String> {
+    release_notes_url(release_notes_page_of(configured_page), version)
+}
+
+pub fn should_open_release_notes_after_update(
+    updated: bool,
+    first_run: bool,
+    debug_build: bool,
+    isolated_instance: bool,
+    force_release_notes: bool,
+) -> bool {
+    if !updated || first_run {
+        return false;
+    }
+    force_release_notes || (!debug_build && !isolated_instance)
+}
+
+fn main_window_for_release_notes(state: &ardia_state::BrowserState) -> Option<WindowId> {
+    state
+        .focus_order
+        .iter()
+        .chain(state.window_order.iter().rev())
+        .find(|id| {
+            state
+                .window(id.as_str())
+                .is_some_and(|w| w.kind == WindowKind::Main)
+        })
+        .cloned()
 }
 
 fn encode_component(text: &str) -> String {
@@ -523,18 +571,77 @@ impl AppCoordinator {
         Ok(CommandOutcome::Ran)
     }
 
+    pub(crate) fn release_notes_url_for_app(&self) -> Option<String> {
+        let page = self
+            .config()
+            .release_notes_page
+            .clone()
+            .or_else(configured_release_notes_page);
+        let version = self
+            .config()
+            .app_version
+            .clone()
+            .unwrap_or_else(crate::cli::current_app_version);
+        configured_release_notes_url(page.as_deref(), &version)
+    }
+
     pub(crate) fn open_release_notes(
         &self,
         window: Option<WindowId>,
     ) -> Result<CommandOutcome, String> {
-        let url = release_notes_url(
-            crate::menu_bridge::RELEASE_NOTES_URL,
-            crate::cli::APP_VERSION,
-        )
-        .ok_or("release notes aren't set for this build")?;
+        let url = self
+            .release_notes_url_for_app()
+            .ok_or("release notes aren't set for this build")?;
         ardia_telemetry::counts::count("release_notes_opens_from_menu");
         self.open_in_tab_of(window, &url)?;
         Ok(CommandOutcome::Ran)
+    }
+
+    pub(crate) fn schedule_release_notes_after_update(&self) {
+        if !self.take_app_updated() {
+            return;
+        }
+        let config = self.config();
+        if config.onboarding {
+            ardia_telemetry::counts::count("release_notes_held_for_first_run");
+            return;
+        }
+        let isolated = config.scratch || config.background;
+        if !should_open_release_notes_after_update(
+            true,
+            false,
+            config.debug_build,
+            isolated,
+            config.force_release_notes,
+        ) {
+            return;
+        }
+        self.after_first_windows(|coordinator| coordinator.open_release_notes_after_update());
+    }
+
+    pub(crate) fn open_release_notes_after_update(&self) {
+        let Some(url) = self.release_notes_url_for_app() else {
+            return;
+        };
+        let window = main_window_for_release_notes(&self.store().snapshot());
+        let opened = match window {
+            Some(window) => self.dispatch_action(ardia_state::Action::NewTab {
+                window,
+                tab: ardia_state::NewTab {
+                    url: Some(url),
+                    ..ardia_state::NewTab::default()
+                },
+            }),
+            None => self.dispatch_action(ardia_state::Action::OpenWindow {
+                kind: WindowKind::Main,
+                profile: None,
+                url: Some(url),
+                frame: None,
+            }),
+        };
+        if opened.is_ok() {
+            ardia_telemetry::counts::count("release_notes_opens_after_update");
+        }
     }
 
     pub(crate) fn open_video_tour(
@@ -681,7 +788,7 @@ pub mod native {
     }
 
     pub fn show_about() {
-        let version = crate::cli::APP_VERSION;
+        let version = crate::cli::current_app_version();
         unsafe {
             let small: f64 = msg_send![objc2::class!(NSFont), smallSystemFontSize];
             let font: *mut AnyObject = msg_send![objc2::class!(NSFont), systemFontOfSize: small];
@@ -703,7 +810,7 @@ pub mod native {
                     msg_send![part, initWithString: &*ns(text), attributes: attributes];
                 let _: () = msg_send![credits, appendAttributedString: part];
             };
-            for (index, (title, url)) in super::about_links(version).iter().enumerate() {
+            for (index, (title, url)) in super::about_links(&version).iter().enumerate() {
                 if index > 0 {
                     append("  ·  ", plain);
                 }
@@ -712,7 +819,7 @@ pub mod native {
                 append(title, linked);
             }
             let options: *mut AnyObject = msg_send![objc2::class!(NSMutableDictionary), new];
-            let shown = ns(&super::display_version(version));
+            let shown = ns(&super::display_version(&version));
             let _: () = msg_send![options, setObject: &*shown, forKey: &*ns("ApplicationVersion")];
             let _: () = msg_send![options, setObject: credits, forKey: &*ns("Credits")];
             let app: *mut AnyObject = msg_send![objc2::class!(NSApplication), sharedApplication];
@@ -738,7 +845,449 @@ mod tests {
             release_notes_url("https://ardia.dev/release-notes", "0.9.1").as_deref(),
             Some("https://ardia.dev/release-notes#0.9.1")
         );
+        assert_eq!(
+            release_notes_url("https://ardia.dev/release-notes", "").as_deref(),
+            Some("https://ardia.dev/release-notes")
+        );
         assert_eq!(release_notes_url("ftp://x/notes", "0.9.1"), None);
+        assert_eq!(release_notes_url("https://", "0.9.1"), None);
+        assert_eq!(
+            configured_release_notes_url(None, "0.2.50-nightly.3").as_deref(),
+            Some("https://ardia.dev/release-notes#0.2.50-nightly.3")
+        );
+        assert_eq!(
+            configured_release_notes_url(Some("   "), "0.2.50-nightly.3").as_deref(),
+            Some("https://ardia.dev/release-notes#0.2.50-nightly.3")
+        );
+        assert_eq!(
+            configured_release_notes_url(
+                Some("https://nightly.ardia.dev/notes"),
+                "0.2.50-nightly.3",
+            )
+            .as_deref(),
+            Some("https://nightly.ardia.dev/notes#0.2.50-nightly.3")
+        );
+        assert_eq!(
+            configured_release_notes_url(Some("javascript:alert(1)"), "0.2.50-nightly.3"),
+            None
+        );
+    }
+
+    #[test]
+    fn should_open_release_notes_after_update_gates_first_run_dev_and_isolated_instances() {
+        assert!(should_open_release_notes_after_update(
+            true, false, false, false, false
+        ));
+        assert!(!should_open_release_notes_after_update(
+            false, false, false, false, false
+        ));
+        assert!(!should_open_release_notes_after_update(
+            false, false, false, false, true
+        ));
+        assert!(!should_open_release_notes_after_update(
+            true, true, false, false, false
+        ));
+        assert!(!should_open_release_notes_after_update(
+            true, true, false, false, true
+        ));
+        assert!(!should_open_release_notes_after_update(
+            true, false, true, false, false
+        ));
+        assert!(!should_open_release_notes_after_update(
+            true, false, false, true, false
+        ));
+        assert!(should_open_release_notes_after_update(
+            true, false, true, true, true
+        ));
+    }
+
+    fn coordinator_for_release_notes(
+        dir: &std::path::Path,
+        version: &str,
+        has_saved_session: bool,
+        restored_url: &str,
+        mut config: crate::CoordinatorConfig,
+    ) -> std::sync::Arc<AppCoordinator> {
+        use std::sync::Arc;
+
+        use ardia_engine::{BrowserEngine, MockBrowserEngine};
+
+        let updated =
+            crate::ntp_extras::load_for_launch_with_version(dir, version, has_saved_session);
+        let store = Arc::new(ardia_state::BrowserStore::in_memory(
+            ardia_state::BrowserState::from_session(
+                ardia_state::persistence::session::SessionData::fresh(Default::default()),
+                1_795_000_000_000,
+            ),
+            ardia_state::ids::IdGen::with_launch("release-notes-test"),
+        ));
+        store
+            .dispatch(ardia_state::Action::OpenWindow {
+                kind: WindowKind::Main,
+                profile: None,
+                url: Some(restored_url.to_owned()),
+                frame: None,
+            })
+            .expect("restored window");
+        let engine: Arc<dyn BrowserEngine> = Arc::new(MockBrowserEngine::started());
+        config.data_dir = Some(dir.to_path_buf());
+        config.app_updated = updated;
+        config.app_version = Some(version.to_owned());
+        let app = AppCoordinator::new(store, engine, config);
+        app.start();
+        app.pump();
+        app
+    }
+
+    #[test]
+    fn version_bump_opens_release_notes_foreground_tab_without_clobbering_restored_tabs() {
+        let _started = crate::telemetry::test_client::start_isolated(true);
+        let dir = tempfile::tempdir().expect("dir");
+        let data = ardia_state::DataDir::new(dir.path());
+        assert!(ardia_state::ntp_extras::save_release_notes(
+            &data,
+            &ardia_state::ntp_extras::ReleaseNotesDoc {
+                last_version: "0.2.50-nightly.2".into(),
+                pending: None,
+            },
+        ));
+        let _ = ardia_telemetry::counts::take(ardia_telemetry::consent_now().as_ref());
+        let app = coordinator_for_release_notes(
+            dir.path(),
+            "0.2.50-nightly.3",
+            true,
+            "https://restored.example/",
+            crate::CoordinatorConfig {
+                debug_build: false,
+                ..crate::CoordinatorConfig::default()
+            },
+        );
+        let state = app.store().snapshot();
+        let window = app.focused_window().expect("window");
+        let urls: Vec<String> = state
+            .view_tabs(window.as_str(), None)
+            .into_iter()
+            .map(|tab| tab.url.clone())
+            .collect();
+        assert_eq!(
+            urls,
+            vec![
+                "https://restored.example/".to_owned(),
+                "https://ardia.dev/release-notes#0.2.50-nightly.3".to_owned(),
+            ]
+        );
+        assert_eq!(
+            state.active_tab(window.as_str()).map(|t| t.url.as_str()),
+            Some("https://ardia.dev/release-notes#0.2.50-nightly.3")
+        );
+        let counts = ardia_telemetry::counts::take(ardia_telemetry::consent_now().as_ref());
+        assert_eq!(
+            counts
+                .get("release_notes_opens_after_update")
+                .and_then(serde_json::Value::as_u64),
+            Some(1)
+        );
+        assert_eq!(
+            ardia_state::ntp_extras::load_release_notes(&data).map(|doc| doc.last_version),
+            Some("0.2.50-nightly.3".into())
+        );
+
+        let relaunch = coordinator_for_release_notes(
+            dir.path(),
+            "0.2.50-nightly.3",
+            true,
+            "https://restored.example/",
+            crate::CoordinatorConfig {
+                debug_build: false,
+                ..crate::CoordinatorConfig::default()
+            },
+        );
+        let relaunch_state = relaunch.store().snapshot();
+        let relaunch_window = relaunch.focused_window().expect("window");
+        let relaunch_urls: Vec<String> = relaunch_state
+            .view_tabs(relaunch_window.as_str(), None)
+            .into_iter()
+            .map(|tab| tab.url.clone())
+            .collect();
+        assert_eq!(relaunch_urls, vec!["https://restored.example/".to_owned()]);
+    }
+
+    #[test]
+    fn custom_release_notes_url_is_honored_after_update_and_from_menu() {
+        let dir = tempfile::tempdir().expect("dir");
+        let data = ardia_state::DataDir::new(dir.path());
+        assert!(ardia_state::ntp_extras::save_release_notes(
+            &data,
+            &ardia_state::ntp_extras::ReleaseNotesDoc {
+                last_version: "0.2.50-nightly.2".into(),
+                pending: None,
+            },
+        ));
+        let app = coordinator_for_release_notes(
+            dir.path(),
+            "0.2.50-nightly.3",
+            true,
+            "https://restored.example/",
+            crate::CoordinatorConfig {
+                debug_build: false,
+                release_notes_page: Some("https://nightly.ardia.dev/release-notes".into()),
+                ..crate::CoordinatorConfig::default()
+            },
+        );
+        let window = app.focused_window().expect("window");
+        assert_eq!(
+            app.store()
+                .snapshot()
+                .active_tab(window.as_str())
+                .map(|t| t.url.clone())
+                .as_deref(),
+            Some("https://nightly.ardia.dev/release-notes#0.2.50-nightly.3")
+        );
+        app.open_release_notes(Some(window.clone())).expect("menu");
+        let urls: Vec<String> = app
+            .store()
+            .snapshot()
+            .view_tabs(window.as_str(), None)
+            .into_iter()
+            .map(|tab| tab.url.clone())
+            .collect();
+        assert_eq!(
+            urls,
+            vec![
+                "https://restored.example/".to_owned(),
+                "https://nightly.ardia.dev/release-notes#0.2.50-nightly.3".to_owned(),
+                "https://nightly.ardia.dev/release-notes#0.2.50-nightly.3".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn transition_from_crate_version_opens_bundle_version_release_notes_once() {
+        let dir = tempfile::tempdir().expect("dir");
+        let data = ardia_state::DataDir::new(dir.path());
+        assert!(ardia_state::ntp_extras::save_release_notes(
+            &data,
+            &ardia_state::ntp_extras::ReleaseNotesDoc {
+                last_version: env!("CARGO_PKG_VERSION").to_owned(),
+                pending: None,
+            },
+        ));
+        let app = coordinator_for_release_notes(
+            dir.path(),
+            "0.2.50-nightly.4",
+            true,
+            "https://restored.example/",
+            crate::CoordinatorConfig {
+                debug_build: false,
+                ..crate::CoordinatorConfig::default()
+            },
+        );
+        let window = app.focused_window().expect("window");
+        assert_eq!(
+            app.store()
+                .snapshot()
+                .active_tab(window.as_str())
+                .map(|t| t.url.clone())
+                .as_deref(),
+            Some("https://ardia.dev/release-notes#0.2.50-nightly.4")
+        );
+        assert_eq!(
+            ardia_state::ntp_extras::load_release_notes(&data).map(|doc| doc.last_version),
+            Some("0.2.50-nightly.4".into())
+        );
+
+        let second = coordinator_for_release_notes(
+            dir.path(),
+            "0.2.50-nightly.4",
+            true,
+            "https://restored.example/",
+            crate::CoordinatorConfig {
+                debug_build: false,
+                ..crate::CoordinatorConfig::default()
+            },
+        );
+        let second_window = second.focused_window().expect("window");
+        let second_urls: Vec<String> = second
+            .store()
+            .snapshot()
+            .view_tabs(second_window.as_str(), None)
+            .into_iter()
+            .map(|tab| tab.url.clone())
+            .collect();
+        assert_eq!(second_urls, vec!["https://restored.example/".to_owned()]);
+    }
+
+    #[test]
+    fn first_run_holds_release_notes_and_records_telemetry_count() {
+        let _started = crate::telemetry::test_client::start_isolated(true);
+        let dir = tempfile::tempdir().expect("dir");
+        let data = ardia_state::DataDir::new(dir.path());
+        assert!(ardia_state::ntp_extras::save_release_notes(
+            &data,
+            &ardia_state::ntp_extras::ReleaseNotesDoc {
+                last_version: "0.2.50-nightly.2".into(),
+                pending: None,
+            },
+        ));
+        let _ = ardia_telemetry::counts::take(ardia_telemetry::consent_now().as_ref());
+        let app = coordinator_for_release_notes(
+            dir.path(),
+            "0.2.50-nightly.3",
+            true,
+            "https://restored.example/",
+            crate::CoordinatorConfig {
+                onboarding: true,
+                debug_build: false,
+                force_release_notes: true,
+                ..crate::CoordinatorConfig::default()
+            },
+        );
+        let window = app.focused_window().expect("window");
+        let urls: Vec<String> = app
+            .store()
+            .snapshot()
+            .view_tabs(window.as_str(), None)
+            .into_iter()
+            .map(|tab| tab.url.clone())
+            .collect();
+        assert_eq!(urls, vec!["https://restored.example/".to_owned()]);
+        let counts = ardia_telemetry::counts::take(ardia_telemetry::consent_now().as_ref());
+        assert_eq!(
+            counts
+                .get("release_notes_held_for_first_run")
+                .and_then(serde_json::Value::as_u64),
+            Some(1)
+        );
+        assert_eq!(counts.get("release_notes_opens_after_update"), None);
+    }
+
+    #[test]
+    fn isolated_and_debug_instances_skip_release_notes_unless_forced() {
+        for config in [
+            crate::CoordinatorConfig {
+                debug_build: true,
+                scratch: false,
+                background: false,
+                force_release_notes: false,
+                ..crate::CoordinatorConfig::default()
+            },
+            crate::CoordinatorConfig {
+                debug_build: false,
+                scratch: true,
+                background: false,
+                force_release_notes: false,
+                ..crate::CoordinatorConfig::default()
+            },
+            crate::CoordinatorConfig {
+                debug_build: false,
+                scratch: false,
+                background: true,
+                force_release_notes: false,
+                ..crate::CoordinatorConfig::default()
+            },
+        ] {
+            let dir = tempfile::tempdir().expect("dir");
+            let data = ardia_state::DataDir::new(dir.path());
+            assert!(ardia_state::ntp_extras::save_release_notes(
+                &data,
+                &ardia_state::ntp_extras::ReleaseNotesDoc {
+                    last_version: "0.2.50-nightly.2".into(),
+                    pending: None,
+                },
+            ));
+            let app = coordinator_for_release_notes(
+                dir.path(),
+                "0.2.50-nightly.3",
+                true,
+                "https://restored.example/",
+                config,
+            );
+            let window = app.focused_window().expect("window");
+            let urls: Vec<String> = app
+                .store()
+                .snapshot()
+                .view_tabs(window.as_str(), None)
+                .into_iter()
+                .map(|tab| tab.url.clone())
+                .collect();
+            assert_eq!(urls, vec!["https://restored.example/".to_owned()]);
+        }
+
+        let dir = tempfile::tempdir().expect("dir");
+        let data = ardia_state::DataDir::new(dir.path());
+        assert!(ardia_state::ntp_extras::save_release_notes(
+            &data,
+            &ardia_state::ntp_extras::ReleaseNotesDoc {
+                last_version: "0.2.50-nightly.2".into(),
+                pending: None,
+            },
+        ));
+        let forced = coordinator_for_release_notes(
+            dir.path(),
+            "0.2.50-nightly.3",
+            true,
+            "https://restored.example/",
+            crate::CoordinatorConfig {
+                debug_build: true,
+                scratch: true,
+                background: true,
+                force_release_notes: true,
+                ..crate::CoordinatorConfig::default()
+            },
+        );
+        let window = forced.focused_window().expect("window");
+        assert_eq!(
+            forced
+                .store()
+                .snapshot()
+                .active_tab(window.as_str())
+                .map(|t| t.url.clone())
+                .as_deref(),
+            Some("https://ardia.dev/release-notes#0.2.50-nightly.3")
+        );
+    }
+
+    #[test]
+    fn missing_release_notes_doc_with_existing_session_opens_release_notes_once() {
+        let dir = tempfile::tempdir().expect("dir");
+        let app = coordinator_for_release_notes(
+            dir.path(),
+            "0.2.50-nightly.3",
+            true,
+            "https://restored.example/",
+            crate::CoordinatorConfig {
+                debug_build: false,
+                ..crate::CoordinatorConfig::default()
+            },
+        );
+        let window = app.focused_window().expect("window");
+        assert_eq!(
+            app.store()
+                .snapshot()
+                .active_tab(window.as_str())
+                .map(|t| t.url.clone())
+                .as_deref(),
+            Some("https://ardia.dev/release-notes#0.2.50-nightly.3")
+        );
+        let second = coordinator_for_release_notes(
+            dir.path(),
+            "0.2.50-nightly.3",
+            true,
+            "https://restored.example/",
+            crate::CoordinatorConfig {
+                debug_build: false,
+                ..crate::CoordinatorConfig::default()
+            },
+        );
+        let second_window = second.focused_window().expect("window");
+        let urls: Vec<String> = second
+            .store()
+            .snapshot()
+            .view_tabs(second_window.as_str(), None)
+            .into_iter()
+            .map(|tab| tab.url.clone())
+            .collect();
+        assert_eq!(urls, vec!["https://restored.example/".to_owned()]);
     }
 
     #[test]

@@ -1149,7 +1149,7 @@ impl Adoption {
                 "backup": format!("{BACKUPS_DIR}/{name}"),
                 "files": now.len(),
                 "manifestSha256": manifest_sha,
-                "app": crate::cli::app_version(),
+                "app": crate::cli::current_app_version(),
             }),
             made,
         )?;
@@ -1374,7 +1374,7 @@ pub fn refusal_details(refusal: &Refusal) -> String {
     [
         format!(
             "Ardia {} couldn't back up the previous version's tabs and settings.",
-            crate::cli::app_version()
+            crate::cli::current_app_version()
         ),
         format!("Reason: {}", refusal.reason.plain()),
         format!("Kind: {}", refusal.reason.kind()),

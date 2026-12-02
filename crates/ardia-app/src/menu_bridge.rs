@@ -279,7 +279,7 @@ impl AppCoordinator {
         let state = self.store().snapshot();
         format!(
             "Ardia {}\nengine: {:?}\nwindows: {}\ntabs: {}\nprofiles: {}\n{}",
-            crate::cli::APP_VERSION,
+            crate::cli::current_app_version(),
             self.backend(),
             state.windows.len(),
             state.tabs.len(),

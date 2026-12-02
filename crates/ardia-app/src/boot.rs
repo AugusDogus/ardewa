@@ -64,14 +64,15 @@ fn prepare_environment(config: &LaunchConfig) {
 pub struct OwnerWrites {
     data_dir: std::path::PathBuf,
     mark_onboarding: bool,
+    has_saved_session: bool,
 }
 
 impl OwnerWrites {
-    pub fn run(self) {
-        crate::ntp_extras::preload(&self.data_dir);
+    pub fn run(self) -> bool {
         if self.mark_onboarding {
             crate::onboarding_doc::mark_completed_for_existing_session(&self.data_dir);
         }
+        crate::ntp_extras::load_for_launch(&self.data_dir, self.has_saved_session)
     }
 }
 
@@ -103,7 +104,8 @@ pub fn open_store(config: &LaunchConfig) -> anyhow::Result<(Arc<BrowserStore>, b
         report.windows_realigned_to_auto_hide_tabs as u64,
         std::sync::atomic::Ordering::Relaxed,
     );
-    let mark_onboarding = saved.is_none() && report.source != SessionSource::Fresh;
+    let has_saved_session = report.source != SessionSource::Fresh;
+    let mark_onboarding = saved.is_none() && has_saved_session;
     if mark_onboarding {
         onboarding = false;
     }
@@ -119,6 +121,7 @@ pub fn open_store(config: &LaunchConfig) -> anyhow::Result<(Arc<BrowserStore>, b
         OwnerWrites {
             data_dir: config.data_dir.clone(),
             mark_onboarding,
+            has_saved_session,
         },
     ))
 }
@@ -590,6 +593,7 @@ pub fn hosted_coordinator(
             favicon_dir: Some(config.data_dir.join("Favicons")),
             delays_new_tab_pages: true,
             reads_config_at_launch: true,
+            force_release_notes: config.force_release_notes,
             ..CoordinatorConfig::default()
         },
     );
@@ -609,7 +613,8 @@ pub fn hosted_coordinator(
             note_session_counts(&store);
             crate::telemetry::started(&coordinator);
             kept.push(Box::new(crate::auto_clean_up::start(&store)));
-            owner_writes.run();
+            let app_updated = owner_writes.run();
+            coordinator.note_app_updated(app_updated);
             coordinator.start_plugins(&config.data_dir, config.scratch);
             kept.push(Box::new(start_ipc(&config, &coordinator)));
             kept
@@ -640,7 +645,7 @@ fn run_standalone(
     }
     crate::telemetry_events::mark_engine_started();
     let (store, onboarding, owner_writes) = open_store(&config)?;
-    owner_writes.run();
+    let app_updated = owner_writes.run();
     crate::telemetry::start(&config.data_dir, config.scratch);
     let _usage = crate::telemetry::watch_store(&store);
     let _snapshot = crate::telemetry_snapshot::start(&store, &config.data_dir);
@@ -657,6 +662,8 @@ fn run_standalone(
             favicon_dir: Some(config.data_dir.join("Favicons")),
             delays_new_tab_pages: true,
             reads_config_at_launch: true,
+            force_release_notes: config.force_release_notes,
+            app_updated,
             ..CoordinatorConfig::default()
         },
     );
@@ -1086,6 +1093,7 @@ mod launch_session_counts {
             framework: None,
             onboarding: false,
             ipc: false,
+            force_release_notes: false,
         }
     }
 

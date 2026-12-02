@@ -959,6 +959,7 @@ mod tests {
             framework: None,
             onboarding: false,
             ipc: true,
+            force_release_notes: false,
         };
         assert_eq!(
             leave_for_later(&config(&["https://example.com/a"]), Some(&queue), "Ardia"),

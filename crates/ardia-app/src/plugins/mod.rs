@@ -174,7 +174,7 @@ impl PluginEnv for CoordinatorEnv {
     }
 
     fn app_version(&self) -> String {
-        crate::cli::APP_VERSION.to_owned()
+        crate::cli::current_app_version()
     }
 
     fn control_on(&self) -> bool {

@@ -76,17 +76,17 @@ impl AppCoordinator {
         self.control_admits(connection, method)?;
         match method {
             "hello" => {
-                if let Some(problem) = crate::control_protocol::client_protocol_problem(
-                    params,
-                    env!("CARGO_PKG_VERSION"),
-                ) {
+                let version = crate::cli::current_app_version();
+                if let Some(problem) =
+                    crate::control_protocol::client_protocol_problem(params, &version)
+                {
                     return Err(problem);
                 }
                 let caller = params
                     .get("caller")
                     .and_then(crate::program_control::parse_control_caller);
                 self.with_program_control(|book| book.hello(connection, caller));
-                Ok(crate::control_protocol::hello(env!("CARGO_PKG_VERSION")))
+                Ok(crate::control_protocol::hello(&version))
             }
             "caller" => {
                 let known = self.with_program_control(|book| book.note_caller(connection));
@@ -422,7 +422,7 @@ impl AppCoordinator {
             .map(|t| t.id.to_string());
         let live = self.bridge.lock().tabs.len();
         json!({
-            "version": env!("CARGO_PKG_VERSION"),
+            "version": crate::cli::current_app_version(),
             "engine": format!("{:?}", self.backend()).to_lowercase(),
             "started": self.is_started(),
             "shuttingDown": self.is_shutting_down(),

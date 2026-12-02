@@ -57,7 +57,7 @@ pub struct HttpTransport {
 
 impl HttpTransport {
     pub fn new() -> Option<HttpTransport> {
-        let agent = format!("Ardia/{}", env!("CARGO_PKG_VERSION"));
+        let agent = format!("Ardia/{}", crate::cli::current_app_version());
         let client = reqwest_client::ReqwestClient::user_agent(&agent).ok()?;
         Some(HttpTransport {
             client: Arc::new(client),
