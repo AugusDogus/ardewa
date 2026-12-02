@@ -9,9 +9,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ardia_engine::{EngineTabId, Services};
+use ardia_state::TabId;
 use ardia_state::engines::tab_engine;
 use ardia_state::model::PageEngine;
-use ardia_state::{ProfileId, TabId};
 use futures::FutureExt as _;
 use futures::channel::oneshot;
 use futures::future::LocalBoxFuture;
@@ -19,6 +19,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use super::site_sync::WebKitStoreBinding;
 use super::telemetry::{self, SiteDataCarry, SiteDataChromiumWrites, SiteDataSkip};
 use crate::coordinator::AppCoordinator;
 
@@ -1305,20 +1306,24 @@ struct Lane {
     waiting: std::collections::VecDeque<oneshot::Sender<()>>,
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct LaneKey {
+    profile: String,
+    origin: Option<String>,
+}
+
 thread_local! {
-    static COMMIT_LANES: std::cell::RefCell<HashMap<String, Lane>> =
+    static CARRY_LANES: std::cell::RefCell<HashMap<LaneKey, Lane>> =
         std::cell::RefCell::new(HashMap::new());
 }
 
-struct LaneTurn {
-    profile: String,
-}
+pub(super) struct LaneTurn(LaneKey);
 
 impl Drop for LaneTurn {
     fn drop(&mut self) {
-        let _ = COMMIT_LANES.try_with(|lanes| {
+        let _ = CARRY_LANES.try_with(|lanes| {
             let mut lanes = lanes.borrow_mut();
-            let Some(lane) = lanes.get_mut(&self.profile) else {
+            let Some(lane) = lanes.get_mut(&self.0) else {
                 return;
             };
             while let Some(next) = lane.waiting.pop_front() {
@@ -1326,40 +1331,56 @@ impl Drop for LaneTurn {
                     return;
                 }
             }
-            lanes.remove(&self.profile);
+            lanes.remove(&self.0);
         });
     }
 }
 
 fn enter_commit_lane(profile: &str) -> LocalBoxFuture<'static, LaneTurn> {
-    let profile = profile.to_owned();
-    let waiting = COMMIT_LANES.with(|lanes| {
-        let mut lanes = lanes.borrow_mut();
-        let lane = lanes.entry(profile.clone()).or_default();
-        if !lane.busy {
-            lane.busy = true;
-            return None;
-        }
-        let (turn, wait) = oneshot::channel();
-        lane.waiting.push_back(turn);
-        Some(wait)
-    });
+    enter_lane(LaneKey {
+        profile: profile.to_owned(),
+        origin: None,
+    })
+}
+
+pub(super) fn enter_storage_write_lane(
+    profile: &str,
+    origin: &str,
+) -> LocalBoxFuture<'static, LaneTurn> {
+    enter_lane(LaneKey {
+        profile: profile.to_owned(),
+        origin: Some(origin.to_owned()),
+    })
+}
+
+fn enter_lane(key: LaneKey) -> LocalBoxFuture<'static, LaneTurn> {
     async move {
+        let wait = CARRY_LANES.with(|lanes| {
+            let mut lanes = lanes.borrow_mut();
+            let lane = lanes.entry(key.clone()).or_default();
+            if !lane.busy {
+                lane.busy = true;
+                return None;
+            }
+            let (turn, wait) = oneshot::channel();
+            lane.waiting.push_back(turn);
+            Some(wait)
+        });
         let mut queued = QueuedForLane {
-            profile: profile.clone(),
-            wait: waiting,
+            key: Some(key),
+            wait,
         };
         if let Some(wait) = queued.wait.as_mut() {
             let _ = wait.await;
         }
         queued.wait = None;
-        LaneTurn { profile }
+        LaneTurn(queued.key.take().expect("a lane waiter has a key"))
     }
     .boxed_local()
 }
 
 struct QueuedForLane {
-    profile: String,
+    key: Option<LaneKey>,
     wait: Option<oneshot::Receiver<()>>,
 }
 
@@ -1368,9 +1389,7 @@ impl Drop for QueuedForLane {
         if let Some(mut wait) = self.wait.take()
             && matches!(wait.try_recv(), Ok(Some(())))
         {
-            drop(LaneTurn {
-                profile: std::mem::take(&mut self.profile),
-            });
+            drop(LaneTurn(self.key.take().expect("a lane waiter has a key")));
         }
     }
 }
@@ -1563,7 +1582,12 @@ type WebKitReadFixture = Box<
 >;
 
 #[cfg(test)]
+type WebKitWriteFixture =
+    Box<dyn FnOnce(Vec<PageCookie>) -> LocalBoxFuture<'static, Option<WebKitWritten>>>;
+
+#[cfg(test)]
 thread_local! {
+    static WEBKIT_WRITE_FIXTURE: std::cell::RefCell<Option<WebKitWriteFixture>> = const { std::cell::RefCell::new(None) };
     static WEBKIT_READ_FIXTURE: std::cell::RefCell<Option<WebKitReadFixture>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -1583,10 +1607,9 @@ fn restore_base_key(before: &Base, merged: &mut Base, key: &str) {
 struct CarryWrite {
     webkit_restore: Option<(u64, Vec<String>)>,
     chromium_deletions: Option<ChromiumDeletionProof>,
-    profile: String,
+    binding: WebKitStoreBinding,
     site: String,
     to: PageEngine,
-    epoch: u64,
     data_dir: Option<PathBuf>,
     put: Vec<PageCookie>,
     drop: Vec<PageCookie>,
@@ -1734,10 +1757,6 @@ impl AppCoordinator {
             .snapshot()
             .settings
             .engine_switch_carries_site_data
-    }
-
-    fn engine_profile_name(&self, profile: &ProfileId) -> String {
-        self.store().snapshot().engine_profile(profile)
     }
 
     pub(crate) fn note_site_visit(&self, tab: &TabId, engine: PageEngine, url: &str) {
@@ -2035,6 +2054,10 @@ impl AppCoordinator {
         storage: BTreeMap<String, StorageChange>,
         still: Option<StillWanted>,
     ) -> LocalBoxFuture<'static, Option<WebKitWritten>> {
+        #[cfg(test)]
+        if let Some(write) = WEBKIT_WRITE_FIXTURE.with(|fixture| fixture.borrow_mut().take()) {
+            return write(set);
+        }
         #[cfg(target_os = "macos")]
         {
             native::write(profile, epoch, set, remove, storage, still)
@@ -2049,8 +2072,7 @@ impl AppCoordinator {
     async fn write_chromium(&self, plan: &mut CarryWrite) -> Option<ChromiumWritten> {
         let engine = self.engine()?;
         let CarryWrite {
-            profile,
-            epoch,
+            binding,
             page,
             put: set,
             drop: remove,
@@ -2063,10 +2085,11 @@ impl AppCoordinator {
             chromium_deletions,
             ..
         } = plan;
-        let profile = profile.as_str();
+        let profile = binding.store.as_str();
+        let epoch = binding.epoch;
         let dir = self.profile_dir_of(profile);
         let allowed =
-            || write_allowed(profile, *epoch) && still.as_ref().is_none_or(|still| still());
+            || write_allowed(profile, epoch) && still.as_ref().is_none_or(|still| still());
         let mut cookies = 0;
         let mut removed = 0;
         let mut same_site_kept = 0;
@@ -2075,7 +2098,7 @@ impl AppCoordinator {
             && !remove.is_empty()
         {
             let current = self.webkit_origins_with_checked_data(profile);
-            let observed = self.observed_cookie_deletions(profile, *epoch, cookie_base, &current);
+            let observed = self.observed_cookie_deletions(profile, epoch, cookie_base, &current);
             let hosts: Vec<_> = proof
                 .read
                 .cookies
@@ -2182,6 +2205,11 @@ impl AppCoordinator {
         let mut landed = HashSet::new();
         if let Some(dir) = dir {
             for (origin, change) in storage.iter_mut() {
+                let _turn = if change.remove.is_empty() {
+                    None
+                } else {
+                    Some(enter_storage_write_lane(profile, origin).await)
+                };
                 if !allowed() {
                     break;
                 }
@@ -2282,12 +2310,13 @@ impl AppCoordinator {
         to: PageEngine,
         origin: Option<String>,
     ) -> LocalBoxFuture<'static, SiteDataCarry> {
-        self.carry_site_while(profile, site, to, origin, None)
+        let binding = WebKitStoreBinding::new(self, profile, None);
+        self.carry_site_while(binding, site, to, origin, None)
     }
 
-    pub(crate) fn carry_site_while(
+    pub(super) fn carry_site_while(
         self: &Arc<Self>,
-        profile: String,
+        binding: WebKitStoreBinding,
         site: String,
         to: PageEngine,
         origin: Option<String>,
@@ -2296,13 +2325,20 @@ impl AppCoordinator {
         if !self.carries_site_data() {
             return futures::future::ready(SiteDataCarry::default()).boxed_local();
         }
-        let key = format!("{profile}|{site}|{to:?}");
+        let key = format!("{}|{site}|{to:?}", binding.store);
         let me = Arc::clone(self);
         let consent = ardia_telemetry::counts::consent_in_scope();
-        let running = still.clone();
-        claimed_carry(key, running, move |carrying| {
+        let wanted: StillWanted = {
+            let weak = self.weak();
+            let binding = binding.clone();
+            Rc::new(move || {
+                weak.upgrade().is_some_and(|app| binding.is_current(&app))
+                    && still.as_ref().is_none_or(|still| still())
+            })
+        };
+        claimed_carry(key, Some(wanted.clone()), move |carrying| {
             ardia_telemetry::counts::counting_in(consent, async move {
-                me.carry_now(&profile, &site, to, origin.as_deref(), still, carrying)
+                me.carry_now(binding, &site, to, origin.as_deref(), wanted, carrying)
                     .await
             })
         })
@@ -2310,23 +2346,20 @@ impl AppCoordinator {
 
     async fn carry_now(
         self: &Arc<Self>,
-        profile: &str,
+        binding: WebKitStoreBinding,
         site: &str,
         to: PageEngine,
         origin: Option<&str>,
-        still: Option<StillWanted>,
+        wanted: StillWanted,
         carrying: Rc<CarryClaim>,
     ) -> SiteDataCarry {
+        let profile = binding.store.as_str();
+        let epoch = binding.epoch;
         let data_dir = self.config().data_dir.clone();
         settle_clears(profile).await;
-        if still.as_ref().is_some_and(|still| !still()) {
+        if !wanted() {
             return SiteDataCarry::default();
         }
-        let epoch = clear_epoch(profile);
-        let read_profile = profile.to_owned();
-        let wanted: StillWanted = Rc::new(move || {
-            clear_epoch(&read_profile) == epoch && still.as_ref().is_none_or(|still| still())
-        });
         let entry = with_ledger(data_dir.as_deref(), |ledger| {
             if let Some(origin) = origin {
                 note_origin(ledger, profile, site, origin);
@@ -2465,6 +2498,7 @@ impl AppCoordinator {
             let export_app = self.clone();
             let export_profile = profile.to_owned();
             let can_export = wanted.clone();
+            let export_binding = binding.clone();
             let (finished, exported) = oneshot::channel();
             let consent = ardia_telemetry::counts::consent_in_scope();
             self.spawn_under(consent, async move {
@@ -2475,6 +2509,9 @@ impl AppCoordinator {
                 } else {
                     0
                 };
+                if cookies > 0 && export_binding.store_is_current(&export_app) {
+                    note_commit(&export_profile, &domains, &origins);
+                }
                 std::mem::drop(turn);
                 std::mem::drop(claim);
                 carrying.settle(SiteDataCarry {
@@ -2614,10 +2651,9 @@ impl AppCoordinator {
                 read: webkit_origins,
                 observed: observed_deletions,
             }),
-            profile: profile.to_owned(),
+            binding,
             site: site.to_owned(),
             to,
-            epoch,
             data_dir,
             put,
             drop,
@@ -2659,7 +2695,7 @@ impl AppCoordinator {
         mut plan: CarryWrite,
         claim: WriteClaim,
     ) -> SiteDataCarry {
-        if !write_allowed(&plan.profile, plan.epoch) {
+        if !write_allowed(&plan.binding.store, plan.binding.epoch) {
             ardia_telemetry::counts::count("site_data_carries_dropped_by_clear");
             return SiteDataCarry::default();
         }
@@ -2677,10 +2713,9 @@ impl AppCoordinator {
         };
         let CarryWrite {
             webkit_restore,
-            profile,
+            binding,
             site,
             to,
-            epoch,
             data_dir,
             put,
             drop,
@@ -2699,7 +2734,8 @@ impl AppCoordinator {
         } = plan;
         let _carrying = carrying;
         let _turn = turn;
-        let profile = profile.as_str();
+        let profile = binding.store.as_str();
+        let epoch = binding.epoch;
         let site = site.as_str();
         let (written_cookies, written_removed, written_storage, landed, same_site_kept, replaced) =
             if let Some(written) = chromium_written {
@@ -2764,7 +2800,7 @@ impl AppCoordinator {
             ardia_telemetry::counts::count("site_data_carries_dropped_by_clear");
             return carry;
         }
-        if still.as_ref().is_some_and(|still| !still()) {
+        if !binding.store_is_current(&self) {
             return carry;
         }
         if writing {
@@ -2782,7 +2818,10 @@ impl AppCoordinator {
             });
         }
         let reconciled = cookies_landed && storage.keys().all(|o| landed.contains(o));
-        if reconciled && let Some((revision, checked_origins)) = webkit_restore {
+        if reconciled
+            && still.as_ref().is_none_or(|still| still())
+            && let Some((revision, checked_origins)) = webkit_restore
+        {
             self.note_webkit_restored(profile, checked_origins, revision);
         }
         with_ledger(data_dir.as_deref(), |ledger| {
@@ -2840,17 +2879,21 @@ impl AppCoordinator {
         let Some(origin) = web_origin(url).filter(|_| !listed.is_incognito()) else {
             return futures::future::ready(0).boxed_local();
         };
-        let profile = self.engine_profile_name(&listed.profile_id);
+        let profile = state.engine_profile(&listed.profile_id);
+        let binding = WebKitStoreBinding::new(self, profile, Some(listed.profile_id.clone()));
         let host = host_of_origin(&origin);
         let learn = self.learn_domains(vec![host.clone()]);
         let me = Arc::clone(self);
         async move {
             learn.await;
+            if !binding.is_current(&me) {
+                return 0;
+            }
             let site = site_of_host(&host);
             if site.is_empty() {
                 return 0;
             }
-            me.carry_site_while(profile, site, to, Some(origin), still)
+            me.carry_site_while(binding, site, to, Some(origin), still)
                 .await
                 .cookies
         }
@@ -2903,6 +2946,7 @@ impl AppCoordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ardia_state::ProfileId;
 
     #[test]
     fn clearing_site_data_turns_away_carries_read_before_it() {
@@ -3425,6 +3469,229 @@ mod tests {
     }
 
     #[test]
+    fn site_data_carry_serializes_a_same_origin_preflight_with_chromium_deletes() {
+        let (app, mock, profile, _) = carry_app("carry-storage-preflight");
+        let origin = "https://app.test";
+        let tab = TabId::new("storage-delete-visit");
+        let binding = WebKitStoreBinding::new(&app, profile.clone(), None);
+        with_ledger(None, |ledger| {
+            let entry = ledger.entry(profile.clone()).or_default();
+            entry.storage.insert(
+                origin.into(),
+                Base::from([("login".into(), storage_fingerprint("fake-storage"))]),
+            );
+            note_origin(ledger, &profile, "app.test", origin);
+        });
+        mock.set_devtools_handler("Network.getAllCookies", |_, _| Ok(json!({"cookies": []})));
+        mock.set_service_handler("ac_local_storage_read", |_, _| {
+            Ok(json!({"items": [["login", "fake-storage"]]}))
+        });
+        mock.set_service_handler("ac_local_storage_write", move |_, data| {
+            assert_eq!(data["origin"], origin);
+            assert_eq!(data["remove"], json!(["login"]));
+            Ok(json!({"written": 1}))
+        });
+        mock.gate().hold_services(&["ac_local_storage_write"]);
+        app.note_webkit_commit(&tab, &profile, origin);
+        app.note_webkit_restored(
+            &profile,
+            vec![origin.into()],
+            app.webkit_restore_revision(&profile),
+        );
+        let grant = app.webkit_origins_with_checked_data(&profile)[origin];
+        WEBKIT_READ_FIXTURE.with(|fixture| {
+            fixture.replace(Some(Box::new(move |completed, _| {
+                completed();
+                futures::future::ready(Some(WebKitRead {
+                    cookies: Vec::new(),
+                    storage: BTreeMap::from([(origin.into(), Some(Vec::new()))]),
+                }))
+                .boxed_local()
+            })));
+        });
+
+        let foreground = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let spawned = foreground.clone();
+        app.attach_spawner(move |task| spawned.borrow_mut().push(task));
+        let mut carry = app.carry_site(
+            profile.clone(),
+            "app.test".into(),
+            PageEngine::Chromium,
+            None,
+        );
+        assert!((&mut carry).now_or_never().is_none());
+        let mut writer = foreground.borrow_mut().pop().unwrap();
+        assert!((&mut writer).now_or_never().is_none());
+        let [deletion] = mock
+            .gate()
+            .held()
+            .try_into()
+            .unwrap_or_else(|held: Vec<_>| {
+                panic!("expected one Chromium deletion batch, got {held:?}")
+            });
+
+        app.leave_webkit_site(&tab);
+        let mut preflight = Box::pin(app.begin_webkit_preflight(&binding, origin));
+        assert!((&mut preflight).now_or_never().is_none());
+        assert_eq!(
+            app.webkit_origins_with_checked_data(&profile).get(origin),
+            Some(&grant)
+        );
+        assert_eq!(
+            app.begin_webkit_preflight(&binding, "https://unrelated.test")
+                .now_or_never(),
+            Some(true)
+        );
+        assert!(mock.gate().release(deletion.id));
+        futures::executor::block_on(writer);
+        assert_eq!(futures::executor::block_on(carry).storage, 1);
+        assert_eq!(preflight.now_or_never(), Some(true));
+        assert!(
+            !app.webkit_origins_with_checked_data(&profile)
+                .contains_key(origin)
+        );
+    }
+
+    #[test]
+    fn site_data_carry_mode_switch_abandons_a_profile_deleted_during_lookup() {
+        let (app, mock, profile, page) = carry_app("carry-mode-switch-deleted");
+        let tab = app.bridge.lock().tabs.by_right(&page).cloned().unwrap();
+        let host = "deleted-carry-mode-switch.test";
+        let url = format!("https://{host}/");
+        assert!(!knows_host(host));
+        mock.set_service_handler("ac_registrable_domains", move |_, _| {
+            Ok(json!({"domains": [host]}))
+        });
+        mock.gate().hold_services(&["ac_registrable_domains"]);
+        let mut carry = app.carry_sign_in(&tab, &url, PageEngine::Webkit, None);
+        assert!((&mut carry).now_or_never().is_none());
+        let [lookup] = mock
+            .gate()
+            .held()
+            .try_into()
+            .unwrap_or_else(|held: Vec<_>| panic!("expected one domain lookup, got {held:?}"));
+        let epoch = clear_epoch(&profile);
+        app.dispatch_action(ardia_state::Action::DeleteProfile {
+            profile: ProfileId::new(&profile),
+        })
+        .unwrap();
+        assert!(clear_epoch(&profile) > epoch);
+        let webkit_read = Rc::new(std::cell::Cell::new(false));
+        let did_read = webkit_read.clone();
+        WEBKIT_READ_FIXTURE.with(|fixture| {
+            fixture.replace(Some(Box::new(move |_, _| {
+                did_read.set(true);
+                futures::future::ready(None).boxed_local()
+            })));
+        });
+        assert!(mock.gate().release(lookup.id));
+        assert_eq!(futures::executor::block_on(carry), 0);
+        WEBKIT_READ_FIXTURE.with(|fixture| fixture.borrow_mut().take());
+        assert!(knows_host(host));
+        assert!(!webkit_read.get());
+        with_ledger(None, |ledger| {
+            assert!(
+                !ledger
+                    .get(&profile)
+                    .is_some_and(|entry| entry.sites.contains_key(host))
+            );
+        });
+    }
+
+    #[test]
+    fn site_data_carry_records_a_landed_webkit_write_after_its_owner_retires() {
+        let (app, mock, profile, page) = carry_app("carry-record-after-retire");
+        let tab = app.bridge.lock().tabs.by_right(&page).cloned().unwrap();
+        let site = "app.test";
+        let origin = "https://app.test";
+        let login = signed_in("login", "fake-session", None, true);
+        let login_key = cookie_key(&login);
+        let fingerprint = cookie_fingerprint(&login);
+        mock.set_devtools_handler("Network.getAllCookies", move |_, _| {
+            Ok(json!({"cookies": [login]}))
+        });
+        let witness = TabId::new("write-retirement-active-visit");
+        app.note_webkit_commit(&witness, &profile, origin);
+        assert!(
+            !app.webkit_origins_with_checked_data(&profile)
+                .contains_key(origin)
+        );
+        let seen = commit_count(&profile);
+        WEBKIT_READ_FIXTURE.with(|fixture| {
+            fixture.replace(Some(Box::new(|completed, _| {
+                completed();
+                futures::future::ready(Some(WebKitRead::default())).boxed_local()
+            })));
+        });
+        let (complete, completion) = oneshot::channel();
+        let submitted = Rc::new(std::cell::Cell::new(false));
+        let started = submitted.clone();
+        WEBKIT_WRITE_FIXTURE.with(|fixture| {
+            fixture.replace(Some(Box::new(move |cookies| {
+                assert_eq!(cookies.len(), 1);
+                started.set(true);
+                async move { completion.await.ok() }.boxed_local()
+            })));
+        });
+        let foreground = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let spawned = foreground.clone();
+        app.attach_spawner(move |task| spawned.borrow_mut().push(task));
+        let weak = app.weak();
+        let owner = tab.clone();
+        let still: StillWanted = Rc::new(move || {
+            weak.upgrade()
+                .is_some_and(|app| app.engine_tab(&owner) == Some(page))
+        });
+        let binding =
+            WebKitStoreBinding::new(&app, profile.clone(), Some(ProfileId::new(&profile)));
+        let mut carry = app.carry_site_while(
+            binding.clone(),
+            site.into(),
+            PageEngine::Webkit,
+            Some(origin.into()),
+            Some(still.clone()),
+        );
+        assert!((&mut carry).now_or_never().is_none());
+        let mut writer = foreground.borrow_mut().pop().unwrap();
+        assert!((&mut writer).now_or_never().is_none());
+        assert!(submitted.get());
+        let domains = [site.into()];
+        let origins = [origin.into()];
+        let mut waiter = enter_commit_lane(&profile);
+        assert!((&mut waiter).now_or_never().is_none());
+        assert!(!committed_since(&profile, seen, &domains, &origins));
+
+        app.dispatch_action(ardia_state::Action::CloseTabs {
+            tabs: vec![tab],
+            last_closes_window: false,
+        })
+        .unwrap();
+        assert!(!still());
+        assert!(binding.store_is_current(&app));
+        complete
+            .send(WebKitWritten {
+                cookies: 1,
+                ..WebKitWritten::default()
+            })
+            .unwrap();
+        futures::executor::block_on(writer);
+        assert_eq!(futures::executor::block_on(carry).cookies, 1);
+        let _turn = waiter
+            .now_or_never()
+            .expect("the overlapping carry can proceed");
+        assert!(committed_since(&profile, seen, &domains, &origins));
+        with_ledger(None, |ledger| {
+            let entry = &ledger[&profile];
+            assert_eq!(entry.cookies.get(&login_key), Some(&fingerprint));
+            assert!(entry.sites[site].carried.get(PageEngine::Webkit).is_some());
+        });
+        assert!(
+            !app.webkit_origins_with_checked_data(&profile)
+                .contains_key(origin)
+        );
+    }
+
+    #[test]
     fn site_data_carry_stops_webkit_reads_when_a_profile_is_deleted() {
         use ardia_state::{Action, ProfileId};
 
@@ -3553,10 +3820,9 @@ mod tests {
         let plan = CarryWrite {
             webkit_restore: None,
             chromium_deletions: None,
-            profile: profile.to_owned(),
+            binding: WebKitStoreBinding::new(app, profile.to_owned(), None),
             site: site.to_owned(),
             to: PageEngine::Chromium,
-            epoch,
             data_dir: None,
             put: cookies.put.iter().map(|(_, c)| c.clone()).collect(),
             drop: Vec::new(),
@@ -3636,10 +3902,9 @@ mod tests {
         let plan = CarryWrite {
             webkit_restore: None,
             chromium_deletions: None,
-            profile: profile.to_owned(),
+            binding: WebKitStoreBinding::new(app, profile.to_owned(), None),
             site: site.to_owned(),
             to: PageEngine::Chromium,
-            epoch,
             data_dir: None,
             put,
             drop,

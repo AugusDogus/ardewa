@@ -554,6 +554,11 @@ pub fn write(
         let _ = wait.await;
         let mut stored = 0u64;
         for (origin, change) in storage {
+            if !super::write_allowed(&profile, epoch)
+                || still.as_ref().is_some_and(|still| !still())
+            {
+                break;
+            }
             let Some(root) = root_url(&origin) else {
                 continue;
             };

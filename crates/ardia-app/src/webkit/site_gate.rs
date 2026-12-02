@@ -10,6 +10,7 @@ use parking_lot::Mutex;
 pub const GATE_DEADLINE: Duration = Duration::from_millis(600);
 pub const CARRY_DEADLINE: Duration = Duration::from_millis(450);
 
+#[derive(Clone)]
 pub struct Owner {
     pub tab: TabId,
     pub generation: u64,

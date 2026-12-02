@@ -527,15 +527,16 @@ fn carry_key(profile: &str, site: &str, to: PageEngine) -> String {
     format!("{profile}|{site}|{to:?}")
 }
 
-struct WebKitStoreBinding {
-    store: String,
+#[derive(Clone)]
+pub(super) struct WebKitStoreBinding {
+    pub(super) store: String,
     owner: Option<(ProfileId, u64)>,
     page: Option<site_gate::Owner>,
-    epoch: u64,
+    pub(super) epoch: u64,
 }
 
 impl WebKitStoreBinding {
-    fn new(app: &AppCoordinator, store: String, owner: Option<ProfileId>) -> Self {
+    pub(super) fn new(app: &AppCoordinator, store: String, owner: Option<ProfileId>) -> Self {
         let epoch = site_data::clear_epoch(&store);
         let owner = owner.map(|owner| {
             let binding_epoch = app.webkit_profile_binding_epoch(&owner);
@@ -549,13 +550,16 @@ impl WebKitStoreBinding {
         }
     }
 
-    fn is_current(&self, app: &AppCoordinator) -> bool {
-        site_data::clear_epoch(&self.store) == self.epoch
-            && app.carries_site_data_in_background()
+    pub(super) fn is_current(&self, app: &AppCoordinator) -> bool {
+        self.store_is_current(app)
             && self
                 .page
                 .as_ref()
                 .is_none_or(|page| super::page::generation(&page.tab) == Some(page.generation))
+    }
+
+    pub(super) fn store_is_current(&self, app: &AppCoordinator) -> bool {
+        site_data::clear_epoch(&self.store) == self.epoch
             && match &self.owner {
                 Some((owner, epoch)) => {
                     app.webkit_profile_binding_epoch(owner) == *epoch
@@ -659,11 +663,12 @@ impl AppCoordinator {
         to: PageEngine,
         origin: Option<String>,
     ) -> LocalBoxFuture<'static, SiteDataCarry> {
-        let profile = binding.store.clone();
         let weak = self.weak();
-        let still =
-            std::rc::Rc::new(move || weak.upgrade().is_some_and(|app| binding.is_current(&app)));
-        self.carry_site_while(profile, site, to, origin, Some(still))
+        let still = std::rc::Rc::new(move || {
+            weak.upgrade()
+                .is_some_and(|app| app.carries_site_data_in_background())
+        });
+        self.carry_site_while(binding, site, to, origin, Some(still))
     }
 
     fn site_sync_later(
@@ -693,10 +698,6 @@ impl AppCoordinator {
                 return;
             };
             let load = token();
-            let deadline_id = id.clone();
-            coordinator.site_sync_later(load.clone(), site_gate::GATE_DEADLINE, move |_| {
-                site_gate::release(&deadline_id)
-            });
             coordinator.post_under(load, move |c| c.on_site_gate(id, profile, origin, owner));
         })));
     }
@@ -733,27 +734,26 @@ impl AppCoordinator {
         };
         let mut binding = WebKitStoreBinding::new(self, profile, owner_profile);
         binding.page = owner;
-        if !binding.is_current(self) {
-            site_gate::release(&id);
-            return;
-        }
-        self.bridge.lock().webkit.committed_sites.begin_load(
-            binding.page.as_ref().map(|owner| &owner.tab),
-            &binding.store,
-            &origin,
-            Instant::now(),
-        );
-        self.watch_webkit_cookies(&binding.store);
-        let began = Instant::now();
-        let prepare =
-            self.prepare_webkit_load(binding, origin, |host| self.learn_domains(vec![host]));
         self.spawn_under(token(), async move {
+            let load_began = Instant::now();
+            if !me.begin_webkit_preflight(&binding, &origin).await {
+                site_gate::release(&id);
+                return;
+            }
+            let deadline_id = id.clone();
+            me.site_sync_later(token(), site_gate::GATE_DEADLINE, move |_| {
+                site_gate::release(&deadline_id)
+            });
+            me.watch_webkit_cookies(&binding.store);
+            let began = Instant::now();
+            let prepare =
+                me.prepare_webkit_load(binding, origin, |host| me.learn_domains(vec![host]));
             match prepare.await {
                 Some(carry) => {
                     let left = site_gate::CARRY_DEADLINE.saturating_sub(began.elapsed());
                     let done = site_data::with_deadline(carry.map(|_| true), left, false).await;
                     telemetry::note_site_data_gate(
-                        began.elapsed().as_secs_f64() * 1000.0,
+                        load_began.elapsed().as_secs_f64() * 1000.0,
                         true,
                         !done,
                     );
@@ -762,11 +762,29 @@ impl AppCoordinator {
             }
             log::debug!(
                 "a WebKit load waited {:?} for its site data",
-                began.elapsed()
+                load_began.elapsed()
             );
             drop(me);
             site_gate::release(&id);
         });
+    }
+
+    pub(super) async fn begin_webkit_preflight(
+        &self,
+        binding: &WebKitStoreBinding,
+        origin: &str,
+    ) -> bool {
+        let _turn = site_data::enter_storage_write_lane(&binding.store, origin).await;
+        if !self.carries_site_data_in_background() || !binding.is_current(self) {
+            return false;
+        }
+        self.bridge.lock().webkit.committed_sites.begin_load(
+            binding.page.as_ref().map(|owner| &owner.tab),
+            &binding.store,
+            origin,
+            Instant::now(),
+        );
+        true
     }
 
     fn prepare_webkit_load(
@@ -778,14 +796,17 @@ impl AppCoordinator {
         let Some(me) = self.weak().upgrade() else {
             return futures::future::ready(None).boxed_local();
         };
-        if !binding.is_current(self) || web_origin(&origin).is_none() {
+        if !self.carries_site_data_in_background()
+            || !binding.is_current(self)
+            || web_origin(&origin).is_none()
+        {
             return futures::future::ready(None).boxed_local();
         }
         let host = host_of_origin(&origin);
         let learn = learn(host.clone());
         async move {
             learn.await;
-            if !binding.is_current(&me) {
+            if !me.carries_site_data_in_background() || !binding.is_current(&me) {
                 return None;
             }
             let profile = &binding.store;
