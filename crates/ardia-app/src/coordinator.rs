@@ -1103,6 +1103,7 @@ impl AppCoordinator {
                 previous_folder,
                 previous_engine,
             } => {
+                self.forget_webkit_cookie_profile(&previous_key);
                 let state = self.store.snapshot();
                 if crate::reconcile::canonical_profile_folder(&state, &profile) != previous_folder {
                     self.forget_profile_binding(&profile);

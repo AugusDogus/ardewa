@@ -4,9 +4,9 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ardia_state::TabId;
 use ardia_state::model::PageEngine;
 use ardia_state::settings::{EngineMode, Settings};
+use ardia_state::{ProfileId, TabId};
 use futures::FutureExt as _;
 use futures::channel::oneshot;
 use futures::future::LocalBoxFuture;
@@ -209,6 +209,13 @@ impl WebKitVisits {
             *self.revisions.entry(profile.to_owned()).or_default() += 1;
             self.checked.remove(&visit);
             self.recent.remove(&visit);
+            for load in self
+                .provisional_visits
+                .values_mut()
+                .filter(|load| load.visit == visit)
+            {
+                load.reconciled = false;
+            }
         }
         if let Some(tab) = tab {
             self.provisional_visits.insert(
@@ -520,6 +527,37 @@ fn carry_key(profile: &str, site: &str, to: PageEngine) -> String {
     format!("{profile}|{site}|{to:?}")
 }
 
+struct WebKitStoreBinding {
+    store: String,
+    owner: Option<ProfileId>,
+    epoch: u64,
+}
+
+impl WebKitStoreBinding {
+    fn new(store: String, owner: Option<ProfileId>) -> Self {
+        let epoch = site_data::clear_epoch(&store);
+        Self {
+            store,
+            owner,
+            epoch,
+        }
+    }
+
+    fn is_current(&self, app: &AppCoordinator) -> bool {
+        site_data::clear_epoch(&self.store) == self.epoch
+            && app.carries_site_data_in_background()
+            && match &self.owner {
+                Some(owner) => app.store().read(|state| {
+                    state
+                        .profiles
+                        .get(owner)
+                        .is_some_and(|profile| profile.engine_profile() == self.store)
+                }),
+                None => app.webkit_cookie_profile_exists(&self.store),
+            }
+    }
+}
+
 impl AppCoordinator {
     pub(crate) fn note_webkit_commit(&self, tab: &TabId, profile: &str, url: &str) {
         let next = web_origin(url).map(|origin| (profile.to_owned(), origin));
@@ -583,16 +621,15 @@ impl AppCoordinator {
 
     fn carry_in_background(
         self: &Arc<Self>,
-        profile: String,
+        binding: WebKitStoreBinding,
         site: String,
         to: PageEngine,
         origin: Option<String>,
     ) -> LocalBoxFuture<'static, SiteDataCarry> {
+        let profile = binding.store.clone();
         let weak = self.weak();
-        let still = std::rc::Rc::new(move || {
-            weak.upgrade()
-                .is_some_and(|app| app.carries_site_data_in_background())
-        });
+        let still =
+            std::rc::Rc::new(move || weak.upgrade().is_some_and(|app| binding.is_current(&app)));
         self.carry_site_while(profile, site, to, origin, Some(still))
     }
 
@@ -649,15 +686,33 @@ impl AppCoordinator {
             site_gate::release(&id);
             return;
         };
+        let owner_profile = if let Some(owner) = &owner {
+            let Some(profile) = self
+                .store()
+                .read(|state| state.tabs.get(&owner.tab).map(|tab| tab.profile_id.clone()))
+            else {
+                site_gate::release(&id);
+                return;
+            };
+            Some(profile)
+        } else {
+            None
+        };
+        let binding = WebKitStoreBinding::new(profile, owner_profile);
+        if !binding.is_current(self) {
+            site_gate::release(&id);
+            return;
+        }
         self.bridge.lock().webkit.committed_sites.begin_load(
             owner.as_ref().map(|owner| &owner.tab),
-            &profile,
+            &binding.store,
             &origin,
             Instant::now(),
         );
-        self.watch_webkit_cookies(&profile);
+        self.watch_webkit_cookies(&binding.store);
         let began = Instant::now();
-        let prepare = self.prepare_webkit_load(profile, origin);
+        let prepare =
+            self.prepare_webkit_load(binding, origin, |host| self.learn_domains(vec![host]));
         self.spawn_under(token(), async move {
             match prepare.await {
                 Some(carry) => {
@@ -682,19 +737,24 @@ impl AppCoordinator {
 
     fn prepare_webkit_load(
         &self,
-        profile: String,
+        binding: WebKitStoreBinding,
         origin: String,
+        learn: impl FnOnce(String) -> LocalBoxFuture<'static, ()>,
     ) -> LocalBoxFuture<'static, Option<LocalBoxFuture<'static, SiteDataCarry>>> {
         let Some(me) = self.weak().upgrade() else {
             return futures::future::ready(None).boxed_local();
         };
-        if !self.carries_site_data_in_background() || web_origin(&origin).is_none() {
+        if !binding.is_current(self) || web_origin(&origin).is_none() {
             return futures::future::ready(None).boxed_local();
         }
         let host = host_of_origin(&origin);
-        let learn = self.learn_domains(vec![host.clone()]);
+        let learn = learn(host.clone());
         async move {
             learn.await;
+            if !binding.is_current(&me) {
+                return None;
+            }
+            let profile = &binding.store;
             if !site_data::knows_host(&host) {
                 telemetry::note_site_data_skip(SiteDataSkip::SiteUnresolved);
             }
@@ -703,15 +763,15 @@ impl AppCoordinator {
                 return None;
             }
             let data_dir = me.config().data_dir.clone();
-            let open = me.open_in(&profile, &site, PageEngine::Chromium);
+            let open = me.open_in(profile, &site, PageEngine::Chromium);
             let wanted = with_ledger(data_dir.as_deref(), |ledger| {
-                needs_webkit_preflight(ledger.get(&profile), &site, &origin, open)
+                needs_webkit_preflight(ledger.get(profile), &site, &origin, open)
             });
             if !wanted {
                 let changed = with_ledger(data_dir.as_deref(), |ledger| {
                     touch(
                         ledger,
-                        &profile,
+                        profile,
                         &site,
                         PageEngine::Webkit,
                         site_data::now_ms(),
@@ -723,7 +783,7 @@ impl AppCoordinator {
                 }
                 return None;
             }
-            Some(me.carry_in_background(profile, site, PageEngine::Webkit, Some(origin)))
+            Some(me.carry_in_background(binding, site, PageEngine::Webkit, Some(origin)))
         }
         .boxed_local()
     }
@@ -767,7 +827,12 @@ impl AppCoordinator {
             }
             if let Some(me) = c.weak().upgrade() {
                 log::debug!("carrying {site}'s sign-ins to {to:?} in the background");
-                let carry = me.carry_in_background(profile, site, to, None);
+                let binding = WebKitStoreBinding {
+                    store: profile,
+                    owner: None,
+                    epoch,
+                };
+                let carry = me.carry_in_background(binding, site, to, None);
                 c.spawn_under(token(), async move {
                     carry.await;
                 });
@@ -1310,30 +1375,37 @@ mod tests {
         .expect("cookie")
     }
 
-    #[test]
-    fn cookie_observer_drops_in_flight_work_and_detaches_after_the_last_profile_is_deleted() {
+    fn webkit_observer_app(profiles: &[&str]) -> Arc<AppCoordinator> {
         use ardia_state::persistence::session::{LoadOptions, SessionData};
-        use ardia_state::{Action, BrowserState, BrowserStore, ProfileId};
-        use std::cell::RefCell;
-        use std::rc::Rc;
+        use ardia_state::{Action, BrowserState, BrowserStore};
 
         let store = Arc::new(BrowserStore::in_memory(
             BrowserState::from_session(SessionData::fresh(LoadOptions::default()), 0),
-            ardia_state::ids::IdGen::with_launch("cookie-observer-delete"),
+            ardia_state::ids::IdGen::with_launch(profiles[0]),
         ));
         let engine = Arc::new(ardia_engine::MockBrowserEngine::started());
         let app = AppCoordinator::new(store, engine, crate::CoordinatorConfig::default());
-        let profile = "cookie-observer-delete-first";
-        let sibling = "cookie-observer-delete-second";
-        for name in [profile, sibling] {
+        for name in profiles {
             app.dispatch_action(Action::CreateProfileAs {
                 id: ProfileId::new(name),
-                name: name.into(),
+                name: (*name).into(),
                 color: None,
                 icon: None,
             })
             .unwrap();
         }
+        app
+    }
+
+    #[test]
+    fn cookie_observer_drops_in_flight_work_and_detaches_after_the_last_profile_is_deleted() {
+        use ardia_state::Action;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let profile = "cookie-observer-delete-first";
+        let sibling = "cookie-observer-delete-second";
+        let app = webkit_observer_app(&[profile, sibling]);
 
         let watches = Rc::new(RefCell::new(HashMap::new()));
         assert_eq!(
@@ -1395,6 +1467,183 @@ mod tests {
         COOKIE_UNWATCH_FIXTURE.with(|fixture| {
             fixture.take();
         });
+    }
+
+    #[test]
+    fn cookie_observer_retires_the_old_store_when_the_last_profile_rebinds() {
+        use ardia_state::Action;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let profile = "cookie-observer-rebound";
+        let alias = "cookie-observer-rebound-alias";
+        let source = "cookie-observer-rebound-source";
+        let app = webkit_observer_app(&[profile, alias, source]);
+        app.dispatch_action(Action::ShareProfileData {
+            profile: ProfileId::new(alias),
+            with: ProfileId::new(profile),
+        })
+        .unwrap();
+
+        let watches = Rc::new(RefCell::new(HashMap::new()));
+        assert_eq!(
+            watch_cookie_store(&mut watches.borrow_mut(), 1, profile, || 42),
+            (true, true)
+        );
+        assert_eq!(
+            watch_cookie_store(&mut watches.borrow_mut(), 2, source, || 43),
+            (true, true)
+        );
+        let detached = Rc::new(RefCell::new(Vec::new()));
+        let registered = watches.clone();
+        let removed = detached.clone();
+        COOKIE_UNWATCH_FIXTURE.with(|fixture| {
+            fixture.replace(Some(Box::new(move |profile| {
+                if let Some(store) = unwatch_cookie_store(&mut registered.borrow_mut(), profile) {
+                    removed.borrow_mut().push(store);
+                }
+            })));
+        });
+
+        let binding = WebKitStoreBinding::new(profile.into(), Some(ProfileId::new(profile)));
+        let epoch = binding.epoch;
+        assert!(binding.is_current(&app));
+        app.hold_cookie_observation(profile)(&[cookie("app.test", "login", "signed-in")]);
+        let active = app.request_cookie_observation(profile, true).unwrap();
+        assert!(app.request_cookie_observation(profile, true).is_none());
+        let grants = app.queued_cookie_grants(profile, epoch).unwrap();
+        let completion = active.fingerprint(Instant::now(), &[], grants);
+
+        app.dispatch_action(Action::ShareProfileData {
+            profile: ProfileId::new(profile),
+            with: ProfileId::new(source),
+        })
+        .unwrap();
+        assert!(!binding.is_current(&app));
+        assert_eq!(site_data::clear_epoch(profile), epoch);
+        assert!(with_sync(|sync| sync.observations[profile]
+            .snapshot
+            .is_some()));
+        assert!(detached.borrow().is_empty());
+
+        app.dispatch_quietly(Action::ShareProfileData {
+            profile: ProfileId::new(alias),
+            with: ProfileId::new(source),
+        })
+        .expect("the importer can rebind the last profile");
+        assert!(site_data::clear_epoch(profile) > epoch);
+        assert!(
+            app.finish_cookie_observation(profile, epoch, Some(completion))
+                .is_none()
+        );
+        assert!(!with_sync(|sync| sync.observations.contains_key(profile)));
+        assert_eq!(*detached.borrow(), [42]);
+        assert_eq!(
+            watches.borrow()[&2].profiles,
+            HashSet::from([source.to_owned()])
+        );
+        COOKIE_UNWATCH_FIXTURE.with(|fixture| {
+            fixture.take();
+        });
+    }
+
+    #[test]
+    fn webkit_preflight_abandons_deleted_profiles_before_ledger_or_store_work() {
+        use ardia_state::Action;
+        use std::task::Context;
+
+        for (profile, host, needs_carry, delete_during_lookup) in [
+            (
+                "preflight-deleted-touch",
+                "preflight-touch.example",
+                false,
+                true,
+            ),
+            (
+                "preflight-deleted-read",
+                "preflight-read.example",
+                true,
+                true,
+            ),
+            (
+                "preflight-deleted-carry",
+                "preflight-carry.example",
+                true,
+                false,
+            ),
+        ] {
+            let app = webkit_observer_app(&[profile]);
+            let origin = format!("https://{host}");
+            if needs_carry {
+                let login = cookie(host, "login", "signed-in");
+                with_ledger(None, |ledger| {
+                    ledger
+                        .entry(profile.to_owned())
+                        .or_default()
+                        .cookies
+                        .insert(cookie_key(&login), cookie_fingerprint(&login));
+                });
+            }
+            let binding = WebKitStoreBinding::new(profile.into(), Some(ProfileId::new(profile)));
+            let (reply, lookup) = oneshot::channel();
+            let mut prepare = app.prepare_webkit_load(binding, origin, |requested| {
+                assert_eq!(requested, host);
+                async move {
+                    lookup.await.unwrap();
+                    site_data::remember_domain(host, host);
+                }
+                .boxed_local()
+            });
+            let delete = || {
+                app.dispatch_action(Action::DeleteProfile {
+                    profile: ProfileId::new(profile),
+                })
+                .unwrap();
+            };
+            let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+            assert!(prepare.as_mut().poll(&mut cx).is_pending());
+            if delete_during_lookup {
+                delete();
+            }
+            reply.send(()).unwrap();
+            let carry = futures::executor::block_on(prepare);
+            if delete_during_lookup {
+                assert!(carry.is_none());
+            } else {
+                let carry = carry.expect("the live profile needs a carry");
+                delete();
+                futures::executor::block_on(carry);
+            }
+            assert!(!with_ledger(None, |ledger| {
+                ledger
+                    .get(profile)
+                    .is_some_and(|entry| entry.sites.contains_key(host))
+            }));
+        }
+    }
+
+    #[test]
+    fn an_older_reconciled_load_cannot_restore_a_grant_revoked_by_a_newer_preflight() {
+        let mut visits = WebKitVisits::default();
+        let active = TabId::new("active");
+        let older = TabId::new("older");
+        let newer = TabId::new("newer");
+        let profile = "personal";
+        let origin = "https://a.test";
+        let visit = (profile.into(), origin.into());
+        let now = Instant::now();
+        visits.note(&active, Some(visit.clone()), now);
+        visits.begin_load(Some(&older), profile, origin, now);
+        let revision = visits.revision(profile);
+        visits.record_checked(profile, vec![origin.into()], revision, now);
+        assert!(visits.provisional_visits[&older].reconciled);
+
+        visits.note(&active, None, now);
+        visits.begin_load(Some(&newer), profile, origin, now);
+        assert_ne!(visits.revision(profile), revision);
+        visits.note(&older, Some(visit), now);
+        assert!(visits.active_origins(profile).is_empty());
+        assert!(visits.origins(profile, now).is_empty());
     }
 
     #[test]

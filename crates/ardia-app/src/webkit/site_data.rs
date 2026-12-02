@@ -2225,6 +2225,9 @@ impl AppCoordinator {
         let wanted = || still.as_ref().is_none_or(|still| still());
         let data_dir = self.config().data_dir.clone();
         settle_clears(profile).await;
+        if !wanted() {
+            return SiteDataCarry::default();
+        }
         let epoch = clear_epoch(profile);
         let entry = with_ledger(data_dir.as_deref(), |ledger| {
             if let Some(origin) = origin {
@@ -2270,12 +2273,18 @@ impl AppCoordinator {
         let restore_revision = self.webkit_restore_revision(profile);
         let seen = commit_count(profile);
         let mut chromium = self.read_chromium(profile, &domains, &origins).await;
+        if !wanted() {
+            return SiteDataCarry::default();
+        }
         let (mut webkit, mut webkit_origins) = self
             .read_webkit_with_grants(profile, &domains, &origins)
             .await;
         let turn = enter_commit_lane(profile).await;
         if committed_since(profile, seen, &domains, &origins) {
             chromium = self.read_chromium(profile, &domains, &origins).await;
+            if !wanted() {
+                return SiteDataCarry::default();
+            }
             (webkit, webkit_origins) = self
                 .read_webkit_with_grants(profile, &domains, &origins)
                 .await;
