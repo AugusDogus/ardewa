@@ -12,7 +12,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
-import com.ardia.browser.android.MainActivity
+import com.ardia.browser.android.BrowserActivity
 import com.ardia.browser.android.system.SystemDevice
 import com.ardia.browser.android.system.SystemStore
 import com.ardia.design.ArdiaTheme
@@ -62,7 +62,7 @@ class PhoneShareActivity : ComponentActivity() {
         private const val SUBJECT_LIMIT = 1024
 
         private fun openInMain(activity: Activity, link: String): Boolean = try {
-            activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(link), activity, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(link), activity, BrowserActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             true
         } catch (missing: ActivityNotFoundException) {
             false

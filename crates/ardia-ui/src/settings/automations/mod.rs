@@ -112,6 +112,7 @@ pub struct Automations {
     pub test_typed: String,
     pub rule_sheet: Option<RuleSheet>,
     pub connect_sheet: Option<ConnectSheet>,
+    pub connect_attempt: u64,
     pub app_links_profile: Option<ProfileId>,
     _subscriptions: Vec<Subscription>,
 }
@@ -162,6 +163,7 @@ impl Automations {
             test_typed: String::new(),
             rule_sheet: None,
             connect_sheet: None,
+            connect_attempt: 0,
             app_links_profile: None,
             _subscriptions: subscriptions,
         }

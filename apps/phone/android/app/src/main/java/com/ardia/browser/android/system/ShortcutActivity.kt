@@ -5,7 +5,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
-import com.ardia.browser.android.MainActivity
+import com.ardia.browser.android.BrowserActivity
 
 class ShortcutActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -16,7 +16,7 @@ class ShortcutActivity : Activity() {
 
     companion object {
         fun forward(context: Context, intent: Intent): Intent = Intent(intent)
-            .setComponent(ComponentName(context, MainActivity::class.java))
+            .setComponent(ComponentName(context, BrowserActivity::class.java))
             .setFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     }
 }

@@ -17,6 +17,7 @@ import { showToast } from "../toasts/store";
 import { clearArchivedTabs, currentTabs, setAutoArchiveInterval } from "../tabs/store";
 import type { AutoArchiveInterval } from "../tabs/tabModels";
 import { countUsage } from "../telemetry/telemetry";
+import { refreshAppIcon } from "./appIcon";
 import { closeSettings } from "./nav";
 import { clampGlassClarity, clampPageCornerRadius, type ColorChoice, type MediaSkipSeconds, type NightShadeMode, type Preferences, type SwipeNavigationMode } from "./preferences";
 import { CLEARED_TOAST, clearedDetail, clearSince, exportableUrls, FALLBACK_ENGINES, FILTER_LIST_ADDRESS, pickerEngines, listsUpdateFailed, websiteDataKinds, type ClearChoice, type ClearRange } from "./settingsRules";
@@ -56,6 +57,7 @@ export function setAppLinks(choice: AppLinkChoice) {
 }
 
 export async function refreshSettings() {
+  void refreshAppIcon();
   const [state, shade, engines, opensApps] = await Promise.all([
     settled(() => blocking.state(), null),
     settled(() => pages.nightShade(null, false), null),

@@ -3,7 +3,7 @@ import { View } from "react-native";
 import { copyText } from "../../../state/app/system";
 import { focusWindow } from "../../../state/windows/nativeWindow";
 import { connectGoogleDrive } from "../../../state/live/googleAuth";
-import { connectBitbucket, connectConfluence, connectGithub, connectNotion, SOURCES, startGithubDeviceFlow, type DeviceFlow } from "../../../state/live/sources";
+import { cancelGithubConnect, connectBitbucket, connectConfluence, connectGithub, connectNotion, SOURCES, startGithubDeviceFlow, type DeviceFlow } from "../../../state/live/sources";
 import { live, updateConfig } from "../../../state/live/store";
 import type { LiveSourceId } from "../../../state/live/types";
 import { openUrlFromSettings, settingsBrowserWindow } from "../../../state/settings/settingsWindows";
@@ -81,6 +81,7 @@ function GithubConnect({ busy, run }: ConnectProps) {
   const [token, setToken] = useState("");
   const [clientId, setClientId] = useState(live().config.githubClientId);
   const [flow, setFlow] = useState<DeviceFlow | null>(null);
+  useEffect(() => () => cancelGithubConnect(), []);
   useEffect(() => () => flow?.cancel(), [flow]);
 
   const signIn = () =>

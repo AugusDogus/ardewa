@@ -1,36 +1,54 @@
 const RESERVE_RATIO = 0.1;
 export const FALLBACK_COOLDOWN_MS = 30_000;
 const MAX_FALLBACK_COOLDOWN_MS = 15 * 60_000;
+const MAX_RETRY_AFTER_MS = 24 * 60 * 60_000;
 const GITHUB_CONCURRENCY = 4;
 
 export type HeaderReader = { get(name: string): string | null };
 
-type Quota = { limit: number; remaining: number; resetAt: number };
+type Quota = { limit: number; remaining: number; resetAt: number; cappedAt: number };
 type Pause = { attempt: number; retryAt: number };
 
-function quotaFromHeaders(headers: HeaderReader): Quota | null {
+function quotaFromHeaders(headers: HeaderReader): Omit<Quota, "cappedAt"> | null {
   const limit = Number(headers.get("x-ratelimit-limit") ?? NaN);
   const remaining = Number(headers.get("x-ratelimit-remaining") ?? NaN);
   const reset = Number(headers.get("x-ratelimit-reset") ?? NaN);
   if (!Number.isFinite(limit) || limit <= 0 || !Number.isFinite(remaining) || remaining < 0 || !Number.isFinite(reset)) return null;
-  return { limit, remaining, resetAt: reset * 1000 };
+  const resetAt = reset * 1000;
+  return Number.isFinite(resetAt) ? { limit, remaining, resetAt } : null;
 }
 
 export function retryAtFromHeaders(headers: HeaderReader | null, now: number): number | undefined {
   const retryAfter = headers?.get("retry-after")?.trim();
   if (retryAfter) {
-    if (/^\d+$/.test(retryAfter)) return now + Number(retryAfter) * 1000;
-    const date = Date.parse(retryAfter);
-    if (Number.isFinite(date) && date > now) return date;
+    if (/^\d+$/.test(retryAfter)) {
+      const seconds = Number(retryAfter);
+      if (Number.isFinite(seconds) && seconds > 0) return now + Math.min(seconds * 1000, MAX_RETRY_AFTER_MS);
+    } else {
+      const date = Date.parse(retryAfter);
+      if (Number.isFinite(date) && date > now) return Math.min(date, now + MAX_RETRY_AFTER_MS);
+    }
   }
   const reset = Number(headers?.get("x-ratelimit-reset") ?? NaN) * 1000;
-  return Number.isFinite(reset) && reset > now ? reset : undefined;
+  return Number.isFinite(reset) && reset > now ? Math.min(reset, now + MAX_RETRY_AFTER_MS) : undefined;
 }
 
 const fallbackCooldownMs = (attempt: number) => Math.min(FALLBACK_COOLDOWN_MS * 2 ** Math.max(0, attempt - 1), MAX_FALLBACK_COOLDOWN_MS);
 
 export function namesRateLimit(text: unknown): boolean {
   return typeof text === "string" && /rate limit|abuse detection mechanism/i.test(text);
+}
+
+export function isRateLimitReply(status: number, headers: HeaderReader, ...texts: unknown[]): boolean {
+  if (status === 429) return true;
+  if (status !== 403) return false;
+  return !!headers.get("retry-after")?.trim() || headers.get("x-ratelimit-remaining") === "0" || texts.some(namesRateLimit);
+}
+
+export function nextPause(previous: { attempt: number; until: number } | null, headers: HeaderReader, now: number): { attempt: number; until: number } {
+  const attempt = previous && previous.until > now ? previous.attempt : (previous?.attempt ?? 0) + 1;
+  const proposed = retryAtFromHeaders(headers, now) ?? now + fallbackCooldownMs(attempt);
+  return { attempt, until: previous && previous.until > now ? Math.max(previous.until, proposed) : proposed };
 }
 
 export function graphqlRateLimited(errors: readonly { type?: string; message?: string }[] | undefined, headers: HeaderReader | null): boolean {
@@ -48,7 +66,7 @@ export function createGithubLimits(clock: () => number = Date.now, concurrency =
     const now = clock();
     const quota = quotas.get(scope);
     const floor = interactive ? 1 : (quota?.limit ?? 0) * RESERVE_RATIO;
-    const byQuota = quota && quota.resetAt > now && quota.remaining < floor ? quota.resetAt : null;
+    const byQuota = quota && quota.cappedAt > now && quota.remaining < floor ? quota.cappedAt : null;
     const pause = pauses.get(scope);
     const byPause = !interactive && pause && pause.retryAt > now ? pause.retryAt : null;
     return byQuota === null && byPause === null ? null : Math.max(byQuota ?? 0, byPause ?? 0);
@@ -64,11 +82,13 @@ export function createGithubLimits(clock: () => number = Date.now, concurrency =
     record(scope, { limit: rateLimit.limit, remaining: rateLimit.remaining, resetAt });
   }
 
-  function record(scope: string, quota: Quota | null) {
+  function record(scope: string, quota: Omit<Quota, "cappedAt"> | null) {
     if (!quota) return;
+    const now = clock();
     const previous = quotas.get(scope);
-    if (previous && quota.resetAt < previous.resetAt) return;
-    quotas.set(scope, quota);
+    if (previous && previous.cappedAt > now && (quota.resetAt < previous.resetAt || (quota.resetAt === previous.resetAt && quota.remaining > previous.remaining))) return;
+    const cappedAt = previous && previous.cappedAt > now && quota.resetAt === previous.resetAt ? previous.cappedAt : Math.min(quota.resetAt, now + MAX_RETRY_AFTER_MS);
+    quotas.set(scope, { ...quota, cappedAt });
   }
 
   function rateLimited(scope: string, retryAt?: number) {

@@ -138,7 +138,7 @@ def flick(folder, name):
 
 def launch(folder, name):
     rows, command, lines = load(folder, name)
-    starts = [wall_of(line) for line in lines if "ActivityTaskManager: START u0" in line and f"{PACKAGE}/com.ardia.browser.android.MainActivity" in line and "LAUNCHER" in line]
+    starts = [wall_of(line) for line in lines if "ActivityTaskManager: START u0" in line and re.search(rf"{re.escape(PACKAGE)}/com\.ardia\.browser\.android\.(Main|Browser)Activity", line) and "LAUNCHER" in line]
     totals = [int(value) for value in re.findall(r"TotalTime: (\d+)", command)]
     results = []
     for n, moment in enumerate(starts):

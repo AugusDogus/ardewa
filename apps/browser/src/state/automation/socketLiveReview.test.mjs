@@ -54,7 +54,9 @@ async function withGithub(fetch, body) {
   await controlOn();
   S().createWindow({ url: "https://a.example/" });
   const saved = SOURCES.github.fetch;
+  const savedGone = SOURCES.github.resolveGone;
   SOURCES.github.fetch = fetch;
+  SOURCES.github.resolveGone = async () => ({});
   setAccount("github", { login: "me", name: null, avatar: null, connectedAt: 1 });
   try {
     const made = await ok("live.create", { kind: "pullRequests" });
@@ -64,6 +66,7 @@ async function withGithub(fetch, body) {
     await ok("live.remove", { folder: made.id });
   } finally {
     SOURCES.github.fetch = saved;
+    SOURCES.github.resolveGone = savedGone;
     setAccount("github", null);
   }
 }

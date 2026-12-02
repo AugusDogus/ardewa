@@ -181,9 +181,10 @@ async fn adoption(
     tab: EngineTabId,
     clock: &crate::clock::Clock,
     deadline: Instant,
+    serving: &Serving,
 ) -> Adoption {
     for _ in 0..ADOPT_TRIES {
-        if clock.now() >= deadline {
+        if clock.now() >= deadline || !serving.serving() {
             return Adoption::Busy;
         }
         match engine.can_adopt_tab(window, tab) {
@@ -313,10 +314,13 @@ fn offscreen(c: &AppCoordinator, connection: u64, params: Value, done: Done) {
         };
         let window = reservation.window;
         drop(coordinator);
-        let found = adoption(&engine, window, engine_tab, &clock, deadline).await;
+        let found = adoption(&engine, window, engine_tab, &clock, deadline, &serving).await;
         let Some(coordinator) = weak.upgrade() else {
             return done(Err(ControlError::new("failed", STOPPED)));
         };
+        if !serving.serving() {
+            return done(Err(ControlError::new("failed", STOPPED)));
+        }
         if found != Adoption::Adopted {
             return done(Err(refused(COULDNT)));
         }

@@ -20,6 +20,7 @@ import { useSyncEnabled } from "../../state/sync/hooks";
 import { syncOffered } from "../../state/sync/offer";
 import { ColorSwatch, contentMargins, controlSize, modifierList, PROFILE_COLORS, neverBounces, settingsChrome, settingsLayout, settingsSwitchStyle, settingsTint, settingsUIAvailable, themeEditorLayout, useProfileLook, type ProfileColor } from "../ui";
 import { ExpoChoiceRow } from "./ExpoSettingsParts";
+import { ExpoAppIconLink } from "./ExpoAppIconPage";
 import { GLASS_CLARITY_WORDS, glassClarityText, useGlassClarityOffer, useSettlesGlassClarity } from "./glassClarity";
 
 const COLORS = Object.keys(PROFILE_COLORS) as ProfileColor[];
@@ -87,6 +88,7 @@ export function ExpoAppearancePage() {
           <ExpoChoiceRow key={choice} title={SCHEME_NAMES[choice]} checked={scheme === choice} onPress={() => setSchemeChoice(choice)} />
         ))}
       </Section>
+      <ExpoAppIconLink />
       {wide ? <PageBorderSection /> : null}
     </Form>
   );

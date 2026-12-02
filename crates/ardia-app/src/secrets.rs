@@ -6,6 +6,13 @@ use parking_lot::Mutex;
 pub const KEYCHAIN_SERVICE: &str = "Ardia Connected Accounts";
 pub const ISOLATED_FILE: &str = "Connected Accounts.json";
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SecretRead {
+    Found(String),
+    Missing,
+    Error,
+}
+
 pub struct SecretStore {
     isolated: Option<PathBuf>,
     lock: Mutex<()>,
@@ -66,12 +73,26 @@ impl SecretStore {
     }
 
     #[cfg_attr(debug_assertions, track_caller)]
-    pub fn get(&self, account: &str) -> Option<String> {
+    pub fn read(&self, account: &str) -> SecretRead {
         let _guard = ardia_profile::strict::lock(|| self.lock.lock());
         ardia_profile::strict::blocking(self.strict_kind());
         match &self.isolated {
-            Some(path) => self.load(path)?.get(account).cloned(),
-            None => keychain::get(account),
+            Some(path) => match self.load(path) {
+                Some(all) => match all.get(account).filter(|s| !s.is_empty()) {
+                    Some(value) => SecretRead::Found(value.clone()),
+                    None => SecretRead::Missing,
+                },
+                None => SecretRead::Error,
+            },
+            None => keychain::read(account),
+        }
+    }
+
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub fn get(&self, account: &str) -> Option<String> {
+        match self.read(account) {
+            SecretRead::Found(value) => Some(value),
+            SecretRead::Missing | SecretRead::Error => None,
         }
     }
 
@@ -114,13 +135,20 @@ mod keychain {
         delete_generic_password, get_generic_password, set_generic_password,
     };
 
-    use super::KEYCHAIN_SERVICE;
+    use super::{KEYCHAIN_SERVICE, SecretRead};
 
     const NOT_FOUND: i32 = -25300;
 
-    pub fn get(account: &str) -> Option<String> {
-        let bytes = get_generic_password(KEYCHAIN_SERVICE, account).ok()?;
-        String::from_utf8(bytes).ok().filter(|s| !s.is_empty())
+    pub fn read(account: &str) -> SecretRead {
+        match get_generic_password(KEYCHAIN_SERVICE, account) {
+            Ok(bytes) => match String::from_utf8(bytes) {
+                Ok(value) if !value.is_empty() => SecretRead::Found(value),
+                Ok(_) => SecretRead::Missing,
+                Err(_) => SecretRead::Error,
+            },
+            Err(e) if e.code() == NOT_FOUND => SecretRead::Missing,
+            Err(_) => SecretRead::Error,
+        }
     }
 
     pub fn set(account: &str, secret: &str) -> bool {
@@ -137,18 +165,20 @@ mod keychain {
 
 #[cfg(target_os = "linux")]
 mod keychain {
+    use super::SecretRead;
     use crate::os_secrets::secret_service::{self, CONNECTED_ACCOUNTS};
 
-    pub fn get(account: &str) -> Option<String> {
+    pub fn read(account: &str) -> SecretRead {
         match secret_service::lookup(&CONNECTED_ACCOUNTS, account) {
-            Ok(found) => found
-                .as_deref()
-                .and_then(|bytes| std::str::from_utf8(bytes).ok())
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
+            Ok(Some(bytes)) => match std::str::from_utf8(&bytes) {
+                Ok(value) if !value.is_empty() => SecretRead::Found(value.to_owned()),
+                Ok(_) => SecretRead::Missing,
+                Err(_) => SecretRead::Error,
+            },
+            Ok(None) => SecretRead::Missing,
             Err(failure) => {
                 log::warn!("[secrets] a connected account couldn't be read: {failure}");
-                None
+                SecretRead::Error
             }
         }
     }
@@ -172,22 +202,24 @@ mod keychain {
 
 #[cfg(windows)]
 mod keychain {
+    use super::SecretRead;
     use crate::os_secrets::sealed_folder::CONNECTED_ACCOUNTS;
 
     fn folder() -> crate::os_secrets::sealed_folder::SealedFolder {
         crate::os_secrets::real_folder(CONNECTED_ACCOUNTS)
     }
 
-    pub fn get(account: &str) -> Option<String> {
+    pub fn read(account: &str) -> SecretRead {
         match folder().load(account) {
-            Ok(found) => found
-                .as_deref()
-                .and_then(|bytes| std::str::from_utf8(bytes).ok())
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
+            Ok(Some(bytes)) => match std::str::from_utf8(&bytes) {
+                Ok(value) if !value.is_empty() => SecretRead::Found(value.to_owned()),
+                Ok(_) => SecretRead::Missing,
+                Err(_) => SecretRead::Error,
+            },
+            Ok(None) => SecretRead::Missing,
             Err(problem) => {
                 log::warn!("[secrets] a connected account couldn't be read: {problem}");
-                None
+                SecretRead::Error
             }
         }
     }
@@ -213,8 +245,10 @@ mod keychain {
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 mod keychain {
-    pub fn get(_account: &str) -> Option<String> {
-        None
+    use super::SecretRead;
+
+    pub fn read(_account: &str) -> SecretRead {
+        SecretRead::Missing
     }
 
     pub fn set(_account: &str, _secret: &str) -> bool {

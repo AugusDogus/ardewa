@@ -485,7 +485,7 @@ pub mod socket {
 
     use serde_json::{Value, json};
 
-    use super::ControlError;
+    use super::{ControlError, LEFT_BEFORE_ANSWER};
     use crate::control_doorbell::{Grant, refusal_line};
     use crate::coordinator::AppCoordinator;
 
@@ -938,6 +938,16 @@ pub mod socket {
         (got == 0).then_some(cred.uid)
     }
 
+    pub(crate) fn peer_hung_up(stream: &UnixStream) -> bool {
+        let mut probe = libc::pollfd {
+            fd: stream.as_raw_fd(),
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut probe, 1, 0) };
+        ready == 1 && probe.revents & (libc::POLLHUP | libc::POLLERR) != 0
+    }
+
     pub fn same_user(stream: &UnixStream) -> bool {
         peer_uid(stream).is_some_and(|uid| uid == unsafe { libc::geteuid() })
     }
@@ -1338,6 +1348,7 @@ pub mod socket {
                 let _ = sender.send(answer);
             });
         }
+        let gate = coordinator.weak();
         drop(coordinator);
         ardia_profile::strict::blocking(ardia_profile::strict::Blocking::Ipc);
         let mut deadline = std::time::Instant::now() + waits;
@@ -1360,6 +1371,13 @@ pub mod socket {
             match receiver.recv_timeout(slice) {
                 Ok(answer) => break answer,
                 Err(RecvTimeoutError::Timeout) => {
+                    if gate
+                        .upgrade()
+                        .is_some_and(|c| !c.control_connection_live(connection))
+                    {
+                        crate::control_events::abandon_request(connection, request, &abandoned);
+                        break Err(ControlError::new("failed", LEFT_BEFORE_ANSWER));
+                    }
                     if !left && peer.is_some_and(crate::control_doorbell::peer_left) {
                         left = true;
                         deadline = deadline.min(std::time::Instant::now() + ANSWER_TIMEOUT);

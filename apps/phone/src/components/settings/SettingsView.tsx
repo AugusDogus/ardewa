@@ -6,6 +6,7 @@ import { FilterListDetailPage, FilterListsPage, MyFiltersPage, TrustedSitesPage 
 import { AboutPage, ClearDataPage, LicensesPage } from "./DataPages";
 import { AppearancePage } from "./AppearancePage";
 import { ThemePage } from "./ThemePage";
+import { AppIconPage } from "./AppIconPage";
 import { SettingsRoot } from "./SettingsRoot";
 import { SearchEnginePage, SiteSettingsPage } from "./SitePages";
 import { SyncConnect } from "../sync/SyncConnect";
@@ -39,6 +40,8 @@ export function SettingsPageFor({ route }: { route: SettingsRoute }) {
       return <AppearancePage />;
     case "theme":
       return <ThemePage />;
+    case "appIcon":
+      return <AppIconPage />;
     case "searchEngine":
       return <SearchEnginePage />;
     case "siteSettings":
