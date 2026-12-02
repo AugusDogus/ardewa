@@ -303,7 +303,7 @@ struct CookieSnapshot {
 #[derive(Default)]
 struct CookieObservations {
     snapshot: Option<CookieSnapshot>,
-    in_flight: bool,
+    in_flight: Option<u64>,
     pending: Option<Counted<CookieObservation>>,
     deletions: BTreeMap<String, ObservedDeletion>,
 }
@@ -356,8 +356,8 @@ struct CookieUpdate {
 
 impl CookieObservations {
     fn request(&mut self, observation: CookieObservation) -> Option<CookieObservation> {
-        if !self.in_flight {
-            self.in_flight = true;
+        if self.in_flight.is_none() {
+            self.in_flight = Some(observation.epoch);
             return Some(observation);
         }
         if let Some(pending) = &mut self.pending
@@ -372,7 +372,7 @@ impl CookieObservations {
 
     fn finish(&mut self, epoch: u64) -> Option<Counted<CookieObservation>> {
         let next = self.pending.take().filter(|next| next.get().epoch == epoch);
-        self.in_flight = next.is_some();
+        self.in_flight = next.as_ref().map(|next| next.get().epoch);
         next
     }
 
@@ -424,6 +424,19 @@ impl CookieObservations {
             (next, Arc::new(queued), hosts)
         });
 
+        let shared_grants = pending.as_ref().map_or_else(
+            || grants.clone(),
+            |(_, queued, _)| {
+                let mut shared = (*grants).clone();
+                shared.extend(
+                    queued
+                        .iter()
+                        .map(|(origin, grant)| (origin.clone(), *grant)),
+                );
+                Arc::new(shared)
+            },
+        );
+
         for (key, fingerprint) in before.keys {
             if snapshot.keys.contains_key(&key) {
                 continue;
@@ -436,7 +449,7 @@ impl CookieObservations {
                     ObservedDeletion {
                         at,
                         fingerprint,
-                        grants: grants.clone(),
+                        grants: shared_grants.clone(),
                     },
                 );
             } else if let Some((next, queued, hosts)) = &mut pending
@@ -715,7 +728,7 @@ impl AppCoordinator {
     }
 
     pub(crate) fn carry_soon(&self, profile: &str, site: &str, to: PageEngine, delay: Duration) {
-        if !self.carries_site_data_in_background() {
+        if !self.carries_site_data_in_background() || !self.webkit_cookie_profile_exists(profile) {
             return;
         }
         let key = carry_key(profile, site, to);
@@ -853,6 +866,45 @@ impl AppCoordinator {
         });
     }
 
+    fn webkit_cookie_profile_exists(&self, profile: &str) -> bool {
+        self.store().read(|state| {
+            state
+                .profiles
+                .values()
+                .any(|entry| entry.engine_profile() == profile)
+        })
+    }
+
+    fn unwatch_cookie_profile(profile: &str) {
+        #[cfg(test)]
+        COOKIE_UNWATCH_FIXTURE.with(|fixture| {
+            if let Some(unwatch) = fixture.borrow_mut().as_mut() {
+                unwatch(profile);
+            }
+        });
+        native::unwatch(profile);
+    }
+
+    pub(crate) fn forget_webkit_cookie_profile(&self, profile: &str) {
+        if self.webkit_cookie_profile_exists(profile) {
+            return;
+        }
+        site_data::invalidate_profile_epoch(profile);
+        with_sync(|sync| {
+            sync.observations.remove(profile);
+        });
+        if self.on_main_thread() {
+            Self::unwatch_cookie_profile(profile);
+        } else {
+            let profile = profile.to_owned();
+            self.post(move |c| {
+                if !c.webkit_cookie_profile_exists(&profile) {
+                    Self::unwatch_cookie_profile(&profile);
+                }
+            });
+        }
+    }
+
     fn request_cookie_observation(
         &self,
         profile: &str,
@@ -869,6 +921,9 @@ impl AppCoordinator {
             unconfirmed_deletions: BTreeMap::new(),
         };
         with_sync(|sync| {
+            if !self.webkit_cookie_profile_exists(profile) {
+                return None;
+            }
             sync.observations
                 .entry(profile.to_owned())
                 .or_default()
@@ -876,20 +931,19 @@ impl AppCoordinator {
         })
     }
 
-    fn queued_cookie_grants(&self, profile: &str, epoch: u64) -> HashMap<String, u64> {
+    fn queued_cookie_grants(&self, profile: &str, epoch: u64) -> Option<HashMap<String, u64>> {
         with_sync(|sync| {
-            sync.observations
-                .get(profile)
-                .map_or_else(HashMap::new, |book| book.queued_grants(epoch))
+            let book = sync.observations.get(profile)?;
+            (book.in_flight == Some(epoch)).then(|| book.queued_grants(epoch))
         })
     }
 
-    fn settle_webkit_cookies(
+    fn finish_cookie_observation(
         &self,
         profile: &str,
+        read_epoch: u64,
         update: Option<CookieUpdate>,
-        schedule_carry: bool,
-    ) {
+    ) -> Option<(Vec<String>, Option<Counted<CookieObservation>>)> {
         let epoch = site_data::clear_epoch(profile);
         let update = update
             .filter(|update| update.observation.epoch == epoch)
@@ -900,11 +954,27 @@ impl AppCoordinator {
                 );
                 update
             });
-        let (changed, next) = with_sync(|sync| {
-            let book = sync.observations.entry(profile.to_owned()).or_default();
+        with_sync(|sync| {
+            let book = sync.observations.get_mut(profile)?;
+            if book.in_flight != Some(read_epoch) {
+                return None;
+            }
             let changed = update.map_or_else(Vec::new, |update| book.settle(update));
-            (changed, book.finish(epoch))
-        });
+            Some((changed, book.finish(epoch)))
+        })
+    }
+
+    fn settle_webkit_cookies(
+        &self,
+        profile: &str,
+        read_epoch: u64,
+        update: Option<CookieUpdate>,
+        schedule_carry: bool,
+    ) {
+        let Some((changed, next)) = self.finish_cookie_observation(profile, read_epoch, update)
+        else {
+            return;
+        };
         if !changed.is_empty() && schedule_carry {
             log::debug!("WebKit cookies changed for {} domains", changed.len());
             self.on_site_cookies_changed(profile.to_owned(), changed);
@@ -957,9 +1027,12 @@ impl AppCoordinator {
     ) -> impl FnOnce(&[PageCookie]) + 'a {
         let observation = self.request_cookie_observation(profile, true).unwrap();
         move |cookies| {
-            let queued_grants = self.queued_cookie_grants(profile, observation.epoch);
+            let epoch = observation.epoch;
+            let Some(queued_grants) = self.queued_cookie_grants(profile, epoch) else {
+                return;
+            };
             let update = observation.fingerprint(Instant::now(), cookies, queued_grants);
-            self.settle_webkit_cookies(profile, Some(update), false);
+            self.settle_webkit_cookies(profile, epoch, Some(update), false);
         }
     }
 
@@ -993,7 +1066,10 @@ impl AppCoordinator {
     }
 
     pub(crate) fn watch_webkit_cookies(&self, profile: &str) {
-        if !self.carries_site_data_in_background() || site_gate::private_profile(profile) {
+        if !self.carries_site_data_in_background()
+            || site_gate::private_profile(profile)
+            || !self.webkit_cookie_profile_exists(profile)
+        {
             return;
         }
         if native::watch(self.weak(), profile) {
@@ -1007,20 +1083,26 @@ impl AppCoordinator {
         }
     }
 
-    fn queue_cookie_observation(&self, profile: String, announce: bool) {
+    pub(super) fn queue_cookie_observation(&self, profile: String, announce: bool) {
         if let Some(observation) = self.request_cookie_observation(&profile, announce) {
             self.refresh_webkit_cookies(profile, observation);
         }
     }
 
     fn refresh_webkit_cookies(&self, profile: String, observation: CookieObservation) {
+        if !self.webkit_cookie_profile_exists(&profile) {
+            return;
+        }
         let me = self.weak();
         let reading = profile.clone();
         let refresh = token();
+        let epoch = observation.epoch;
         if native::read_all(&reading, move |cookies| {
             if let Some(coordinator) = me.upgrade() {
                 let at = Instant::now();
-                let queued_grants = coordinator.queued_cookie_grants(&profile, observation.epoch);
+                let Some(queued_grants) = coordinator.queued_cookie_grants(&profile, epoch) else {
+                    return;
+                };
                 let posted = refresh.clone();
                 let fallback = profile.clone();
                 let app = coordinator.clone();
@@ -1028,19 +1110,67 @@ impl AppCoordinator {
                     crate::counted::thread_under("ardia-cookie-fingerprints", refresh, move || {
                         let update = observation.fingerprint(at, &cookies, queued_grants);
                         app.post_under(posted, move |c| {
-                            c.settle_webkit_cookies(&profile, Some(update), true);
+                            c.settle_webkit_cookies(&profile, epoch, Some(update), true);
                         });
                     });
                 if let Err(problem) = spawned {
-                    coordinator.settle_webkit_cookies(&fallback, None, true);
+                    coordinator.settle_webkit_cookies(&fallback, epoch, None, true);
                     log::debug!("cookie fingerprints didn't start: {problem}");
                 }
             }
         }) {
             return;
         }
-        self.settle_webkit_cookies(&reading, None, true);
+        self.settle_webkit_cookies(&reading, epoch, None, true);
     }
+}
+
+#[cfg(test)]
+type CookieUnwatchFixture = Box<dyn FnMut(&str)>;
+
+#[cfg(test)]
+thread_local! {
+    static COOKIE_UNWATCH_FIXTURE: std::cell::RefCell<Option<CookieUnwatchFixture>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
+
+#[cfg(any(target_os = "macos", test))]
+struct CookieStoreWatch<S> {
+    store: S,
+    profiles: HashSet<String>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn watch_cookie_store<S>(
+    stores: &mut HashMap<usize, CookieStoreWatch<S>>,
+    key: usize,
+    profile: &str,
+    store: impl FnOnce() -> S,
+) -> (bool, bool) {
+    match stores.entry(key) {
+        std::collections::hash_map::Entry::Occupied(mut watched) => {
+            (watched.get_mut().profiles.insert(profile.to_owned()), false)
+        }
+        std::collections::hash_map::Entry::Vacant(watched) => {
+            watched.insert(CookieStoreWatch {
+                store: store(),
+                profiles: HashSet::from([profile.to_owned()]),
+            });
+            (true, true)
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn unwatch_cookie_store<S>(
+    stores: &mut HashMap<usize, CookieStoreWatch<S>>,
+    profile: &str,
+) -> Option<S> {
+    let key = stores.iter_mut().find_map(|(key, watched)| {
+        (watched.profiles.remove(profile) && watched.profiles.is_empty()).then_some(*key)
+    })?;
+    stores.remove(&key).map(|watched| watched.store)
 }
 
 #[cfg(target_os = "macos")]
@@ -1054,12 +1184,13 @@ mod native {
     use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
     use objc2_web_kit::{WKHTTPCookieStore, WKHTTPCookieStoreObserver};
 
+    use super::{CookieStoreWatch, unwatch_cookie_store, watch_cookie_store};
     use crate::coordinator::AppCoordinator;
     use crate::webkit::site_data::{PageCookie, native as cookies};
 
     pub struct WatchIvars {
         coordinator: Weak<AppCoordinator>,
-        stores: RefCell<HashMap<usize, (String, Retained<WKHTTPCookieStore>)>>,
+        stores: RefCell<HashMap<usize, CookieStoreWatch<Retained<WKHTTPCookieStore>>>>,
     }
 
     define_class!(
@@ -1075,16 +1206,18 @@ mod native {
             #[unsafe(method(cookiesDidChangeInCookieStore:))]
             unsafe fn changed(&self, cookie_store: &WKHTTPCookieStore) {
                 let key = cookie_store as *const WKHTTPCookieStore as usize;
-                let profile = self
+                let profiles = self
                     .ivars()
                     .stores
                     .borrow()
                     .get(&key)
-                    .map(|(profile, _)| profile.clone());
-                if let (Some(profile), Some(coordinator)) =
-                    (profile, self.ivars().coordinator.upgrade())
+                    .map(|watched| watched.profiles.clone());
+                if let (Some(profiles), Some(coordinator)) =
+                    (profiles, self.ivars().coordinator.upgrade())
                 {
-                    coordinator.cookies_changed_in(profile);
+                    for profile in profiles {
+                        coordinator.cookies_changed_in(profile);
+                    }
                 }
             }
         }
@@ -1118,16 +1251,26 @@ mod native {
             return false;
         };
         let key = Retained::as_ptr(&cookie_store) as usize;
-        if watch.ivars().stores.borrow().contains_key(&key) {
-            return false;
+        let (registered, first) =
+            watch_cookie_store(&mut watch.ivars().stores.borrow_mut(), key, profile, || {
+                cookie_store.clone()
+            });
+        if first {
+            unsafe { cookie_store.addObserver(ProtocolObject::from_ref(&*watch)) };
         }
-        unsafe { cookie_store.addObserver(ProtocolObject::from_ref(&*watch)) };
-        watch
-            .ivars()
-            .stores
-            .borrow_mut()
-            .insert(key, (profile.to_owned(), cookie_store));
-        true
+        registered
+    }
+
+    pub fn unwatch(profile: &str) {
+        WATCH.with(|watch| {
+            let watch = watch.borrow().clone();
+            if let Some(watch) = watch {
+                let store = unwatch_cookie_store(&mut watch.ivars().stores.borrow_mut(), profile);
+                if let Some(store) = store {
+                    unsafe { store.removeObserver(ProtocolObject::from_ref(&*watch)) };
+                }
+            }
+        });
     }
 
     pub fn read_all(profile: &str, done: impl FnOnce(Vec<PageCookie>) + 'static) -> bool {
@@ -1150,6 +1293,8 @@ mod native {
         false
     }
 
+    pub fn unwatch(_: &str) {}
+
     pub fn read_all(_: &str, _: impl FnOnce(Vec<PageCookie>) + 'static) -> bool {
         false
     }
@@ -1165,6 +1310,93 @@ mod tests {
             "name": name, "value": value, "domain": domain, "path": "/", "expires": 1_900_000_000.0
         }))
         .expect("cookie")
+    }
+
+    #[test]
+    fn cookie_observer_drops_in_flight_work_and_detaches_after_the_last_profile_is_deleted() {
+        use ardia_state::persistence::session::{LoadOptions, SessionData};
+        use ardia_state::{Action, BrowserState, BrowserStore, ProfileId};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let store = Arc::new(BrowserStore::in_memory(
+            BrowserState::from_session(SessionData::fresh(LoadOptions::default()), 0),
+            ardia_state::ids::IdGen::with_launch("cookie-observer-delete"),
+        ));
+        let engine = Arc::new(ardia_engine::MockBrowserEngine::started());
+        let app = AppCoordinator::new(store, engine, crate::CoordinatorConfig::default());
+        let profile = "cookie-observer-delete-first";
+        let sibling = "cookie-observer-delete-second";
+        for name in [profile, sibling] {
+            app.dispatch_action(Action::CreateProfileAs {
+                id: ProfileId::new(name),
+                name: name.into(),
+                color: None,
+                icon: None,
+            })
+            .unwrap();
+        }
+
+        let watches = Rc::new(RefCell::new(HashMap::new()));
+        assert_eq!(
+            watch_cookie_store(&mut watches.borrow_mut(), 1, profile, || 42),
+            (true, true)
+        );
+        assert_eq!(
+            watch_cookie_store(&mut watches.borrow_mut(), 1, sibling, || 42),
+            (true, false)
+        );
+        let detached = Rc::new(RefCell::new(Vec::new()));
+        let registered = watches.clone();
+        let removed = detached.clone();
+        COOKIE_UNWATCH_FIXTURE.with(|fixture| {
+            fixture.replace(Some(Box::new(move |profile| {
+                if let Some(store) = unwatch_cookie_store(&mut registered.borrow_mut(), profile) {
+                    removed.borrow_mut().push(store);
+                }
+            })));
+        });
+
+        let baseline = [cookie("app.test", "login", "signed-in")];
+        app.hold_cookie_observation(profile)(&baseline);
+        let active = app.request_cookie_observation(profile, true).unwrap();
+        let epoch = active.epoch;
+        assert!(app.request_cookie_observation(profile, true).is_none());
+        with_sync(|sync| {
+            let book = &sync.observations[profile];
+            assert!(book.snapshot.is_some());
+            assert!(book.pending.is_some());
+        });
+        let grants = app.queued_cookie_grants(profile, epoch).unwrap();
+        let completed = active.fingerprint(Instant::now(), &[], grants);
+
+        app.dispatch_action(Action::DeleteProfile {
+            profile: ProfileId::new(profile),
+        })
+        .unwrap();
+        assert!(site_data::clear_epoch(profile) > epoch);
+        assert!(app.queued_cookie_grants(profile, epoch).is_none());
+        assert!(
+            app.finish_cookie_observation(profile, epoch, Some(completed))
+                .is_none()
+        );
+        assert!(app.request_cookie_observation(profile, true).is_none());
+        assert!(!with_sync(|sync| sync.observations.contains_key(profile)));
+        assert!(detached.borrow().is_empty());
+        assert_eq!(
+            watches.borrow()[&1].profiles,
+            HashSet::from([sibling.to_owned()])
+        );
+
+        app.dispatch_action(Action::DeleteProfile {
+            profile: ProfileId::new(sibling),
+        })
+        .unwrap();
+        assert_eq!(*detached.borrow(), [42]);
+        assert!(watches.borrow().is_empty());
+        COOKIE_UNWATCH_FIXTURE.with(|fixture| {
+            fixture.take();
+        });
     }
 
     #[test]

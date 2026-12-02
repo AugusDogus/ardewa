@@ -1067,10 +1067,12 @@ impl AppCoordinator {
             }
             Intent::DeleteProfile {
                 profile,
+                webkit_store,
                 folder,
                 engine_profile,
                 shared_engine,
             } => {
+                self.forget_webkit_cookie_profile(&webkit_store);
                 self.forget_profile_binding(&profile);
                 if let Some(engine_profile) = engine_profile {
                     self.bridge
@@ -2930,6 +2932,7 @@ enum Intent {
     Duplicate(TabId),
     DeleteProfile {
         profile: ProfileId,
+        webkit_store: String,
         folder: String,
         engine_profile: Option<EngineProfileId>,
         shared_engine: Option<EngineProfileId>,
@@ -2988,6 +2991,7 @@ impl Intent {
                 let current_engine = current_engine.map(|(_, id)| id);
                 Intent::DeleteProfile {
                     profile: profile.clone(),
+                    webkit_store: state.engine_profile(profile),
                     folder,
                     engine_profile: (!shared).then_some(current_engine).flatten(),
                     shared_engine: shared.then_some(current_engine).flatten(),

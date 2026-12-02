@@ -951,6 +951,10 @@ pub fn clear_epoch(profile: &str) -> u64 {
     with_book(|book| book.clears.get(profile).copied().unwrap_or(0))
 }
 
+pub(super) fn invalidate_profile_epoch(profile: &str) {
+    with_book(|book| *book.clears.entry(profile.to_owned()).or_default() += 1);
+}
+
 fn clearing_now(profile: &str) -> bool {
     with_book(|book| book.clearing.contains_key(profile))
 }
@@ -3015,6 +3019,7 @@ mod tests {
     enum CookieReadTiming {
         ObservedBeforeRedirect,
         RedirectedDuringObservation,
+        CoalescedSharedCookieLogout,
         ObservedAfterDeparture,
         DepartedDuringStorage,
         DepartedDuringCookies,
@@ -3028,6 +3033,7 @@ mod tests {
         for (timing, deleted) in [
             (ObservedBeforeRedirect, vec!["login"]),
             (RedirectedDuringObservation, vec!["login"]),
+            (CoalescedSharedCookieLogout, vec!["login"]),
             (ObservedAfterDeparture, Vec::new()),
             (DepartedDuringStorage, vec!["login", "remember"]),
             (DepartedDuringCookies, Vec::new()),
@@ -3035,9 +3041,17 @@ mod tests {
         ] {
             let (app, mock, profile, _) = carry_app(&format!("carry-boundary-{timing:?}"));
             let tab = TabId::new("observed-webkit");
-            let origin = "https://app.test";
+            let shared = matches!(timing, CoalescedSharedCookieLogout);
+            let origin = if shared {
+                "https://first.app.test"
+            } else {
+                "https://app.test"
+            };
             let site = "app.test";
-            let login = signed_in("login", "fake-session", None, true);
+            let mut login = signed_in("login", "fake-session", None, true);
+            if shared {
+                login.domain = ".app.test".into();
+            }
             let remember = signed_in("remember", "fake-preference", None, true);
             let baseline = [login, remember];
             let base = baseline
@@ -3077,7 +3091,10 @@ mod tests {
             );
             if matches!(
                 timing,
-                ObservedBeforeRedirect | RedirectedDuringObservation | ObservedAfterDeparture
+                ObservedBeforeRedirect
+                    | RedirectedDuringObservation
+                    | CoalescedSharedCookieLogout
+                    | ObservedAfterDeparture
             ) {
                 app.hold_cookie_observation(&profile)(&baseline);
                 if matches!(timing, ObservedAfterDeparture) {
@@ -3087,7 +3104,26 @@ mod tests {
                 if matches!(timing, RedirectedDuringObservation) {
                     app.note_webkit_commit(&tab, &profile, "https://signed-out.test");
                 }
-                observed(&baseline[1..]);
+                if shared {
+                    app.leave_webkit_site(&tab);
+                    let second = TabId::new("second-origin");
+                    let second_origin = "https://second.app.test";
+                    app.note_webkit_commit(&second, &profile, second_origin);
+                    app.note_webkit_restored(
+                        &profile,
+                        vec![second_origin.into()],
+                        app.webkit_restore_revision(&profile),
+                    );
+                    app.queue_cookie_observation(profile.clone(), true);
+                    app.note_webkit_commit(&second, &profile, "https://signed-out.test");
+                    observed(&baseline[1..]);
+                    app.note_webkit_commit(&tab, &profile, origin);
+                    let grants = app.webkit_origins_with_checked_data(&profile);
+                    assert!(!grants.contains_key(origin));
+                    assert!(grants.contains_key(second_origin));
+                } else {
+                    observed(&baseline[1..]);
+                }
                 if matches!(timing, ObservedBeforeRedirect) {
                     app.note_webkit_commit(&tab, &profile, "https://signed-out.test");
                 }
@@ -3131,7 +3167,10 @@ mod tests {
                         app.webkit_restore_revision(&profile),
                     );
                 }
-                ObservedBeforeRedirect | RedirectedDuringObservation | ObservedAfterDeparture => {}
+                ObservedBeforeRedirect
+                | RedirectedDuringObservation
+                | CoalescedSharedCookieLogout
+                | ObservedAfterDeparture => {}
             }
             resume.send(()).unwrap();
             futures::executor::block_on(carry);
