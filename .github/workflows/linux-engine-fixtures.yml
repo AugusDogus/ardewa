@@ -1,0 +1,147 @@
+name: Linux engine fixtures
+
+on:
+  pull_request:
+    paths: &linux
+      - "apps/browser/src/**"
+      - "apps/browser/assets/**"
+      - "apps/browser/package.json"
+      - "apps/browser/tsconfig.json"
+      - "apps/browser/official-plugins.json"
+      - "apps/browser/official-plugins.d.json.ts"
+      - "version.env"
+      - "apps/site/src/scripts/meadow/**"
+      - "apps/cli/install.sh"
+      - "packages/core/src/**"
+      - "packages/ardiacore/src/**"
+      - "packages/import/src/**"
+      - "packages/shaders/src/**"
+      - "packages/demo-shell/src/**"
+      - "packages/demo/**"
+      - "third_party/liquid-glass/**"
+      - "packages/sync/src/**"
+      - "packages/*/package.json"
+      - "packages/*/tsconfig.json"
+      - "packages/ardiacore/scripts/**"
+      - "crates/ardia-app/src/content_blocker/scripts.rs"
+      - "packages/ardiacore/ios/page_script.js"
+      - "packages/sync/ios/Core/Wordlist.swift"
+      - "packages/sync/tests/fixtures/**"
+      - "packages/core-rs/**"
+      - "packages/ardiacore/prebuilt-engines-linux.tsv"
+      - "packages/ardiacore/tests/ubo-scriptlets.test.mjs"
+      - "packages/shaders/assets/meadow/**"
+      - "packages/shaders/windows/**"
+      - "engine/ardiacore-linux/**"
+      - "engine/ardiacore-desktop/**"
+      - "engine/ardiacore/src/**"
+      - "engine/chromium/**"
+      - "engine/patches/**"
+      - "engine/engine-key.*"
+      - "scripts/engine/linux-fixtures.sh"
+      - "scripts/ci/tsx-test-loader.mjs"
+      - "scripts/linux/**"
+      - "scripts/lib/**"
+      - "scripts/agent/locked"
+      - "scripts/release/official-plugins.py"
+      - ".claude/skills/release/scripts/publish.sh"
+      - "docs/linux-port.md"
+      - "docs/engine-build.md"
+      - "docs/engine-build-windows.md"
+      - "scripts/windows/engine/series-win"
+      - "scripts/windows/engine/series_win.py"
+      - "scripts/windows/engine/patches/**"
+      - "infra/feedback/lib/**"
+      - "patches/**"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - "pnpm-workspace.yaml"
+      - "turbo.json"
+      - "tsconfig.base.json"
+      - ".nvmrc"
+      - "packages/core-rs/Cargo.toml"
+      - "packages/core-rs/Cargo.lock"
+      - "packages/core-rs/rust-toolchain.toml"
+      - "packages/core-rs/crates/ardia-crypto/**"
+      - "packages/core-rs/crates/ardia-update-core/**"
+      - "packages/core-rs/crates/ardia-update-verify/**"
+      - ".github/workflows/linux-engine-fixtures.yml"
+      - ".github/actions/linux-setup/**"
+  push:
+    branches: [main]
+    paths: *linux
+  workflow_dispatch:
+
+concurrency:
+  group: linux-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
+
+permissions:
+  contents: read
+
+env:
+  TURBO_TELEMETRY_DISABLED: 1
+
+jobs:
+  gate:
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      run: ${{ steps.vouch.outputs.run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          sparse-checkout: .github
+      - id: vouch
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd
+        with:
+          retries: 3
+          script: |
+            const vouch = require(`${process.env.GITHUB_WORKSPACE}/.github/vouch/vouch.cjs`);
+            await vouch.gate({ github, context, core });
+
+  checks:
+    name: Linux engine fixtures
+    needs: gate
+    if: ${{ !cancelled() && (needs.gate.result == 'skipped' || (needs.gate.result == 'success' && needs.gate.outputs.run == 'true')) }}
+    runs-on: blacksmith-8vcpu-ubuntu-2404
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - id: linux-setup
+        uses: ./.github/actions/linux-setup
+      - name: The Rust sync core the host tests link
+        run: |
+          if ! command -v rustup >/dev/null && [ ! -x "$HOME/.cargo/bin/rustup" ]; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none --no-modify-path
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          cd packages/core-rs
+          PATH="$HOME/.cargo/bin:$PATH" rustup toolchain install
+          PATH="$HOME/.cargo/bin:$PATH" cargo build --locked -p ardia-ffi
+      - name: Stock Chromium
+        run: |
+          chromium=/usr/bin/chromium
+          echo "$(readlink -f "$chromium") $("$chromium" --version)"
+      - run: node --test packages/demo/scripts/liquid-glass-overlay.test.mjs
+      - run: scripts/engine/linux-fixtures.sh --logs "$RUNNER_TEMP/checks"
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: linux-engine-fixture-logs
+          path: ${{ runner.temp }}/checks
+          if-no-files-found: ignore
+          retention-days: 14
+      - if: ${{ !cancelled() && steps.linux-setup.outcome == 'success' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && steps.linux-setup.outputs.apt-cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/ardia-apt
+          key: ${{ steps.linux-setup.outputs.apt-cache-key }}

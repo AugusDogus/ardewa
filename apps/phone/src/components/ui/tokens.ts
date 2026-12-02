@@ -672,6 +672,8 @@ export const appIconLayout = {
   welcomeShadow: "0px 12px 48px rgba(0, 0, 0, 0.18)",
 } as const;
 
+export const appIconPickerLayout = { tile: 60, perRow: 4, roomyPerRow: 2, scaledTileRoomyFontScale: 1.2, ringStroke: 2, ringGap: 3, segmentHeight: 36, materialSegmentHeight: 40 } as const;
+
 export const font = {
   hero: { fontSize: 40, lineHeight: 46 },
   largeTitle: { fontSize: 34, lineHeight: 41 },

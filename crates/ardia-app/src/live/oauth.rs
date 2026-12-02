@@ -7,7 +7,9 @@ use base64::Engine as _;
 use serde_json::Value;
 use sha2::Digest;
 
-use super::sources::{GoogleTokens, Net, account, bearer, stored_google_tokens};
+use super::sources::{
+    GithubTokens, GoogleTokens, Net, account, bearer, github_expiry_of, stored_google_tokens,
+};
 use super::{LiveHub, now_ms};
 use crate::net::{encode, form};
 
@@ -83,15 +85,29 @@ pub fn device_start_of(json: &Value) -> Option<DeviceStart> {
 }
 
 pub enum DevicePoll {
-    Token(String),
+    Token(GithubTokens),
     Wait,
     SlowDown(u64),
     Failed(&'static str),
 }
 
-pub fn device_poll_of(json: &Value, interval: u64) -> DevicePoll {
-    if let Some(token) = json.get("access_token").and_then(Value::as_str) {
-        return DevicePoll::Token(token.to_owned());
+pub fn device_poll_of(json: &Value, interval: u64, client_id: &str, now: i64) -> DevicePoll {
+    if let Some(access_token) = json
+        .get("access_token")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        let refresh_token = json
+            .get("refresh_token")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        return DevicePoll::Token(GithubTokens {
+            access_token: access_token.to_owned(),
+            refresh_token,
+            expires_at: github_expiry_of(json.get("expires_in"), now),
+            client_id: (!client_id.is_empty()).then(|| client_id.to_owned()),
+        });
     }
     match json.get("error").and_then(Value::as_str) {
         Some("slow_down") => DevicePoll::SlowDown(
@@ -130,6 +146,22 @@ impl LiveHub {
     }
 
     pub fn start_github_device(&self, client_id: &str) -> Result<DeviceStart, LiveError> {
+        self.start_github_device_unless(client_id, None, None)
+    }
+
+    pub(crate) fn start_github_device_unless(
+        &self,
+        client_id: &str,
+        cancel: Option<&AtomicBool>,
+        seq: Option<u64>,
+    ) -> Result<DeviceStart, LiveError> {
+        let is_cancelled = || {
+            cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
+                || seq.is_some_and(|s| self.github_connect_seq.load(Ordering::Acquire) != s)
+        };
+        if is_cancelled() {
+            return Err(signed_out("Cancelled"));
+        }
         let net = self.net()?;
         let body = form(&[("client_id", client_id), ("scope", "repo read:org")]);
         let (json, _) = net.request(
@@ -141,8 +173,21 @@ impl LiveHub {
             )],
             Some(body.into_bytes()),
         )?;
-        self.update(true, |s| s.config.github_client_id = client_id.to_owned());
-        device_start_of(&json).ok_or_else(|| signed_out("GitHub didn't start signing in"))
+        let start =
+            device_start_of(&json).ok_or_else(|| signed_out("GitHub didn't start signing in"))?;
+        {
+            let _auth = self.github_auth.lock();
+            if is_cancelled() {
+                return Err(signed_out("Cancelled"));
+            }
+            let mut guard = self.state.lock();
+            if is_cancelled() {
+                return Err(signed_out("Cancelled"));
+            }
+            std::sync::Arc::make_mut(&mut guard).config.github_client_id = client_id.to_owned();
+        }
+        self.changed(true);
+        Ok(start)
     }
 
     pub fn finish_github_device(
@@ -151,11 +196,25 @@ impl LiveHub {
         start: &DeviceStart,
         cancel: &AtomicBool,
     ) -> Result<(), LiveError> {
+        self.finish_github_device_unless(client_id, start, cancel, None)
+    }
+
+    pub(crate) fn finish_github_device_unless(
+        &self,
+        client_id: &str,
+        start: &DeviceStart,
+        cancel: &AtomicBool,
+        seq: Option<u64>,
+    ) -> Result<(), LiveError> {
         let net = self.net()?;
+        let seq = seq.unwrap_or_else(|| self.begin_github_connect());
+        let is_cancelled = || {
+            cancel.load(Ordering::Acquire) || self.github_connect_seq.load(Ordering::Acquire) != seq
+        };
         let expires = Instant::now() + Duration::from_secs(start.expires_in);
         let mut interval = start.interval.max(1);
         while Instant::now() < expires {
-            if !sleep_unless(cancel, Duration::from_secs(interval)) {
+            if !sleep_unless(cancel, Duration::from_secs(interval)) || is_cancelled() {
                 return Err(signed_out("Cancelled"));
             }
             let body = form(&[
@@ -172,16 +231,19 @@ impl LiveHub {
                 )],
                 Some(body.into_bytes()),
             )?;
-            match device_poll_of(&json, interval) {
-                DevicePoll::Token(token) => {
-                    return self.connect(LiveSourceId::Github, &token, None, None);
+            if is_cancelled() {
+                return Err(signed_out("Cancelled"));
+            }
+            match device_poll_of(&json, interval, client_id, now_ms()) {
+                DevicePoll::Token(tokens) => {
+                    return self.connect_github_tokens_unless(tokens, Some(cancel), Some(seq));
                 }
                 DevicePoll::Wait => {}
                 DevicePoll::SlowDown(next) => interval = next,
                 DevicePoll::Failed(message) => return Err(signed_out(message)),
             }
         }
-        Err(signed_out(if cancel.load(Ordering::Relaxed) {
+        Err(signed_out(if is_cancelled() {
             "Cancelled"
         } else {
             "The code expired"
@@ -344,6 +406,7 @@ impl LiveHub {
             s.config.google_client_id = client_id.to_owned();
             s.set_account(LiveSourceId::Gdrive, Some(linked));
         });
+        self.mark_accounts_changed(LiveSourceId::Gdrive);
         Ok(())
     }
 }
@@ -379,20 +442,29 @@ mod tests {
         .expect("start");
         assert_eq!(start.user_code, "ABCD-1234");
         assert!(matches!(
-            device_poll_of(&json!({"error": "authorization_pending"}), 5),
+            device_poll_of(&json!({"error": "authorization_pending"}), 5, "cid", 1_000),
             DevicePoll::Wait
         ));
         assert!(matches!(
-            device_poll_of(&json!({"error": "slow_down"}), 5),
+            device_poll_of(&json!({"error": "slow_down"}), 5, "cid", 1_000),
             DevicePoll::SlowDown(10)
         ));
         assert!(matches!(
-            device_poll_of(&json!({"error": "access_denied"}), 5),
+            device_poll_of(&json!({"error": "access_denied"}), 5, "cid", 1_000),
             DevicePoll::Failed("Access was denied")
         ));
         assert!(matches!(
-            device_poll_of(&json!({"access_token": "t"}), 5),
-            DevicePoll::Token(ref t) if t == "t"
+            device_poll_of(
+                &json!({"access_token": "t", "refresh_token": "r", "expires_in": 60}),
+                5,
+                "cid",
+                1_000
+            ),
+            DevicePoll::Token(ref t)
+                if t.access_token == "t"
+                    && t.refresh_token.as_deref() == Some("r")
+                    && t.expires_at == Some(61_000)
+                    && t.client_id.as_deref() == Some("cid")
         ));
         assert_eq!(random_hex(64).len(), 64);
     }

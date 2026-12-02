@@ -6,7 +6,7 @@
       "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/apps/browser/src/**"]
     },
     "test": {
-      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/apps/browser/src/**", "$TURBO_ROOT$/apps/browser/assets/**"]
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/apps/browser/src/**", "$TURBO_ROOT$/apps/browser/assets/**", "$TURBO_ROOT$/scripts/ci/tsx-test-loader.mjs"]
     }
   }
 }

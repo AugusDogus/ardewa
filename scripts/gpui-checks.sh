@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The GPUI crates checks, exactly as .github/workflows/gpui.yml runs them. Run it before pushing port changes.
 #
-#   scripts/gpui-checks.sh [options] [fmt|lint|check|clippy|test|schema|bundle|attached|dialogs|apphost]...   the steps (default: fmt lint clippy test schema bundle)
+#   scripts/gpui-checks.sh [options] [fmt|lint|check|clippy|test|bundle|attached|dialogs|apphost]...   the steps (default: fmt lint clippy test bundle)
 #
 #   --touched        test only the crates changed since origin/main (all of them when Cargo.toml, Cargo.lock or gpui changed),
 #                    or since the stacked base `git config branch.<branch>.ardiaBase <base>` names, once its run is recorded
@@ -16,10 +16,9 @@
 # Mac, such as FSEvents under load). GPUI_CHECKS_HERE=1 runs it in this shell without a slot.
 #
 # check compiles every crate in the workspace, third_party/gpui included, with all its targets.
-# Linux and Windows run check, clippy and test; fmt, schema and bundle run on macOS. On Windows the test groups
+# Linux and Windows run check, clippy and test; fmt and bundle run on macOS. On Windows the test groups
 # run without scripts/agent/deadline, whose process-tree walk needs ps -A (Git Bash lacks it); the CI job timeout bounds them.
 # attached runs this OS's fake-host harness for GPUI attached to a host loop (Linux under xvfb-run, Windows, macOS).
-# schema checks crates/ardia-telemetry/old-app-fields.json against the old app's TypeScript (needs node and typescript).
 # CARGO_TARGET_DIR is honoured; bundle writes Ardia.app to $GPUI_CHECKS_OUT (default: a temporary folder).
 # A run whose steps include fmt and clippy and all pass records, in $(git rev-parse --git-dir)/gpui-checks-ok, the Rust
 # changes it checked against the merge base with origin/main (or with the stacked base, when scripts/agent/guard-git
@@ -148,7 +147,7 @@ if [ -z "${GPUI_CHECKS_HERE:-}${CI:-}" ] && { [ "$(uname -s)" = Darwin ] || [ -n
         *" bundle "* | *" --record "*) ;;
         *)
           named=0
-          for arg in "$@"; do case "$arg" in fmt | lint | check | clippy | test | schema) named=1 ;; esac; done
+          for arg in "$@"; do case "$arg" in fmt | lint | check | clippy | test) named=1 ;; esac; done
           [ "$named" = 1 ] || lane=()
           ;;
       esac
@@ -189,7 +188,7 @@ if [ "$record" = 1 ]; then
   [ "$scope" != all ] || scope=touched
   steps=(fmt test)
 fi
-[ ${#steps[@]} -gt 0 ] || steps=(fmt lint clippy test schema bundle)
+[ ${#steps[@]} -gt 0 ] || steps=(fmt lint clippy test bundle)
 
 has_step() { [[ " ${steps[*]} " == *" $1 "* ]]; }
 if [ "$scope" = touched ] || [ "$record" = 1 ] || { has_step fmt && has_step clippy; }; then
@@ -313,7 +312,6 @@ PY
         [ "$failed" = 0 ]
       fi
       ;;
-    schema) node scripts/telemetry/old-app-fields.mjs --check ;;
     bundle)
       out="${GPUI_CHECKS_OUT:-$(mktemp -d "${TMPDIR:-/tmp}/gpui-checks.XXXXXX")}"
       scripts/build-gpui-macos.sh --no-framework --out "$out"
@@ -340,7 +338,7 @@ PY
         *) echo "gpui-checks: the app library runs inside the Linux and Windows engines; apphost runs there" >&2 ;;
       esac
       ;;
-    *) echo "gpui-checks: no step '$step' (fmt, lint, check, clippy, test, schema, bundle, attached, dialogs, apphost)" >&2; exit 64 ;;
+    *) echo "gpui-checks: no step '$step' (fmt, lint, check, clippy, test, bundle, attached, dialogs, apphost)" >&2; exit 64 ;;
   esac
 done
 

@@ -75,7 +75,7 @@ LAYER_BUILD = 'engine/chromium/src/chrome/browser/ardia/BUILD.gn'
 SERIES_REL = 'engine/patches/series'
 SERIES_WIN_REL = 'scripts/windows/engine/series-win'
 WIN_PATCHES_REL = 'scripts/windows/engine/patches'
-ENGINE_API_REL = 'apps/browser/windows/Ardia/EngineApi.h'
+ENGINE_API_REL = 'scripts/windows/engine/inputs/EngineApi.h'
 KEY_INPUTS = os.path.join(HERE, 'key-inputs.json')
 MAC_FILE = re.compile(r'(\.mm$|_mac(_[a-z]+)?\.(cc|h)$|/mac/|cocoa|_apple\.(cc|h|mm)$|/apple/|keychain|\.icns$|\.car$)')
 

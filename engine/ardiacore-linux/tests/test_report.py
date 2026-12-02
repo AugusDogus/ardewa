@@ -207,8 +207,8 @@ class ReportHostTests(unittest.TestCase):
         progress = self.body('  void OnProgress(', '  void OnLoaded(')
         self.assertIn('.Set("type", "upload").Set("id", id_)', progress)
         self.assertIn('if (done_) std::move(done_).Run(true, Reply(0, std::string(), "cancelled"));', self.service)
-        self.assertIn('| { type: "upload"; id: string; sent: number; total: number }', (REPO / 'packages/shell/src/report.ts').read_text())
-        self.assertIn('export type UploadReply = { status: number; body: string; error?: string | null };', (REPO / 'packages/shell/src/report.ts').read_text())
+        self.assertIn('| { type: "upload"; id: string; sent: number; total: number }', (REPO / 'packages/demo-shell/src/report.ts').read_text())
+        self.assertIn('export type UploadReply = { status: number; body: string; error?: string | null };', (REPO / 'packages/demo-shell/src/report.ts').read_text())
 
     def test_the_host_routes_report_calls_with_its_documents_and_cancels_a_closed_windows_transfers(self):
         route = self.host[self.host.index('if (ardiacore::LinuxReportInvokes(method)) {'):]

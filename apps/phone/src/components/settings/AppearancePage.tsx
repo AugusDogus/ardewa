@@ -22,6 +22,7 @@ import { Divider, Group, IconTile, NavRow, SettingsFormColorsContext, SettingsPa
 import { actionWords } from "../../lib/sharedWords";
 import { GLASS_CLARITY_ENDS, GLASS_CLARITY_WORDS, glassClarityText, useGlassClarityOffer, useSettlesGlassClarity } from "./glassClarity";
 import { ThemeSlider } from "./ThemeControls";
+import { AppIconGroup } from "./AppIconPage";
 
 const COLORS = Object.keys(PROFILE_COLORS) as ProfileColor[];
 
@@ -63,6 +64,7 @@ export function AppearancePage() {
           <CheckRow key={choice} title={SCHEME_NAMES[choice]} checked={scheme === choice} divider={index < schemeChoices.length - 1} onPress={() => setSchemeChoice(choice)} />
         ))}
       </Group>
+      <AppIconGroup />
       {materialYouOffered() ? <AndroidAppearanceControls materialSwitch={materialSwitch} onMaterialYou={change} /> : null}
     </SettingsPage>
   );

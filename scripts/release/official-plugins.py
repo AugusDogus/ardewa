@@ -265,7 +265,10 @@ def history_check(pin, history):
         except ValueError:
             problems.append(f"{tag}: its official-plugins.json isn't JSON")
             continue
-        fetched_era = git("cat-file", "-e", f"{tag}:{FETCHED_ERA_MARKER}").returncode == 0
+        fetched_era = (
+            git("cat-file", "-e", f"{tag}:{FETCHED_ERA_MARKER}").returncode == 0
+            or git("grep", "-q", "-F", '"$stages/gpui-archive.sh"', tag, "--", "scripts/release.sh").returncode == 0
+        )
         for plugin in pinned.get("plugins", []):
             sha = ((plugin.get("artifacts") or {}).get("macos-arm64") or {}).get("sha256")
             if not sha or plugin.get("name") not in current:

@@ -78,9 +78,10 @@ Where things live:
 
 | Path | What |
 | --- | --- |
-| `apps/browser` | The React Native macOS app: UI, store, actions |
+| `crates/` | The GPUI desktop app |
+| `apps/browser` | Shared browser source for the website demo |
 | `packages/ardiacore` | The engine, ArdiaCore: Chrome's framework and the native modules the app calls |
-| `packages/shell` | Menus, shortcuts, windows, native views |
+| `packages/demo-shell` | Host bindings used by the website demo |
 | `packages/core` | Omnibox parsing and suggestions, pure TypeScript with tests |
 | `packages/import`, `packages/sync`, `packages/shaders` | Importing from other browsers, iCloud sync, Metal views |
 | `engine/` | Our patches to Chromium and our Chrome-side code |

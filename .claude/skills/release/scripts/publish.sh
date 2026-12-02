@@ -77,7 +77,7 @@ if [ -d "$linux" ]; then
   linux_sums=()
   for file in "${linux_files[@]}"; do
     for asset in "$file" "$file.sha256"; do
-      [ -f "$asset" ] || die "$linux has no $(basename "$asset") (scripts/linux/release.sh $version first, or remove $linux to publish without Linux)"
+      [ -f "$asset" ] || die "$linux has no $(basename "$asset") (build from release/legacy-desktop first, or remove $linux to publish without Linux)"
       assets+=("$asset")
     done
     linux_sums+=("${file##*/}.sha256")

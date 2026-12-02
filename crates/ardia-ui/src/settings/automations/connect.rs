@@ -18,6 +18,7 @@ use super::{ConnectProgress, DeviceCode, Field, LiveConnect, text};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConnectSheet {
     pub source: LiveSourceId,
+    pub attempt: u64,
     pub busy: bool,
     pub error: Option<String>,
     pub device: Option<DeviceCode>,
@@ -121,6 +122,7 @@ pub fn open(
     }
     view.automations.connect_sheet = Some(ConnectSheet {
         source,
+        attempt: 0,
         busy: false,
         error: None,
         device: None,
@@ -161,9 +163,12 @@ fn start(
     window: &mut Window,
     cx: &mut Context<SettingsWindowView>,
 ) {
+    view.automations.connect_attempt = view.automations.connect_attempt.wrapping_add(1).max(1);
+    let attempt = view.automations.connect_attempt;
     let Some(sheet) = view.automations.connect_sheet.as_mut() else {
         return;
     };
+    sheet.attempt = attempt;
     sheet.busy = true;
     sheet.error = None;
     let source = sheet.source;
@@ -172,7 +177,7 @@ fn start(
         while let Some(step) = progress.next().await {
             let finished = matches!(step, ConnectProgress::Done(_));
             let alive = this.update(cx, |view, cx| {
-                apply(view, source, step, cx);
+                apply(view, source, attempt, step, cx);
                 cx.notify();
             });
             if alive.is_err() || finished {
@@ -186,6 +191,7 @@ fn start(
 pub fn apply(
     view: &mut SettingsWindowView,
     source: LiveSourceId,
+    attempt: u64,
     step: ConnectProgress,
     cx: &mut gpui::App,
 ) {
@@ -193,7 +199,7 @@ pub fn apply(
         .automations
         .connect_sheet
         .as_mut()
-        .filter(|sheet| sheet.source == source)
+        .filter(|sheet| sheet.source == source && sheet.attempt == attempt)
     else {
         return;
     };
@@ -251,6 +257,7 @@ pub fn device_go(
 pub fn device_cancel(view: &mut SettingsWindowView, cx: &mut Context<SettingsWindowView>) {
     view.host.cancel_live_connect();
     if let Some(sheet) = view.automations.connect_sheet.as_mut() {
+        sheet.attempt = 0;
         sheet.device = None;
         sheet.busy = false;
     }

@@ -62,7 +62,7 @@ class HardwareTests(unittest.TestCase):
             self.assertEqual(result.stdout, 'ok\n')
 
     def test_the_fields_are_the_shared_type(self):
-        shared = (REPO / 'packages/shell/src/app.ts').read_text()
+        shared = (REPO / 'packages/demo-shell/src/app.ts').read_text()
         self.assertIn('export type HardwareInfo = {\n  chip: string;\n  gpu?: string;\n  memoryGB: number;\n  displays: number;\n'
                       '  maxScale: number;\n  hardwareDecode: { av1: boolean; vp9: boolean; hevc: boolean; h264: boolean };\n};', shared)
         core = (LINUX / 'ac_linux_hardware.h').read_text()

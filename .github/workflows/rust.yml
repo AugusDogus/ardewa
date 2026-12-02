@@ -8,7 +8,6 @@ on:
       - "packages/sync/tests/fixtures/**"
       - "packages/sync/ios/Core/Wordlist.swift"
       - "packages/phone/android/src/main/java/com/ardia/sync/core/Wordlist.kt"
-      - "apps/browser/windows/Ardia/SyncWordlist.h"
       - "engine/ardiacore-linux/src/ardia/linux/ac_linux_sync_keys.h"
       - "engine/ardiacore-linux/src/ardia/linux/ac_linux_sync_keys.cc"
       - "engine/ardiacore-linux/copies.tsv"

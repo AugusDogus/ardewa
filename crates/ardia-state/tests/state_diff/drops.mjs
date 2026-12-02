@@ -33,7 +33,7 @@ function snapshotOldApp() {
   if (existsSync(join(oldDir, "src/test-loader.mjs"))) return;
   const root = resolve(oldDir, "../..");
   mkdirSync(root, { recursive: true });
-  const archive = spawnSync("sh", ["-c", `git -C "${mainRepo}" archive HEAD apps/browser packages package.json | tar -x -C "${root}"`], { stdio: "inherit" });
+  const archive = spawnSync("sh", ["-c", `git -C "${mainRepo}" archive 74d73a9c2a6bd77466b49c2bb2dcdaf2653caee6 apps/browser packages package.json | tar -x -C "${root}"`], { stdio: "inherit" });
   if (archive.status !== 0) throw new Error("could not snapshot the old app");
   for (const [from, to] of [
     [join(mainRepo, "node_modules"), join(root, "node_modules")],

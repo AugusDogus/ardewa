@@ -401,7 +401,7 @@ test("a module domain names a real package, Expo modules by their Ardia names, t
   assert.throws(() => validateModuleDomain("demo", moduleDomain(undefined, { types: { thing: "{}" } })), /is a type name/);
   assert.throws(() => validateModuleNames({ history: domain({}) }, { demo: moduleDomain({ ArdiaHistory: { functions: {}, events: {} } }) }), /engine domain history's module/);
   assert.throws(() => validateModuleNames({ demo: domain({}) }, { demo: moduleDomain() }), /an engine domain already has the name/);
-  assert.throws(() => validateModuleNames({}, { one: moduleDomain(), two: moduleDomain(undefined, { package: "packages/shell" }) }), /already in module domain one/);
+  assert.throws(() => validateModuleNames({}, { one: moduleDomain(), two: moduleDomain(undefined, { package: "packages/demo-shell" }) }), /already in module domain one/);
   assert.throws(() => validateModuleNames({}, { one: moduleDomain(), two: moduleDomain({ ArdiaOther: { functions: {}, events: {} } }) }), /already holds module domain one/);
 });
 
@@ -412,7 +412,7 @@ test("--write deletes or overwrites a module domain's file only when it still ho
       mkdirSync(join(dir, path, ".."), { recursive: true });
       cpSync(ROOT + path, join(dir, path), { recursive: true });
     };
-    for (const path of ["packages/hostapi/generate.mjs", "packages/hostapi/define.ts", "packages/hostapi/schema", "packages/ardiacore/package.json", "packages/shaders/package.json", "packages/shell/package.json", "packages/sync/package.json", "packages/import/package.json", BOOTSTRAP]) copy(path);
+    for (const path of ["packages/hostapi/generate.mjs", "packages/hostapi/define.ts", "packages/hostapi/schema", "packages/ardiacore/package.json", "packages/shaders/package.json", "packages/demo-shell/package.json", "packages/sync/package.json", "packages/import/package.json", BOOTSTRAP]) copy(path);
     const generator = join(dir, "packages/hostapi/generate.mjs");
     const at = (path) => join(dir, path);
     const write = () => runAt(generator, "--write");

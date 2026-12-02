@@ -61,7 +61,7 @@ class LiveServiceTests(unittest.TestCase):
     def test_native_fixed_requests_match_the_shared_provider_contract(self):
         native = json.loads(run(self, [self.tool, '--contract']))
         shared = json.loads(run(self, ['node', '--experimental-strip-types', '--import',
-                                       REPO / 'apps/browser/src/test-loader.mjs', '--input-type=module',
+                                       REPO / 'scripts/ci/tsx-test-loader.mjs', '--input-type=module',
                                        '-e', SHARED_CONTRACT], cwd=REPO))
         self.assertEqual(native['viewerQuery'], shared['VIEWER_QUERY'])
         self.assertEqual(native['confluenceCql'], shared['CONFLUENCE_CQL'])

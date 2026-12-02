@@ -214,7 +214,7 @@ fn the_wordlist_matches_every_platform_copy() {
     for copy in [
         "packages/sync/ios/Core/Wordlist.swift",
         "packages/phone/android/src/main/java/com/ardia/sync/core/Wordlist.kt",
-        "apps/browser/windows/Ardia/SyncWordlist.h",
+        "packages/core-rs/crates/ardia-sync-vectors/tests/fixtures/SyncWordlist.h",
     ] {
         let source = fs::read_to_string(repo().join(copy)).unwrap();
         let list = &source[source.find("abandon").unwrap()..source.rfind("zoo").unwrap() + 3];

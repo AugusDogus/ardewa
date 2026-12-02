@@ -3,9 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "scripts": {
-    "typecheck": "tsrs -p .",
-    "test": "node --no-warnings --import ./src/test-loader.mjs --test \"src/**/*.test.mjs\" \"scripts/**/*.test.mjs\"",
-    "sim": "node --no-warnings scripts/sim/run.mjs"
+    "typecheck": "tsrs -p ."
   },
   "dependencies": {
     "@ardia/core": "workspace:*",

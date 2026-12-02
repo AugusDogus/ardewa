@@ -158,6 +158,15 @@ impl Alert {
         )
     }
 
+    pub fn take_away(request: u64) -> EngineResult<()> {
+        match unsafe { ffi::ardia_bridge_alert_take_away(request) } {
+            ffi::OK => Ok(()),
+            status => Err(super::status_error(status, || {
+                EngineError::bad_argument("that alert isn't up")
+            })),
+        }
+    }
+
     pub fn describe(&self) -> EngineResult<Value> {
         self.validate()?;
         call_json(

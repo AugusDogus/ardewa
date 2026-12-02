@@ -5,7 +5,7 @@
 #   .claude/skills/release/scripts/nightly-gate.sh <version> --dmg <Ardia-<version>.dmg> [--host mini] [--fresh]
 #
 # Downloads the dry run's release artifact (gh), copies its DMG and this checkout's perf tooling to <host>
-# (~/ardia-scratch/nightly-gate/<version>/<candidate-id>/<attempt>), runs apps/browser/scripts/perf/quick-gate.sh
+# (~/ardia-scratch/nightly-gate/<version>/<candidate-id>/<attempt>), runs scripts/benchmarks/desktop/quick-gate.sh
 # there detached under the perflab lock, waits for it (NIGHTLY_GATE_DEADLINE seconds, default 2400), prints the verdict
 # table and exits with the gate's status: 0 pass, 1 a row fails (don't publish; report the rows), 2 invalid (rerun),
 # 75 the lock stayed busy, 76 the deadline passed (the gate keeps running there; rerun this to read it). Copies the
@@ -98,7 +98,7 @@ touch "$HOME/ardia-scratch/nightly-gate/.metadata_never_index"
 printf '%s\n' "$dir"
 EOF
 )" || exit 10
-  (cd "$root" && rsync -a --no-times --checksum -R apps/browser/scripts/perf scripts/lib scripts/agent package.json "$host:$attempt_rel/repo/") || exit 10
+  (cd "$root" && rsync -a --no-times --checksum -R scripts/benchmarks/desktop scripts/lib scripts/agent package.json "$host:$attempt_rel/repo/") || exit 10
   rsync -a "$dmg" "$host:$attempt_rel/candidate.dmg" || exit 10
   ssh "$host" bash -s -- "$attempt" "$base" "$previous" <<'EOF' || exit 10
 set -euo pipefail
@@ -114,7 +114,7 @@ nohup zsh -lc '
   ln -sfn "$dir" "$base/current"
   args=("$dir/candidate.dmg" --out "$dir/gate")
   if [ -n "$previous" ]; then args+=(--previous "$previous"); fi
-  "$dir/repo/apps/browser/scripts/perf/quick-gate.sh" "${args[@]}"
+  "$dir/repo/scripts/benchmarks/desktop/quick-gate.sh" "${args[@]}"
   rc=$?
   printf "%s\n" "$rc" > "$dir/status.tmp"
   mv "$dir/status.tmp" "$dir/status"

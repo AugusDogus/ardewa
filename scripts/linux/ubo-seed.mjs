@@ -18,7 +18,7 @@ seed into an empty profile when the profile's languages select no list the seed
 lacks. Run it on the staged copy package.py makes, never on the vendor copy.
 
   --chrome FILE     the engine's chrome executable
-  --ui DIR          the shell UI bundle (apps/desktop/dist/linux)
+  --ui DIR          the shell UI bundle
   --blocker DIR     the staged uBlock Origin directory to seed
   --timeout-ms N    deadline for uBlock Origin to save its engine (default 240000)`;
 

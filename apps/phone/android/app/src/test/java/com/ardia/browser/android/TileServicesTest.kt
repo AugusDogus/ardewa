@@ -25,7 +25,7 @@ class TileServicesTest {
         assertEquals(listOf("ardia://search", "ardia://voice", "ardia://incognito"), opened.map { it.dataString })
         for (intent in opened) {
             assertEquals(Intent.ACTION_VIEW, intent.action)
-            assertEquals(MainActivity::class.java.name, intent.component?.className)
+            assertEquals(BrowserActivity::class.java.name, intent.component?.className)
         }
     }
 

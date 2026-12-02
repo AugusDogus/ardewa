@@ -1227,8 +1227,14 @@ impl AppCoordinator {
                     if std::mem::take(&mut live.issued_token) {
                         revoke = Some(token_grant_for_connection(connection));
                     }
+                    false
+                } else if crate::ipc::socket::peer_hung_up(&live.stream) {
+                    ardia_telemetry::counts::count("cli_socket_left_while_served");
+                    live.retire();
+                    false
+                } else {
+                    true
                 }
-                !expired
             };
             if let Some(id) = revoke {
                 self.post(move |me| me.revoke_devtools_grant(id));

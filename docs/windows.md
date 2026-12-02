@@ -24,8 +24,8 @@ No Windows app ships until Windows runs on the GPUI app. The WebUI shell this do
 its packaging, installer, `windows-alpha` feed and `windows.yml`; the last tree that had them is `da91d83d26`. The
 Windows engine still builds (x64 on CI's engine workflows, ARM64 on `mini`, `docs/engine-build-windows.md`) from
 `scripts/windows/engine/`, and its native layer, the WebUI host included, stays until the GPUI port decides what it
-keeps. `apps/browser/windows/Ardia` keeps the icon and `EngineApi.h`, which the Windows engine's build and key read,
-and `SyncWordlist.h`, which `ardia-sync-vectors` checks. `scripts/windows/sign-update.mjs` and
+keeps. `scripts/windows/engine/inputs` contains the icon and `EngineApi.h` used by the Windows build and engine key.
+`ardia-sync-vectors` keeps the legacy Windows wordlist as a test fixture. `scripts/windows/sign-update.mjs` and
 `scripts/windows/windows-update.pem` stay for the update core's tests (`rust.yml`). The Release workflow has no Windows
 job until then.
 

@@ -63,6 +63,45 @@ pub struct WarningAnswer {
     pub suppressed: bool,
 }
 
+#[derive(Clone, Default)]
+pub struct WarningAsk(std::sync::Arc<std::sync::atomic::AtomicU64>);
+
+const NO_SHEET: u64 = u64::MAX;
+
+impl WarningAsk {
+    fn showing(&self, request: Option<u64>) {
+        self.0
+            .store(request.unwrap_or(0), std::sync::atomic::Ordering::Release);
+    }
+
+    fn had_none(&self) {
+        self.0.store(NO_SHEET, std::sync::atomic::Ordering::Release);
+    }
+
+    fn request(&self) -> u64 {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn had_no_sheet(&self) -> bool {
+        self.request() == NO_SHEET
+    }
+
+    pub fn take_away(&self) -> bool {
+        let request = self.request();
+        #[cfg(target_os = "macos")]
+        {
+            request != 0
+                && request != NO_SHEET
+                && ardia_engine::macos::dialogs::Alert::take_away(request).is_ok()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = request;
+            false
+        }
+    }
+}
+
 thread_local! {
     static CONFIRMED: Cell<bool> = const { Cell::new(false) };
     static ASKING: Cell<bool> = const { Cell::new(false) };
@@ -422,6 +461,15 @@ pub fn test_answer(warning: &Warning, file: &Path) -> Option<WarningAnswer> {
 
 impl AppCoordinator {
     pub fn ask_warning(&self, warning: &Warning) -> oneshot::Receiver<WarningAnswer> {
+        self.ask_warning_with(warning, false).0
+    }
+
+    pub fn ask_warning_with(
+        &self,
+        warning: &Warning,
+        sheet_only: bool,
+    ) -> (oneshot::Receiver<WarningAnswer>, WarningAsk) {
+        let ask = WarningAsk::default();
         let (answer, reply) = oneshot::channel();
         let test = std::env::var(crate::control_peer::TEST_ENV).ok();
         if let Some(picked) = crate::menu_test::dialog_test_file(
@@ -432,7 +480,7 @@ impl AppCoordinator {
         .and_then(|file| test_answer(warning, &file))
         {
             let _ = answer.send(picked);
-            return reply;
+            return (reply, ask);
         }
         #[cfg(target_os = "macos")]
         {
@@ -449,15 +497,26 @@ impl AppCoordinator {
                         .and_then(|engine| engine.native_window_handle(engine_window).ok())
                 });
             let sheet = parent.is_some();
+            if sheet_only && !sheet {
+                ask.had_none();
+                let _ = answer.send(WarningAnswer::default());
+                return (reply, ask);
+            }
             let shown = alert.show(parent.as_ref());
+            ask.showing(shown.request());
+            let asked = ask.clone();
             let kind = warning.kind;
             self.spawn(async move {
                 let mut response = shown.await;
-                if sheet && let Err(problem) = &response {
+                if sheet_only && response.is_err() {
+                    asked.had_none();
+                } else if sheet && let Err(problem) = &response {
                     log::info!(
                         "{kind:?} couldn't attach to its window ({problem}), so it asks app-wide"
                     );
-                    response = alert.show(None).await;
+                    let app_wide = alert.show(None);
+                    asked.showing(app_wide.request());
+                    response = app_wide.await;
                 }
                 let answered = match response {
                     Ok(response) => WarningAnswer {
@@ -474,13 +533,14 @@ impl AppCoordinator {
         }
         #[cfg(not(target_os = "macos"))]
         {
+            let _ = sheet_only;
             log::warn!(
                 "{:?} has no dialog on this platform, so nothing changes",
                 warning.kind
             );
             let _ = answer.send(WarningAnswer::default());
         }
-        reply
+        (reply, ask)
     }
 
     pub(crate) fn warn_before(&self, action: &Action) -> bool {

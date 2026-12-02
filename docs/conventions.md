@@ -285,7 +285,7 @@ writeDocument(DOC, versionedJson(data, VERSION));
 
 ## Workspaces
 
-- Two pnpm workspaces. The root one is the shared web UI and its packages (`apps/browser`, `apps/desktop`, `packages/*`
+- Two pnpm workspaces. The root one is the website demo and its packages (`apps/browser`, `packages/*`
   but `packages/phone`), on react-native-web; the Mac app is Rust (`crates/`, Cargo). `apps/phone` is its own workspace with `packages/phone`,
   on the phone's Expo and React Native, with its own lockfile (docs/phone.md › Layout). They share only `@ardia/core`,
   plain TypeScript linked into the phone.
@@ -390,7 +390,7 @@ still counts:
 `apps/browser/src/conventions.test.mjs` runs in `pnpm -C apps/browser test` and in `.github/workflows/conventions.yml`
 on every pull request and push to `main` (plain `node`, no install, no paths filter), and checks, per file. Every rule above `comments` covers `apps/browser/src`,
 `packages/*/{src,ios}` and `engine/{ardiacore,chromium}/src`. `comments`, `bare-sleep` and `expiring-skip` cover every
-file git tracks in a language the scanners read (`apps/browser/scripts/conventions/scanners.mjs`): JS/TS (and
+file git tracks in a language the scanners read (`scripts/ci/conventions/scanners.mjs`): JS/TS (and
 `tsconfig*.json`), Swift, C/C++/Objective-C/Mojo/Java, Kotlin and Gradle, Rust, CSS, shell (by extension or shebang),
 PowerShell, Python, YAML (in a workflow or `action.yml`, `run:` as the shell that step uses and an
 `actions/github-script` `script:` as JS; elsewhere a block scalar is text), TOML, GN, Ruby

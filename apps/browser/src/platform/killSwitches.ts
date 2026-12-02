@@ -30,7 +30,7 @@ export const SWITCHES = {
     live: false,
   },
   updatePrewarm: {
-    about: "An update staged for install-on-quit is run once, hidden, so its first launch skips macOS's first-exec checks (packages/shell UpdatePrewarm.swift).",
+    about: "An update staged for install-on-quit is run once, hidden, so its first launch skips macOS's first-exec checks.",
     owner: "updater",
     removeBy: "2026-12-15",
     live: true,
@@ -54,19 +54,19 @@ export const SWITCHES = {
     live: true,
   },
   sidebarSlideLean: {
-    about: "The sidebar's slide draws the traffic lights' moves and lays them out once they stop (packages/shell ChromeWindows.swift).",
+    about: "The sidebar's slide draws the traffic lights' moves and lays them out once they stop.",
     owner: "sidebar",
     removeBy: "2026-12-15",
     live: false,
   },
   serverWindowDrag: {
-    about: "The window server moves the window from our drag areas in the title-bar band, so those drags tile, snap and cross displays as macOS's own, and our pointer-following loop holds AppKit's re-fits of the frames it places; off, every drag is the loop with AppKit's constrain, as before (packages/shell ServerWindowDrag.swift, WindowMove.swift).",
+    about: "The window server moves the window from our drag areas in the title-bar band, so those drags tile, snap and cross displays as macOS's own, and our pointer-following loop holds AppKit's re-fits of the frames it places; off, every drag is the loop with AppKit's constrain, as before.",
     owner: "window",
     removeBy: "2026-12-15",
     live: false,
   },
   peekGenie: {
-    about: "A Peek opens and closes with the Genie warp, a private Core Animation mesh; off, it zooms from the link and the mesh runtime is never inspected (packages/shell PeekStage.swift, ArdiaPeekMesh.m).",
+    about: "A Peek opens and closes with the Genie warp, a private Core Animation mesh; off, it zooms from the link and the mesh runtime is never inspected.",
     owner: "peek",
     removeBy: "2027-02-15",
     live: true,
@@ -85,7 +85,7 @@ export const EXPERIMENTS = {
     removeBy: "2026-12-15",
   },
   dragRegionEveryMount: {
-    about: "With serverWindowDrag, every React Native mount rebuilds each window's title-bar drag region, as it used to, instead of only the window whose title bar the pointer is in (packages/shell ServerWindowDrag.swift).",
+    about: "With serverWindowDrag, every React Native mount rebuilds each window's title-bar drag region, as it used to, instead of only the window whose title bar the pointer is in.",
     owner: "window",
     removeBy: "2026-12-31",
   },

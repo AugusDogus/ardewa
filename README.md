@@ -110,11 +110,10 @@ crates/
   ardia-engine/       The bridge to ArdiaCore (Chromium 158's framework with our layer)
 engine/               ArdiaCore's own code and our Chromium patch series
 apps/
-  browser/src/        The shared web UI Linux and Windows run until their GPUI port
-  desktop/            Builds that UI for Linux and Windows, with their native host integration
+  browser/src/        Shared React Native source used by the website demo
   phone/              Ardia for iPhone and Android
 packages/
-  ardiacore/src/      The shared UI's engine API
+  ardiacore/src/      The engine API used by the website demo
   core/               Pure TS: omnibox input → URL, suggestions, Dia-style breadcrumbs (tested)
   core-rs/            The Rust cores (sync, import, updates) the Mac app and the phone link
 ```
@@ -199,9 +198,9 @@ Only math and colour values are reused. No Dia images, fonts or binaries are cop
 - **Chromium runs the process.** The app runs inside Chrome's run loop (`NSApp` is Chrome's
   `BrowserCrApplication`), and each tab is a real Chrome tab whose `WebContents` view is hosted in a GPUI window.
   `crates/ardia-engine` compiles the bridge against ArdiaCore's public header, so the app and the engine ship together.
-- **Mac only until the GPUI port reaches Linux and Windows.** The Linux and Windows web UI (`apps/desktop`) was removed
-  until both run on the GPUI app; their engines still build on CI. The Mac app's React Native version is
-  in git history.
+- **Mac only until the GPUI port reaches Linux and Windows.** The legacy web UI was retired
+  in favor of GPUI. The Linux and Windows engines still build on CI. Legacy desktop releases are maintained on
+  [release/legacy-desktop](https://github.com/ardia-browser/ardia/tree/release/legacy-desktop).
 
 ## Status
 

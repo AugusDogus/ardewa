@@ -53,7 +53,7 @@ fn send(progress: &UnboundedSender<ConnectProgress>, step: ConnectProgress) {
 fn begin_connecting() -> Arc<AtomicBool> {
     let cancel = Arc::new(AtomicBool::new(false));
     if let Some(previous) = CONNECTING.lock().replace(cancel.clone()) {
-        previous.store(true, Ordering::Relaxed);
+        previous.store(true, Ordering::Release);
     }
     cancel
 }
@@ -166,6 +166,15 @@ impl AppCoordinator {
             return receiver;
         };
         let cancel = begin_connecting();
+        let github_seq = matches!(
+            request,
+            LiveConnect::GithubDevice { .. }
+                | LiveConnect::Token {
+                    source: ardia_state::live::LiveSourceId::Github,
+                    ..
+                }
+        )
+        .then(|| hub.begin_github_connect());
         let carried = crate::counted::carried();
         let spawned = std::thread::Builder::new()
             .name("live-connect".into())
@@ -177,9 +186,33 @@ impl AppCoordinator {
                         token,
                         user,
                         site,
-                    } => hub.connect(source, &token, user.as_deref(), site.as_deref()),
-                    LiveConnect::GithubDevice { client_id } => {
-                        hub.start_github_device(&client_id).and_then(|start| {
+                    } => {
+                        if source == ardia_state::live::LiveSourceId::Github {
+                            hub.connect_github_tokens_unless(
+                                crate::live::sources::GithubTokens {
+                                    access_token: token.trim().to_owned(),
+                                    refresh_token: None,
+                                    expires_at: None,
+                                    client_id: None,
+                                },
+                                Some(&cancel),
+                                github_seq,
+                            )
+                        } else {
+                            hub.connect(source, &token, user.as_deref(), site.as_deref())
+                        }
+                    }
+                    LiveConnect::GithubDevice { client_id } => hub
+                        .start_github_device_unless(&client_id, Some(&cancel), github_seq)
+                        .and_then(|start| {
+                            if cancel.load(Ordering::Acquire)
+                                || !hub.is_current_github_connect(github_seq)
+                            {
+                                return Err(ardia_state::live::LiveError::new(
+                                    ardia_state::live::LiveErrorKind::SignedOut,
+                                    "Cancelled",
+                                ));
+                            }
                             send(
                                 &progress,
                                 ConnectProgress::Code(DeviceCode {
@@ -187,9 +220,8 @@ impl AppCoordinator {
                                     verification_uri: start.verification_uri.clone(),
                                 }),
                             );
-                            hub.finish_github_device(&client_id, &start, &cancel)
-                        })
-                    }
+                            hub.finish_github_device_unless(&client_id, &start, &cancel, github_seq)
+                        }),
                     LiveConnect::Google {
                         window,
                         client_id,
@@ -209,7 +241,7 @@ impl AppCoordinator {
 
     pub(crate) fn stop_live_connect(&self) {
         if let Some(cancel) = CONNECTING.lock().take() {
-            cancel.store(true, Ordering::Relaxed);
+            cancel.store(true, Ordering::Release);
         }
     }
 }

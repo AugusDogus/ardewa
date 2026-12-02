@@ -209,7 +209,7 @@ importers:
         version: link:../../packages/shaders
       '@ardia/shell':
         specifier: workspace:*
-        version: link:../../packages/shell
+        version: link:../../packages/demo-shell
       '@ardia/sync':
         specifier: workspace:*
         version: link:../../packages/sync
@@ -270,7 +270,7 @@ importers:
         version: link:../shaders
       '@ardia/shell':
         specifier: workspace:*
-        version: link:../shell
+        version: link:../demo-shell
       '@ardia/sync':
         specifier: workspace:*
         version: link:../sync
@@ -333,6 +333,8 @@ importers:
         specifier: ^7.1.9
         version: 7.3.7(@types/node@24.13.6)(lightningcss@1.33.0)(terser@5.51.2)(yaml@2.9.1)
 
+  packages/demo-shell: {}
+
   packages/hostapi: {}
 
   packages/import:
@@ -352,8 +354,6 @@ importers:
       esbuild:
         specifier: 0.28.2
         version: 0.28.2
-
-  packages/shell: {}
 
   packages/sync:
     devDependencies:

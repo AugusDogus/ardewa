@@ -31,7 +31,7 @@ class BangListTests(unittest.TestCase):
         self.assertIn("kMaxBytes = 5'000'000", policy)
         self.assertIn('kMaxEtagBytes = 200', policy)
         self.assertIn('kErrorCode[] = "ERR_BANG_LIST"', policy)
-        shared = (REPO / 'packages/shell/src/documents.ts').read_text()
+        shared = (REPO / 'packages/demo-shell/src/documents.ts').read_text()
         self.assertIn('export type BangListReply = { status: number; etag: string | null; contentType: string | null; body: string | null; bytes: number };', shared)
         glue = (LINUX / 'ac_linux_bang_list.cc').read_text()
         for key in ('"status"', '"etag"', '"contentType"', '"body"', '"bytes"'):

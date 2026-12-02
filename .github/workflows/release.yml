@@ -11,10 +11,6 @@ on:
         description: Dry run, a release candidate that publishes nothing
         type: boolean
         default: true
-      linux:
-        description: Build and ship the Linux packages. Off skips the linux, linux-sign and aur jobs. Off until Linux runs on GPUI.
-        type: boolean
-        default: false
       gpui_ref:
         description: The full 40-character commit SHA of the Mac app (crates/ardia-app) to build, the dispatched commit when empty. A full GPUI run from a main or release-tag push must have passed on it and no check on it may have failed. Use the same SHA for the dry run and the release.
         type: string
@@ -48,7 +44,6 @@ jobs:
       actions: read
     outputs:
       tree: ${{ steps.plan.outputs.tree }}
-      linux_tree: ${{ steps.plan.outputs.linux_tree }}
       port_sha: ${{ steps.plan.outputs.port_sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -115,11 +110,10 @@ jobs:
             fi
           fi
           tree=$(engine/engine-key.sh --platform macos)
-          linux_tree=$(engine/engine-key.sh --platform linux)
-          { echo "tree=$tree"; echo "linux_tree=$linux_tree"; } >> "$GITHUB_OUTPUT"
+          echo "tree=$tree" >> "$GITHUB_OUTPUT"
           {
             echo "### Ardia $VERSION ($channel)"
-            echo "- commit \`$GITHUB_SHA\`, macOS engine \`${tree:0:12}\`, Linux engine \`${linux_tree:0:12}\`"
+            echo "- commit \`$GITHUB_SHA\`, macOS engine \`${tree:0:12}\`"
             if [ "$DRY_RUN" = true ]; then echo "- dry run: a release candidate, nothing published"; else echo "- publishes"; fi
             echo "- Mac app: GPUI${GPUI_REF:+ at \`$GPUI_REF\`}"
             if [ "$IPHONE" = true ]; then echo "- iPhone: TestFlight's pinned version, $([ "$DRY_RUN" = true ] && echo "built and signed, not uploaded" || echo "sent to TestFlight's Internal group after the Mac release")"; fi
@@ -454,187 +448,9 @@ jobs:
         run: |
           { echo "### GPUI smoke"; echo '```'; grep -E '^(PASS|FAIL|INFO|SKIP)' "$RUNNER_TEMP/gpui-smoke.log" || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
-  linux:
-    needs: preflight
-    if: ${{ inputs.linux }}
-    runs-on: blacksmith-8vcpu-ubuntu-2404
-    timeout-minutes: 100
-    env:
-      TREE: ${{ needs.preflight.outputs.linux_tree }}
-      ARDIACORE_PREBUILT_REPO: ${{ vars.ARDIACORE_PREBUILT_REPO || 'ardia-browser/ardia' }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - id: linux-setup
-        uses: ./.github/actions/linux-setup
-        with:
-          packages: >-
-            libnss3 libnspr4 libatk1.0-0t64 libatk-bridge2.0-0t64 libatspi2.0-0t64 libcups2t64 libdbus-1-3
-            libx11-6 libxcb1 libxcomposite1 libxdamage1 libxext6 libxfixes3 libxrandr2 libxkbcommon0
-            libgbm1 libdrm2 libexpat1 libcairo2 libpango-1.0-0 libudev1 libasound2t64 libglib2.0-0t64
-            libgtk-3-0t64 libsecret-1-0
-      - id: packaging-tools
-        name: Packaging tools
-        continue-on-error: true
-        run: scripts/linux/apt-install.sh rpm cpio flatpak flatpak-builder elfutils desktop-file-utils binutils git patch unzip xz-utils zstd ca-certificates shared-mime-info hicolor-icon-theme gtk-update-icon-cache
-      - uses: ./.github/actions/linux-update-verify
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: apps/browser/build-ardiacore/prebuilt-linux-x86_64
-          key: engine-linux-x64-v3-${{ env.TREE }}-${{ hashFiles('packages/ardiacore/prebuilt-engines-linux.tsv') }}
-          restore-keys: engine-linux-x64-v3-
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: packages/ardiacore/vendor/ubo
-          key: ubo-linux-${{ hashFiles('packages/ardiacore/scripts/ubo.sh') }}
-      - name: Build, package, smoke
-        run: |
-          if ! scripts/linux/release.sh "$VERSION" --engine exact --out "$RUNNER_TEMP/linux"; then
-            echo "::error::no Linux build for $VERSION (above). A missing engine for ${TREE:0:12} means: build it on the Linux builder, publish it with scripts/linux/publish-engine.sh --upload and commit prebuilt-engines-linux.tsv"
-            exit 1
-          fi
-      - name: Debian package installs
-        id: deb-install
-        continue-on-error: true
-        run: scripts/linux/deb-install-test.sh "$RUNNER_TEMP/linux/Ardia-$VERSION-linux-x64.deb"
-      - name: Drop the .deb that failed its install test
-        if: steps.deb-install.outcome == 'failure'
-        run: |
-          set -euo pipefail
-          rm -f "$RUNNER_TEMP/linux/Ardia-$VERSION-linux-x64.deb" "$RUNNER_TEMP/linux/Ardia-$VERSION-linux-x64.deb.sha256"
-          echo "deb dropped: it failed scripts/linux/deb-install-test.sh in run $GITHUB_RUN_ID" >> "$RUNNER_TEMP/linux/provenance.txt"
-          echo "::warning::Ardia-$VERSION-linux-x64.deb failed its install test (above), so the release ships without it; the tarball, AppImage, Arch source package and CLI still ship"
-          echo "- Linux: the .deb failed its install test and is left out" >> "$GITHUB_STEP_SUMMARY"
-      - name: RPM package installs
-        id: rpm-install
-        continue-on-error: true
-        timeout-minutes: 15
-        run: |
-          set -euo pipefail
-          if [ ! -f "$RUNNER_TEMP/linux/Ardia-$VERSION-linux-x64.rpm" ]; then
-            echo "::warning::release.sh left the .rpm out ($(grep -m1 '^rpm dropped' "$RUNNER_TEMP/linux/provenance.txt" || echo 'see its log')), so the release ships without it"
-            echo "- Linux: the .rpm didn't build or failed the smoke gate and is left out" >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          scripts/linux/rpm-install-test.sh "$RUNNER_TEMP/linux/Ardia-$VERSION-linux-x64.rpm"
-      - name: Drop the .rpm that failed its install test
-        if: steps.rpm-install.outcome == 'failure'
-        run: |
-          set -euo pipefail
-          rm -f "$RUNNER_TEMP/linux/Ardia-$VERSION-linux-x64.rpm" "$RUNNER_TEMP/linux/Ardia-$VERSION-linux-x64.rpm.sha256"
-          echo "rpm dropped: it failed scripts/linux/rpm-install-test.sh in run $GITHUB_RUN_ID" >> "$RUNNER_TEMP/linux/provenance.txt"
-          echo "::warning::Ardia-$VERSION-linux-x64.rpm failed its install test (above), so the release ships without it; the other Linux assets still ship"
-          echo "- Linux: the .rpm failed its install test and is left out" >> "$GITHUB_STEP_SUMMARY"
-      - name: Flatpak installs
-        id: flatpak-install
-        continue-on-error: true
-        timeout-minutes: 15
-        run: |
-          set -euo pipefail
-          if [ ! -f "$RUNNER_TEMP/linux/Ardia-$VERSION-linux-x64.flatpak" ]; then
-            echo "::warning::release.sh couldn't build the Flatpak ($(grep -m1 '^flatpak dropped' "$RUNNER_TEMP/linux/provenance.txt" || echo 'see its log')), so the release ships without it"
-            echo "- Linux: the Flatpak didn't build and is left out" >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          scripts/linux/flatpak-install-test.sh "$RUNNER_TEMP/linux/Ardia-$VERSION-linux-x64.flatpak"
-      - name: Drop the Flatpak that failed its install test
-        if: steps.flatpak-install.outcome == 'failure'
-        run: |
-          set -euo pipefail
-          rm -f "$RUNNER_TEMP/linux/Ardia-$VERSION-linux-x64.flatpak" "$RUNNER_TEMP/linux/Ardia-$VERSION-linux-x64.flatpak.sha256"
-          echo "flatpak dropped: it failed scripts/linux/flatpak-install-test.sh in run $GITHUB_RUN_ID" >> "$RUNNER_TEMP/linux/provenance.txt"
-          echo "::warning::Ardia-$VERSION-linux-x64.flatpak failed its install test (above), so the release ships without it; the other Linux assets still ship"
-          echo "- Linux: the Flatpak failed its install test and is left out" >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: linux
-          path: |
-            ${{ runner.temp }}/linux/Ardia-${{ inputs.version }}-linux-x64.tar.xz
-            ${{ runner.temp }}/linux/Ardia-${{ inputs.version }}-linux-x64.tar.xz.sha256
-            ${{ runner.temp }}/linux/Ardia-${{ inputs.version }}-linux-x64.deb
-            ${{ runner.temp }}/linux/Ardia-${{ inputs.version }}-linux-x64.deb.sha256
-            ${{ runner.temp }}/linux/Ardia-${{ inputs.version }}-linux-x64.rpm
-            ${{ runner.temp }}/linux/Ardia-${{ inputs.version }}-linux-x64.rpm.sha256
-            ${{ runner.temp }}/linux/Ardia-${{ inputs.version }}-linux-x64.AppImage
-            ${{ runner.temp }}/linux/Ardia-${{ inputs.version }}-linux-x64.AppImage.sha256
-            ${{ runner.temp }}/linux/Ardia-${{ inputs.version }}-linux-x64.flatpak
-            ${{ runner.temp }}/linux/Ardia-${{ inputs.version }}-linux-x64.flatpak.sha256
-            ${{ runner.temp }}/linux/ardia-bin-${{ inputs.version }}.src.tar.gz
-            ${{ runner.temp }}/linux/ardia-bin-${{ inputs.version }}.src.tar.gz.sha256
-            ${{ runner.temp }}/linux/ardia-cli-${{ inputs.version }}-linux-x64.tar.gz
-            ${{ runner.temp }}/linux/ardia-cli-${{ inputs.version }}-linux-x64.tar.gz.sha256
-            ${{ runner.temp }}/linux/provenance.txt
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 14
-      - if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: linux-logs
-          path: |
-            ${{ runner.temp }}/linux/*.log
-            ${{ runner.temp }}/linux/smoke
-            ${{ runner.temp }}/linux/smoke-deb
-            ${{ runner.temp }}/linux/smoke-rpm
-            ${{ runner.temp }}/linux/smoke-appimage
-          if-no-files-found: ignore
-          retention-days: 14
-      - if: ${{ !cancelled() && steps.linux-setup.outcome == 'success' && steps.packaging-tools.outcome == 'success' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && steps.linux-setup.outputs.apt-cache-hit != 'true' }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: ~/.cache/ardia-apt
-          key: ${{ steps.linux-setup.outputs.apt-cache-key }}
-
-  linux-sign:
-    needs: [linux]
-    runs-on: blacksmith-2vcpu-ubuntu-2404
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
-        with:
-          node-version: 24
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        with:
-          name: linux
-          path: ${{ runner.temp }}/linux
-      - name: Sign the self-update manifest
-        env:
-          LINUX_UPDATE_ED_PRIVATE_KEY: ${{ secrets.LINUX_UPDATE_ED_PRIVATE_KEY }}
-        run: |
-          set -euo pipefail
-          if [ -z "$LINUX_UPDATE_ED_PRIVATE_KEY" ]; then
-            echo "::error::no LINUX_UPDATE_ED_PRIVATE_KEY secret, so v$VERSION can't carry a signed Linux self-update manifest"
-            exit 1
-          fi
-          key="$RUNNER_TEMP/linux-update-key.pem"
-          install -m 600 /dev/null "$key"
-          printf '%s\n' "$LINUX_UPDATE_ED_PRIVATE_KEY" > "$key"
-          (cd "$RUNNER_TEMP/linux" && sha256sum -c --quiet ./*.sha256)
-          node scripts/linux/sign-update.mjs --key "$key" --dir "$RUNNER_TEMP/linux" --version "$VERSION"
-          mkdir -p "$RUNNER_TEMP/linux-update"
-          mv "$RUNNER_TEMP/linux/Ardia-$VERSION-linux-update.txt" "$RUNNER_TEMP/linux/Ardia-$VERSION-linux-update.txt.sig" "$RUNNER_TEMP/linux-update/"
-          {
-            echo "- Linux: self-update manifest signed"
-            sed 's/^/    /' "$RUNNER_TEMP/linux-update/Ardia-$VERSION-linux-update.txt"
-          } >> "$GITHUB_STEP_SUMMARY"
-      - if: always()
-        name: Remove the key
-        run: rm -f "$RUNNER_TEMP/linux-update-key.pem"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: linux-update
-          path: |
-            ${{ runner.temp }}/linux-update/Ardia-${{ inputs.version }}-linux-update.txt
-            ${{ runner.temp }}/linux-update/Ardia-${{ inputs.version }}-linux-update.txt.sig
-          if-no-files-found: error
-          retention-days: 14
 
   publish:
-    needs: [preflight, checks, sign, gpui-smoke, linux, linux-sign]
+    needs: [preflight, checks, sign, gpui-smoke]
     if: ${{ !cancelled() && needs.checks.result == 'success' && needs.sign.result == 'success' && needs.gpui-smoke.result == 'success' }}
     runs-on: blacksmith-6vcpu-macos-15
     timeout-minutes: 30
@@ -653,30 +469,6 @@ jobs:
           for file in "dist/$VERSION/Ardia-$VERSION-symbols.tar.xz" "dist/$VERSION/Ardia-$VERSION-uuids.txt"; do
             [ -f "$file" ] && [ -s "$file" ] || { echo "::error::the release artifact has no $(basename "$file"), so v$VERSION would ship without the app's symbols"; exit 1; }
           done
-      - if: needs.linux.result == 'success'
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        with:
-          name: linux
-          path: dist/${{ inputs.version }}/linux
-      - name: Linux assets
-        if: needs.linux.result != 'success'
-        env:
-          LINUX_RESULT: ${{ needs.linux.result }}
-        run: |
-          echo "::warning::the Linux job ended $LINUX_RESULT, so v$VERSION ships without the Linux tarball: build it with scripts/linux/release.sh and upload it by hand once the engine is published"
-          echo "- Linux: skipped (the linux job ended $LINUX_RESULT)" >> "$GITHUB_STEP_SUMMARY"
-      - if: needs.linux.result == 'success' && needs.linux-sign.result == 'success'
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        with:
-          name: linux-update
-          path: dist/${{ inputs.version }}/linux
-      - name: Linux self-update manifest
-        if: needs.linux.result == 'success' && needs.linux-sign.result != 'success'
-        env:
-          SIGN_RESULT: ${{ needs.linux-sign.result }}
-        run: |
-          echo "::warning::the linux-sign job ended $SIGN_RESULT, so v$VERSION ships without Ardia-$VERSION-linux-update.txt and installed Linux apps can't update themselves to it: sign it with scripts/linux/sign-update.mjs and upload the manifest and its .sig by hand"
-          echo "- Linux: no self-update manifest (the linux-sign job ended $SIGN_RESULT)" >> "$GITHUB_STEP_SUMMARY"
       - name: Tag
         if: ${{ !inputs.dry_run }}
         run: |
@@ -700,50 +492,6 @@ jobs:
             .claude/skills/release/scripts/publish.sh "$VERSION"
           fi
 
-  aur:
-    needs: [preflight, linux, publish]
-    continue-on-error: true
-    if: ${{ !cancelled() && needs.linux.result == 'success' && needs.publish.result == 'success' && !contains(inputs.version, '-') }}
-    runs-on: blacksmith-4vcpu-ubuntu-2404
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        with:
-          name: linux
-          path: ${{ runner.temp }}/linux
-      - name: ardia-bin
-        env:
-          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
-          AUR_GIT_NAME: ${{ vars.AUR_GIT_NAME }}
-          AUR_GIT_EMAIL: ${{ vars.AUR_GIT_EMAIL }}
-        run: |
-          set -euo pipefail
-          sha=$(cut -d' ' -f1 "$RUNNER_TEMP/linux/Ardia-$VERSION-linux-x64.tar.xz.sha256")
-          args=("$VERSION" --sha256 "$sha")
-          if [ "$DRY_RUN" = true ]; then
-            args+=(--dry-run)
-          elif [ -z "$AUR_SSH_PRIVATE_KEY" ]; then
-            echo "::warning::no AUR_SSH_PRIVATE_KEY secret, so ardia-bin stays where it is: run scripts/linux/arch/publish-aur.sh $VERSION --sha256 $sha"
-            echo "- AUR: not updated (no AUR_SSH_PRIVATE_KEY secret)" >> "$GITHUB_STEP_SUMMARY"
-            args+=(--dry-run)
-          else
-            export AUR_SSH_KEY_FILE="$RUNNER_TEMP/aur-key"
-            install -m 600 /dev/null "$AUR_SSH_KEY_FILE"
-            printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > "$AUR_SSH_KEY_FILE"
-          fi
-          AUR_OUT="$RUNNER_TEMP/aur" scripts/linux/arch/publish-aur.sh "${args[@]}"
-      - if: always()
-        run: rm -f "$RUNNER_TEMP/aur-key"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: aur
-          path: ${{ runner.temp }}/aur
-          include-hidden-files: true
-          if-no-files-found: error
-          retention-days: 14
 
   iphone:
     needs: [preflight, publish]

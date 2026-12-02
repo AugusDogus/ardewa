@@ -48,6 +48,10 @@ impl<T> Reply<T> {
         )
     }
 
+    pub fn request(&self) -> Option<u64> {
+        self.registration.map(|(_, id)| id)
+    }
+
     fn settled(&mut self) {
         self.state = State::Ready(None);
         self.registration = None;

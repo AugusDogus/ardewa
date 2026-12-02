@@ -8,10 +8,7 @@ import { fileURLToPath } from "node:url";
 const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 
 const GUARDED = [
-  "apps/browser/scripts/consentReach.mjs",
-  "apps/browser/scripts/perf/js-bench.mjs",
-  "apps/browser/scripts/perf/ratchet.mjs",
-  "apps/browser/scripts/perf/seed.mjs",
+  "scripts/benchmarks/desktop/seed.mjs",
   "apps/phone/scripts/android-version.ts",
   "apps/phone/scripts/bundle-export.ts",
   "apps/phone/scripts/bundle-guard.ts",

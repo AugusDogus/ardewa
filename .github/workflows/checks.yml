@@ -8,7 +8,6 @@ on:
       - "crates/**"
       - "apps/site/**"
       - "apps/phone/**"
-      - "apps/ios/**"
       - "apps/cli/**"
       - "apps/docs/**"
       - "packages/**"
@@ -20,6 +19,7 @@ on:
       - "docs/plugins.md"
       - "docs/privacy.md"
       - "docs/engine-build.md"
+      - "docs/perf/vs-browsers.md"
       - "docs/release-notes/**"
       - "infra/site/**"
       - ".claude/**"
@@ -58,7 +58,6 @@ jobs:
       pull-requests: read
     outputs:
       code: ${{ steps.filter.outcome != 'success' || steps.filter.outputs.code == 'true' }}
-      browser: ${{ steps.filter.outcome != 'success' || steps.filter.outputs.browser == 'true' }}
       repo: ${{ steps.filter.outcome != 'success' || steps.filter.outputs.repo == 'true' }}
       phone: ${{ steps.filter.outcome != 'success' || steps.filter.outputs.phone == 'true' }}
     steps:
@@ -98,62 +97,25 @@ jobs:
               - ".nvmrc"
               - "patches/**"
               - ".github/workflows/checks.yml"
-            browser:
-              - "apps/browser/**"
-              - "apps/site/public/switches.json"
+            repo:
               - "packages/**"
-              - "engine/ardiacore/src/**"
-              - "engine/chromium/src/**"
-              - "engine/ardiacore-desktop/src/**"
-              - "engine/ardiacore-linux/src/**"
-              - "engine/ardiacore-linux/content-blocker/**"
-              - "engine/patches/**"
-              - "scripts/lib/**"
-              - "scripts/security/**"
-              - "scripts/windows/**"
-              - "tests/**"
               - "docs/plugin.schema.json"
               - "docs/plugins.md"
               - "docs/privacy.md"
-              - "package.json"
-              - "pnpm-lock.yaml"
-              - "pnpm-workspace.yaml"
-              - "turbo.json"
-              - "tsconfig.base.json"
-              - ".nvmrc"
-              - "patches/**"
-              - ".github/workflows/checks.yml"
-            repo:
-              - "packages/core/src/appUrls.ts"
+              - "docs/perf/vs-browsers.md"
               - "apps/browser/src/**"
               - "crates/**"
               - "scripts/**"
               - "extras/**"
-              - "apps/ios/**"
               - "apps/site/**"
               - "apps/cli/**"
               - "apps/docs/**"
-              - "apps/browser/scripts/consentReach.mjs"
-              - "apps/browser/scripts/perf/**"
               - "apps/phone/scripts/**"
               - "apps/phone/package.json"
               - "apps/browser/official-plugins.json"
               - "apps/browser/official-plugins-history.json"
-              - "packages/sync/ios/Core/LegacyMigration.swift"
-              - "packages/import/ios/Core/ZipArchive.swift"
-              - "packages/ardiacore/ios/page_script.js"
-              - "packages/ardiacore/prebuilt-engines.tsv"
-              - "packages/ardiacore/prebuilt-engines-linux.tsv"
-              - "packages/ardiacore/scripts/**"
-              - "packages/shaders/scripts/meadow.mjs"
-              - "packages/shaders/assets/meadow/**"
-              - "apps/browser/src/conventions-baseline.json"
-              - "apps/browser/scripts/conventions/**"
-              - "packages/ardiacore/src/engine/generated/manifest.json"
               - "apps/browser/assets/offline-game/**"
               - "apps/browser/assets/offline-game-pipeline/**"
-              - "apps/browser/windows/Ardia/EngineApi.h"
-              - "apps/browser/windows/Ardia/Ardia.ico"
               - "engine/**"
               - "docs/release-notes/**"
               - "infra/site/**"
@@ -194,61 +156,12 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Typecheck
         run: pnpm typecheck
-      - name: Tests that need no Mac, the browser's aside
+      - name: Portable workspace tests
         if: ${{ !cancelled() }}
-        run: pnpm run test:portable:packages --filter=!@ardia/browser
+        run: pnpm run test:portable:packages
       - name: The packages' portable tests
         if: ${{ !cancelled() }}
         run: pnpm run test:portable:mac
-      - name: Store simulator, the CI seed set
-        if: ${{ !cancelled() }}
-        run: pnpm --filter @ardia/browser sim
-
-  browser:
-    name: browser tests, share ${{ matrix.shard }} of 6
-    needs: changes
-    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.browser == 'true') }}
-    concurrency:
-      group: checks-browser-${{ matrix.shard }}-${{ github.ref }}
-      cancel-in-progress: true
-    runs-on: blacksmith-4vcpu-ubuntu-2404
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3, 4, 5, 6]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
-        with:
-          node-version: 24
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - name: The TSX this share transpiled last time
-        id: tsx
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: apps/browser/node_modules/.cache/ardia-test-tsx
-          key: ardia-test-tsx-${{ matrix.shard }}-of-6-${{ hashFiles('apps/browser/src/test-loader.mjs', 'pnpm-lock.yaml') }}-${{ github.sha }}
-          restore-keys: ardia-test-tsx-${{ matrix.shard }}-of-6-${{ hashFiles('apps/browser/src/test-loader.mjs', 'pnpm-lock.yaml') }}-
-      - name: The uBlock Origin release ubo.sh pins
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: apps/browser/node_modules/.cache/ublock/*.zip
-          key: ublock-${{ hashFiles('packages/ardiacore/scripts/ubo.sh') }}
-      - name: This share of the browser's tests
-        env:
-          NODE_OPTIONS: --test-shard=${{ matrix.shard }}/6
-        run: pnpm --filter @ardia/browser test
-      - name: Keep the TSX for the next run on main
-        if: ${{ !cancelled() && github.event_name == 'push' && steps.tsx.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: apps/browser/node_modules/.cache/ardia-test-tsx
-          key: ardia-test-tsx-${{ matrix.shard }}-of-6-${{ hashFiles('apps/browser/src/test-loader.mjs', 'pnpm-lock.yaml') }}-${{ github.sha }}
 
   repo:
     name: repository, vouch and stale tests

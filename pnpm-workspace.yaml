@@ -1,12 +1,6 @@
 packages:
-  - apps/*
+  - apps/browser
   - packages/*
-  - "!apps/site"
-  - "!apps/docs"
-  - "!apps/dashboard"
-  - "!apps/videos"
-  - "!apps/phone"
-  - "!apps/bot"
   - "!packages/phone"
 
 nodeLinker: hoisted
