@@ -19,7 +19,10 @@ test("the glass's own tone sets the bar's ink only in the glass design; Classic 
   assert.equal(barIsDark({ design: "original", glassTone: undefined, matchesPage: true, toneBottom: null, themeDark: true, bottomDark: false }), false);
   const brightPageDarkApp = { glassTone: false, toneBottom: "#FFFFFF", themeDark: true, bottomDark: false };
   assert.equal(barIsDark({ design: "redesigned", matchesPage: false, ...brightPageDarkApp }), true, "with Match Bar to Page off, a bright page in dark mode keeps the glass bar dark");
-  assert.equal(barIsDark({ design: "original", matchesPage: false, ...brightPageDarkApp }), false, "Classic still follows the colour under its opaque bar");
+  assert.equal(barIsDark({ design: "original", matchesPage: false, ...brightPageDarkApp }), false, "the original design still follows the colour under its opaque bar");
+  const classicStyle = { design: "redesigned", glassTone: undefined, toneBottom: "#FFFFFF", themeDark: true, bottomDark: false };
+  assert.equal(barIsDark({ ...classicStyle, matchesPage: true }), false, "the redesign's Classic style has no lens, so its opaque bar follows the page colour");
+  assert.equal(barIsDark({ ...classicStyle, matchesPage: false }), true, "and stays with the app once Match Bar to Page is off");
 });
 
 test("an Incognito tab's glass or classic bar on Android is drawn dark natively, so its ink is light whatever the page; iPhone and other designs follow the page", () => {

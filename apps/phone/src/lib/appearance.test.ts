@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { appearanceSummary, appearanceTelemetry, appliedDark, chromeStyle, glassClarityOffer, glassRenderTelemetry, macInterfaceStyleTelemetry, macLookOf, preferredScheme, type MacLook } from "./appearance.ts";
+import { appearanceSummary, appearanceTelemetry, appliedDark, barMatchOffered, chromeStyle, glassClarityOffer, glassRenderTelemetry, macInterfaceStyleTelemetry, macLookOf, preferredScheme, type MacLook } from "./appearance.ts";
 
 const classicDarkMac: MacLook = { interfaceStyle: "classic", appearance: "dark" };
 const glassLightMac: MacLook = { interfaceStyle: "glass", appearance: "light" };
@@ -80,4 +80,10 @@ test("Glass Clarity is offered only where the native glass draws: the style is G
   assert.equal(glassClarityOffer("redesigned", "glass", false, false), "hidden");
   assert.equal(glassClarityOffer("material", "glass", false, true), "hidden");
   assert.equal(glassClarityOffer("original", "glass", false, true), "hidden");
+});
+
+test("Match Bar to Page is offered across the redesign, under Glass and Classic alike, and never in the original design or Material You", () => {
+  assert.equal(barMatchOffered("redesigned"), true);
+  assert.equal(barMatchOffered("original"), false);
+  assert.equal(barMatchOffered("material"), false);
 });
