@@ -481,7 +481,7 @@ mod mac {
                 return window.is_some_and(|window| {
                     let consumed = self.start_probe(app, event, &window);
                     if consumed {
-                        crate::scroll_phase::cancel_for_window(std::ptr::from_ref(&*window).cast());
+                        crate::scroll_phase::cancel_for_window(&window);
                     }
                     consumed
                 });

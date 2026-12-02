@@ -1,6 +1,7 @@
 use gpui::ScrollPhase;
 
 pub const POST_END_COOLDOWN_SECS: f64 = 0.2;
+pub const MOMENTUM_COOLDOWN_SECS: f64 = 1.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScrollEventKind {
@@ -54,7 +55,7 @@ pub fn classify_phases(phase: ScrollPhase, momentum: ScrollPhase) -> ScrollEvent
 }
 
 fn matches_window(window: u64, event_window: Option<u64>) -> bool {
-    event_window.is_none_or(|win| win == window)
+    event_window == Some(window)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -119,7 +120,7 @@ impl ScrollPhaseGuard {
                 }
                 if self
                     .cooldown
-                    .is_some_and(|cd| !matches_window(cd.target.window, event_window))
+                    .is_some_and(|cd| event_window.is_some_and(|win| win != cd.target.window))
                     && let Some(cd) = self.cooldown.take()
                 {
                     return PhaseAction::CancelBeforeForward(cd.target);
@@ -223,7 +224,7 @@ impl ScrollPhaseGuard {
                 } else if let Some(cd) = &mut self.cooldown
                     && matches_window(cd.target.window, event_window)
                 {
-                    cd.until = now + POST_END_COOLDOWN_SECS;
+                    cd.until = now + MOMENTUM_COOLDOWN_SECS;
                 }
                 PhaseAction::Pass
             }
@@ -244,7 +245,7 @@ impl ScrollPhaseGuard {
         self.prune_cooldown(now);
         if self
             .latched
-            .is_some_and(|latched| !matches_window(latched.window, event_window))
+            .is_some_and(|latched| event_window.is_some_and(|win| win != latched.window))
         {
             self.latched = None;
         }
@@ -340,6 +341,7 @@ mod mac {
 
     const CG_SCROLL_PHASE_CANCELLED: i64 = 8;
     const CG_MOMENTUM_PHASE_NONE: i64 = 0;
+    const CG_MOMENTUM_PHASE_BEGAN: i64 = 1;
     const CG_EVENT_WINDOW_NUMBER_FIELD: u32 = 51;
 
     struct TrackedView {
@@ -354,6 +356,7 @@ mod mac {
         active: Option<Rc<TrackedView>>,
         latched: Option<Rc<TrackedView>>,
         cooldown: Option<Rc<TrackedView>>,
+        monitor: Option<Retained<AnyObject>>,
         sending_cancel: Cell<bool>,
     }
 
@@ -437,11 +440,12 @@ mod mac {
         unsafe { msg_send![class!(NSThread), isMainThread] }
     }
 
-    pub(super) fn build_cancel_scroll_cgevent(
+    fn build_scroll_cgevent(
         window_number: isize,
         screen_point: NSPoint,
         window_top_left: CGPoint,
         primary_screen_height: Option<f64>,
+        momentum_phase: i64,
     ) -> Option<Retained<NSEvent>> {
         let cg = CGEvent::new_scroll_wheel_event2(None, CGScrollEventUnit::Pixel, 2, 0, 0, 0)?;
         let flipped_y = primary_screen_height
@@ -457,7 +461,7 @@ mod mac {
         CGEvent::set_integer_value_field(
             Some(&cg),
             CGEventField::ScrollWheelEventMomentumPhase,
-            CG_MOMENTUM_PHASE_NONE,
+            momentum_phase,
         );
         CGEvent::set_integer_value_field(
             Some(&cg),
@@ -485,7 +489,22 @@ mod mac {
             window_number as i64,
         );
         set_window_location(&cg, window_top_left);
-        let event = NSEvent::eventWithCGEvent(&cg)?;
+        NSEvent::eventWithCGEvent(&cg)
+    }
+
+    pub(super) fn build_cancel_scroll_cgevent(
+        window_number: isize,
+        screen_point: NSPoint,
+        window_top_left: CGPoint,
+        primary_screen_height: Option<f64>,
+    ) -> Option<Retained<NSEvent>> {
+        let event = build_scroll_cgevent(
+            window_number,
+            screen_point,
+            window_top_left,
+            primary_screen_height,
+            CG_MOMENTUM_PHASE_NONE,
+        )?;
         if event.phase() != NSEventPhase::Cancelled
             || event.momentumPhase() != NSEventPhase::empty()
         {
@@ -494,10 +513,30 @@ mod mac {
         Some(event)
     }
 
-    pub(super) fn build_cancel_scroll_event(
+    pub(super) fn build_teardown_scroll_cgevent(
+        window_number: isize,
+        screen_point: NSPoint,
+        window_top_left: CGPoint,
+        primary_screen_height: Option<f64>,
+    ) -> Option<Retained<NSEvent>> {
+        let event = build_scroll_cgevent(
+            window_number,
+            screen_point,
+            window_top_left,
+            primary_screen_height,
+            CG_MOMENTUM_PHASE_BEGAN,
+        )?;
+        if event.phase() != NSEventPhase::Cancelled || event.momentumPhase() != NSEventPhase::Began
+        {
+            return None;
+        }
+        Some(event)
+    }
+
+    fn window_event_geometry(
         window: &AnyObject,
         location_in_window: NSPoint,
-    ) -> Option<Retained<NSEvent>> {
+    ) -> (isize, NSPoint, CGPoint, Option<f64>) {
         let window_number: isize = unsafe { msg_send![window, windowNumber] };
         let screen_point: NSPoint =
             unsafe { msg_send![window, convertPointToScreen: location_in_window] };
@@ -506,7 +545,7 @@ mod mac {
             location_in_window.x,
             (frame.size.height - location_in_window.y).max(0.0),
         );
-        build_cancel_scroll_cgevent(
+        (
             window_number,
             screen_point,
             window_top_left,
@@ -526,10 +565,23 @@ mod mac {
             ardia_telemetry::counts::count("scroll_phase_cancel_failures");
             return;
         };
-        let Some(cancel_event) = build_cancel_scroll_event(&window, tracked.location.get()) else {
+        let (window_number, screen_point, window_top_left, screen_height) =
+            window_event_geometry(&window, tracked.location.get());
+        let Some(cancel_event) = build_cancel_scroll_cgevent(
+            window_number,
+            screen_point,
+            window_top_left,
+            screen_height,
+        ) else {
             ardia_telemetry::counts::count("scroll_phase_cancel_failures");
             return;
         };
+        let teardown_event = build_teardown_scroll_cgevent(
+            window_number,
+            screen_point,
+            window_top_left,
+            screen_height,
+        );
         let already_sending = STATE.with(|state| state.borrow().sending_cancel.replace(true));
         if already_sending {
             return;
@@ -540,7 +592,8 @@ mod mac {
             let short_circuit = sel!(shortCircuitScrollWheelEvent:);
             let responds: Bool = msg_send![&*view, respondsToSelector: short_circuit];
             if responds.as_bool() {
-                let _: () = msg_send![&*view, shortCircuitScrollWheelEvent: &*cancel_event];
+                let target_event = teardown_event.as_deref().unwrap_or(&cancel_event);
+                let _: () = msg_send![&*view, shortCircuitScrollWheelEvent: target_event];
             }
         }
         ardia_telemetry::counts::count("scroll_phase_cancellations");
@@ -718,11 +771,8 @@ mod mac {
         }
     }
 
-    pub(super) fn cancel_for_window(window: *const c_void) {
-        if window.is_null() {
-            return;
-        }
-        cancel_window_id(window as usize as u64, false);
+    pub(super) fn cancel_for_window(window: &AnyObject) {
+        cancel_window_id(std::ptr::from_ref(window) as usize as u64, false);
     }
 
     pub(super) fn cancel_for_event_window(event: &NSEvent) {
@@ -732,10 +782,7 @@ mod mac {
         }
     }
 
-    pub(super) fn cancel_for_ancestor_view(ancestor: *const c_void) {
-        if ancestor.is_null() || !is_main_thread() {
-            return;
-        }
+    fn cancel_for_ancestor_view_object(ancestor_obj: *const AnyObject) {
         let sending = STATE.with(|state| state.borrow().sending_cancel.get());
         if sending {
             return;
@@ -749,11 +796,6 @@ mod mac {
             ]
         });
         if snapshots.iter().all(Option::is_none) {
-            return;
-        }
-        let ancestor_obj = ancestor.cast::<AnyObject>();
-        let is_view: Bool = unsafe { msg_send![ancestor_obj, isKindOfClass: class!(NSView)] };
-        if !is_view.as_bool() {
             return;
         }
         let mut matched_views = [None; 3];
@@ -797,8 +839,27 @@ mod mac {
         }
     }
 
+    pub(super) fn cancel_for_ancestor_view(ancestor: &NSView) {
+        if !is_main_thread() {
+            return;
+        }
+        cancel_for_ancestor_view_object(std::ptr::from_ref(ancestor).cast());
+    }
+
+    pub(super) unsafe fn cancel_for_ancestor_view_ptr(ancestor: *const c_void) {
+        if ancestor.is_null() || !is_main_thread() {
+            return;
+        }
+        let ancestor_obj = ancestor.cast::<AnyObject>();
+        let is_view: Bool = unsafe { msg_send![ancestor_obj, isKindOfClass: class!(NSView)] };
+        if !is_view.as_bool() {
+            return;
+        }
+        cancel_for_ancestor_view_object(ancestor_obj);
+    }
+
     fn on_native_view_hiding(view: &NSView) {
-        cancel_for_ancestor_view(std::ptr::from_ref(view).cast());
+        cancel_for_ancestor_view(view);
     }
 
     fn observe_notification(name: &str, block: RcBlock<dyn Fn(*mut AnyObject)>) {
@@ -835,7 +896,9 @@ mod mac {
         let monitor: Option<Retained<AnyObject>> = unsafe {
             msg_send![class!(NSEvent), addLocalMonitorForEventsMatchingMask: mask, handler: &*handler]
         };
-        std::mem::forget(monitor);
+        STATE.with(|state| {
+            state.borrow_mut().monitor = monitor;
+        });
 
         for name in [
             "NSApplicationDidResignActiveNotification",
@@ -855,7 +918,9 @@ mod mac {
                         return;
                     }
                     let window: *mut AnyObject = unsafe { msg_send![note, object] };
-                    cancel_for_window(window.cast());
+                    if !window.is_null() {
+                        cancel_window_id(window as usize as u64, false);
+                    }
                 }),
             );
         }
@@ -873,7 +938,7 @@ pub fn cancel_active() {
 }
 
 #[cfg(target_os = "macos")]
-pub fn cancel_for_window(window: *const std::ffi::c_void) {
+pub fn cancel_for_window(window: &objc2::runtime::AnyObject) {
     mac::cancel_for_window(window);
 }
 
@@ -883,8 +948,13 @@ pub fn cancel_for_event_window(event: &objc2_app_kit::NSEvent) {
 }
 
 #[cfg(target_os = "macos")]
-pub fn cancel_for_ancestor_view(ancestor: *const std::ffi::c_void) {
+pub fn cancel_for_ancestor_view(ancestor: &objc2_app_kit::NSView) {
     mac::cancel_for_ancestor_view(ancestor);
+}
+
+#[cfg(target_os = "macos")]
+pub unsafe fn cancel_for_ancestor_view_ptr(ancestor: *const std::ffi::c_void) {
+    unsafe { mac::cancel_for_ancestor_view_ptr(ancestor) };
 }
 
 #[cfg(test)]
@@ -1401,5 +1471,101 @@ mod tests {
         assert_eq!(event.scrollingDeltaX(), 0.0);
         assert_eq!(event.scrollingDeltaY(), 0.0);
         assert_eq!(event.windowNumber(), 42);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn teardown_event_carries_cancelled_phase_and_momentum_began() {
+        use objc2_app_kit::{NSEventPhase, NSEventType};
+        use objc2_core_foundation::CGPoint;
+        use objc2_foundation::NSPoint;
+
+        let event = mac::build_teardown_scroll_cgevent(
+            42,
+            NSPoint::new(300.0, 400.0),
+            CGPoint::new(120.0, 240.0),
+            Some(900.0),
+        )
+        .expect("teardown scroll NSEvent");
+        assert_eq!(event.r#type(), NSEventType::ScrollWheel);
+        assert_eq!(event.phase(), NSEventPhase::Cancelled);
+        assert_eq!(event.momentumPhase(), NSEventPhase::Began);
+        assert!(event.hasPreciseScrollingDeltas());
+        assert_eq!(event.scrollingDeltaX(), 0.0);
+        assert_eq!(event.scrollingDeltaY(), 0.0);
+        assert_eq!(event.windowNumber(), 42);
+    }
+
+    #[test]
+    fn windowless_terminal_or_momentum_event_does_not_clear_active_window() {
+        let mut guard = ScrollPhaseGuard::default();
+        assert_eq!(
+            guard.on_scroll(
+                ScrollEventKind::Began,
+                Some(PAGE_B),
+                Some(PAGE_B.window),
+                1.0,
+            ),
+            PhaseAction::Pass
+        );
+        assert_eq!(
+            guard.on_scroll(ScrollEventKind::Cancelled, None, None, 1.02),
+            PhaseAction::Pass
+        );
+        assert_eq!(guard.active(), Some(PAGE_B));
+        assert_eq!(
+            guard.on_scroll(ScrollEventKind::Ended, None, None, 1.03),
+            PhaseAction::Pass
+        );
+        assert_eq!(guard.active(), Some(PAGE_B));
+        assert_eq!(
+            guard.on_scroll(ScrollEventKind::Momentum { ended: true }, None, None, 1.04,),
+            PhaseAction::Pass
+        );
+        assert_eq!(guard.active(), Some(PAGE_B));
+        assert_eq!(
+            guard.on_scroll(ScrollEventKind::Discrete, None, Some(PAGE_B.window), 1.05),
+            PhaseAction::CancelBeforeForward(PAGE_B)
+        );
+    }
+
+    #[test]
+    fn momentum_update_gap_beyond_post_end_window_retains_cancel_target() {
+        let mut guard = ScrollPhaseGuard::default();
+        assert_eq!(
+            guard.on_scroll(
+                ScrollEventKind::Began,
+                Some(PAGE_A),
+                Some(PAGE_A.window),
+                1.0,
+            ),
+            PhaseAction::Pass
+        );
+        assert_eq!(
+            guard.on_scroll(ScrollEventKind::Ended, None, Some(PAGE_A.window), 1.05),
+            PhaseAction::Pass
+        );
+        assert_eq!(
+            guard.on_scroll(
+                ScrollEventKind::Momentum { ended: false },
+                None,
+                Some(PAGE_A.window),
+                1.10,
+            ),
+            PhaseAction::Pass
+        );
+        assert_eq!(
+            guard.on_scroll(
+                ScrollEventKind::Momentum { ended: false },
+                None,
+                Some(PAGE_A.window),
+                1.35,
+            ),
+            PhaseAction::Pass
+        );
+        assert_eq!(
+            guard.on_scroll(ScrollEventKind::Discrete, None, Some(PAGE_A.window), 1.36),
+            PhaseAction::CancelBeforeForward(PAGE_A)
+        );
     }
 }

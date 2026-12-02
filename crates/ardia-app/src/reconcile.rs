@@ -1850,7 +1850,9 @@ impl AppCoordinator {
                 .get(&engine_tab)
                 .map(|view| view.handle().0.cast_const());
             if let Some(handle) = handle {
-                crate::scroll_phase::cancel_for_ancestor_view(handle);
+                unsafe {
+                    crate::scroll_phase::cancel_for_ancestor_view_ptr(handle);
+                }
             }
         }
         #[cfg(not(target_os = "macos"))]

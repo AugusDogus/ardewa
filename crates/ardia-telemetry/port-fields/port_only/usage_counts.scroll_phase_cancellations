@@ -1,1 +1,1 @@
-Times Ardia ended an open macOS trackpad scroll gesture cleanly before a mouse wheel, click, window switch or tab change reached Chromium
+Times Ardia dispatched a synthetic macOS scroll-end event to Chromium before a mouse wheel, click, replacement scroll, window switch or view hide

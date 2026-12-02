@@ -319,7 +319,7 @@
     "How many times Ardia started saving your data as it quit or as your Mac logged out, and how many times that finished in time, each counted for quitting and for logging out (best effort: when quitting runs out of time, Ardia ends before it can save the second count), and how many times one of those saves finished but failed",
     "How many links another launch of Ardia left for this one to open because this one was still starting, opened once it was ready, summed up once an hour. Never the links",
     "How many times a space's browser-engine profile had to be reloaded after its cached profile handle went stale, summed up once an hour. Never which space",
-    "How many times on macOS Ardia ended an unfinished trackpad scroll cleanly before a mouse wheel, click, window switch or tab change reached a page, and how many times it couldn't send that event, summed up once an hour. Never which page"
+    "How many times on macOS Ardia sent a scroll-end event to a page before a mouse wheel, click, replacement scroll, window switch or tab change, and how many times it couldn't build or send that event, summed up once an hour. Never which page"
    ]
   },
   {
