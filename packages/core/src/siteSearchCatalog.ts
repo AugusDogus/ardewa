@@ -94,7 +94,6 @@ const ROWS: readonly Row[] = [
   ["alternativeto.net", "AlternativeTo", "https://alternativeto.net/browse/search/?q=%s"],
   ["producthunt.com", "Product Hunt", "https://www.producthunt.com/search?q=%s"],
   ["lobste.rs", "Lobsters", "https://lobste.rs/search?q=%s"],
-  ["crt.sh", "crt.sh", "https://crt.sh/?q=%s"],
   ["builtwith.com", "BuiltWith", "https://builtwith.com/%s"],
   ["ipinfo.io", "IPinfo", "https://ipinfo.io/%s"],
   ["ssllabs.com", "SSL Labs", "https://www.ssllabs.com/ssltest/analyze.html?d=%s"],

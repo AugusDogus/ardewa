@@ -143,7 +143,7 @@ test("every built-in site search is https with one %s, and no host or keyword is
       keywords.add(site.keyword);
     }
   }
-  assert.ok(POPULAR_SITE_SEARCHES.length >= 250);
+  assert.ok(POPULAR_SITE_SEARCHES.length >= 250, `${POPULAR_SITE_SEARCHES.length} sites`);
 });
 
 test("a site's keyword never takes over a built-in engine's name", () => {
