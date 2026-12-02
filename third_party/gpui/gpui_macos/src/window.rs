@@ -1917,6 +1917,9 @@ impl Drop for MacWindow {
             }
             let foreground_executor = this.foreground_executor.clone();
             drop(this);
+            for view in &native_views {
+                native_views::note_native_view_hiding(view);
+            }
             if !host_closed {
                 detached.restore_chrome();
             }
@@ -1937,6 +1940,11 @@ impl Drop for MacWindow {
                 .detach();
             return;
         }
+        let foreground_executor = this.foreground_executor.clone();
+        drop(this);
+        for view in &native_views {
+            native_views::note_native_view_hiding(view);
+        }
         drop((
             glass,
             effects,
@@ -1945,7 +1953,7 @@ impl Drop for MacWindow {
             native_views,
             blurred_view,
         ));
-        this.foreground_executor
+        foreground_executor
             .spawn(async move {
                 unsafe {
                     if let Some(parent) = sheet_parent {

@@ -120,9 +120,9 @@ const REVIEWED: &[(&str, &str)] = &[
     ("screen_lock.rs observe block", "per-event"),
     ("scripting.rs ticks thread", "no-telemetry"),
     ("scripting/mac.rs install executor", "token-captured"),
-    ("scroll_phase.rs install block", "no-telemetry"),
-    ("scroll_phase.rs install block", "no-telemetry"),
-    ("scroll_phase.rs install block", "no-telemetry"),
+    ("scroll_phase.rs install block", "per-event"),
+    ("scroll_phase.rs install block", "per-event"),
+    ("scroll_phase.rs install block", "per-event"),
     ("scroll_zoom.rs install block", "per-event"),
     (
         "settings_services.rs choose_unpacked_extension thread",

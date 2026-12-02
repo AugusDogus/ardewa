@@ -478,7 +478,13 @@ mod mac {
             let window: Option<Retained<AnyObject>> = unsafe { msg_send![event, window] };
             if kind == NSEventType::LeftMouseDown {
                 self.sequence.set(self.sequence.get().wrapping_add(1));
-                return window.is_some_and(|window| self.start_probe(app, event, &window));
+                return window.is_some_and(|window| {
+                    let consumed = self.start_probe(app, event, &window);
+                    if consumed {
+                        crate::scroll_phase::cancel_for_window(std::ptr::from_ref(&*window).cast());
+                    }
+                    consumed
+                });
             }
             let dragged = kind == NSEventType::LeftMouseDragged;
             let our_window = |owner: &ObjcWeak<AnyObject>| {

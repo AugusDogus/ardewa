@@ -752,7 +752,7 @@ pub fn install(coordinator_ref: Weak<AppCoordinator>) {
                     None
                 };
                 if scrolled(command, trackpad, phase, momentum, delta, pointer) {
-                    crate::scroll_phase::cancel_active();
+                    crate::scroll_phase::cancel_for_event_window(shown);
                     std::ptr::null_mut()
                 } else {
                     event.as_ptr()
