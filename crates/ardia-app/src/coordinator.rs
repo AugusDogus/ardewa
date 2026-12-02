@@ -808,6 +808,7 @@ impl AppCoordinator {
         crate::webkit::content_rules::start(self.config.data_dir.as_deref(), None);
         self.install_webkit_services();
         crate::mouse_shortcuts::install(self.weak());
+        crate::scroll_phase::install();
         crate::scroll_zoom::install(self.weak());
         crate::page_window_drag::install(self.weak());
         crate::peek_links::watch_mouse();

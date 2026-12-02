@@ -786,6 +786,9 @@ impl AppCoordinator {
         if let Some(engine_tab) = active {
             let current = self.bridge.lock().engine_active.get(&window.id).copied();
             if current != Some(engine_tab) {
+                if current.is_some() {
+                    crate::scroll_phase::cancel_active();
+                }
                 let now = std::time::Instant::now();
                 self.bridge
                     .lock()

@@ -154,6 +154,7 @@ pub mod screen_lock;
 pub mod screen_share;
 pub mod scripting;
 pub mod scroll_bars;
+pub mod scroll_phase;
 pub mod scroll_zoom;
 pub mod secrets;
 pub mod selection_search;
