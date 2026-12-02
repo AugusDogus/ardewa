@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -6,7 +6,7 @@ use std::time::Duration;
 use futures_lite::StreamExt;
 use oo7::zbus;
 use oo7::zbus::zvariant::Value;
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 
 use super::{
     IconPosted, NotificationResponse, Notifier, PostDone, PostReport, Responder, RichNotification,
@@ -133,7 +133,7 @@ impl Tracked {
         Added { evicted, answered }
     }
 
-    pub fn take_ids(&mut self, ids: &[String]) -> Vec<u32> {
+    pub fn take_ids(&mut self, ids: &HashSet<String>) -> Vec<u32> {
         let (gone, kept): (Vec<_>, Vec<_>) =
             self.shown.drain(..).partition(|s| ids.contains(&s.id));
         self.shown = kept.into();
@@ -213,11 +213,11 @@ impl Shared {
 
 enum Job {
     Show(RichNotification, Option<PostDone>),
-    Remove(Vec<String>),
+    Remove(HashSet<String>),
 }
 
 impl Job {
-    fn fail(self) {
+    fn rejected(self) {
         if let Self::Show(_, Some(done)) = self {
             done(PostReport {
                 failed: true,
@@ -227,9 +227,104 @@ impl Job {
     }
 }
 
+#[derive(Default)]
+struct Pending {
+    posts: VecDeque<crate::counted::Counted<Job>>,
+    removals: Option<crate::counted::Counted<Job>>,
+    posting: Option<String>,
+    closed: bool,
+}
+
+#[derive(Default)]
+struct JobQueue {
+    pending: Mutex<Pending>,
+    ready: Condvar,
+}
+
+impl JobQueue {
+    fn push(&self, post: Job) {
+        let mut pending = self.pending.lock();
+        if pending.posts.len() == MAX_PENDING {
+            drop(pending);
+            post.rejected();
+        } else {
+            pending.posts.push_back(crate::counted::Counted::new(post));
+            self.ready.notify_one();
+        }
+    }
+
+    fn remove(&self, tracked: &Mutex<Tracked>, ids: &[String]) {
+        let mut pending = self.pending.lock();
+        let (cancelled, remaining): (VecDeque<_>, VecDeque<_>) = pending
+            .posts
+            .drain(..)
+            .partition(|job| matches!(job.get(), Job::Show(note, _) if ids.contains(&note.id)));
+        pending.posts = remaining;
+        let posting = pending.posting.as_deref();
+        let tracked = tracked.lock();
+        let relevant: HashSet<_> = ids
+            .iter()
+            .filter(|id| posting == Some(id.as_str()) || tracked.server_of(id).is_some())
+            .cloned()
+            .collect();
+        drop(tracked);
+        if !relevant.is_empty() {
+            if let Some(removals) = pending.removals.as_mut()
+                && let Job::Remove(ids) = removals.get_mut()
+            {
+                ids.extend(relevant);
+            } else {
+                pending.removals = Some(crate::counted::Counted::new(Job::Remove(relevant)));
+            }
+            self.ready.notify_one();
+        }
+        drop(pending);
+        for job in cancelled {
+            job.run(|job| {
+                if let Job::Show(_, Some(done)) = job {
+                    done(PostReport::default());
+                }
+            });
+        }
+    }
+
+    fn next(&self) -> Option<crate::counted::Counted<Job>> {
+        let mut pending = self.pending.lock();
+        pending.posting = None;
+        loop {
+            if let Some(removals) = pending.removals.take() {
+                return Some(removals);
+            }
+            if let Some(post) = pending.posts.pop_front() {
+                if let Job::Show(note, _) = post.get() {
+                    pending.posting = Some(note.id.clone());
+                }
+                return Some(post);
+            }
+            if pending.closed {
+                return None;
+            }
+            self.ready.wait(&mut pending);
+        }
+    }
+
+    fn close(&self) {
+        self.pending.lock().closed = true;
+        self.ready.notify_one();
+    }
+}
+
 pub struct DesktopNotifications {
     shared: Arc<Shared>,
-    jobs: Mutex<Option<mpsc::SyncSender<crate::counted::Counted<Job>>>>,
+    jobs: Mutex<Option<Arc<JobQueue>>>,
+}
+
+impl Drop for DesktopNotifications {
+    fn drop(&mut self) {
+        if let Some(jobs) = self.jobs.get_mut() {
+            jobs.close();
+        }
+    }
 }
 
 impl Default for DesktopNotifications {
@@ -469,7 +564,7 @@ fn show(
     })
 }
 
-fn remove(shared: &Arc<Shared>, connection: &zbus::Connection, ids: &[String]) {
+fn remove(shared: &Arc<Shared>, connection: &zbus::Connection, ids: &HashSet<String>) {
     let service = match current_service(shared, connection, false) {
         Ok(service) => service,
         Err(problem) => {
@@ -488,9 +583,9 @@ fn remove(shared: &Arc<Shared>, connection: &zbus::Connection, ids: &[String]) {
     }
 }
 
-fn work(shared: Arc<Shared>, jobs: mpsc::Receiver<crate::counted::Counted<Job>>) {
+fn work(shared: Arc<Shared>, jobs: Arc<JobQueue>) {
     let mut connection: Option<zbus::Connection> = None;
-    for job in jobs {
+    while let Some(job) = jobs.next() {
         job.run(|job| {
             if connection.as_ref().is_some_and(zbus::Connection::is_closed) {
                 connection = None;
@@ -550,36 +645,30 @@ impl DesktopNotifications {
     }
 
     fn send(&self, job: Job) {
-        let mut jobs = self.jobs.lock();
-        if jobs.is_none() {
-            let (sender, receiver) = mpsc::sync_channel(MAX_PENDING);
-            let shared = self.shared.clone();
-            let started = crate::counted::thread_under(
-                "ardia-notifications-worker",
-                crate::counted::token(),
-                move || work(shared, receiver),
-            );
-            if let Err(problem) = started {
-                log::warn!("[notifications] notifications can't be shown: {problem}");
-                drop(jobs);
-                job.fail();
-                return;
-            }
-            *jobs = Some(sender);
-        }
-        if let Some(sender) = jobs.as_ref()
-            && let Err(problem) = sender.try_send(crate::counted::Counted::new(job))
-        {
-            let rejected = match problem {
-                mpsc::TrySendError::Full(rejected) => rejected,
-                mpsc::TrySendError::Disconnected(rejected) => {
-                    *jobs = None;
-                    rejected
+        let queue = {
+            let mut jobs = self.jobs.lock();
+            if let Some(queue) = jobs.as_ref() {
+                queue.clone()
+            } else {
+                let queue = Arc::new(JobQueue::default());
+                let worker_queue = queue.clone();
+                let shared = self.shared.clone();
+                let started = crate::counted::thread_under(
+                    "ardia-notifications-worker",
+                    crate::counted::token(),
+                    move || work(shared, worker_queue),
+                );
+                if let Err(problem) = started {
+                    log::warn!("[notifications] notifications can't be shown: {problem}");
+                    drop(jobs);
+                    job.rejected();
+                    return;
                 }
-            };
-            drop(jobs);
-            rejected.into_inner().fail();
-        }
+                *jobs = Some(queue.clone());
+                queue
+            }
+        };
+        queue.push(job);
     }
 }
 
@@ -602,7 +691,10 @@ impl Notifier for DesktopNotifications {
     }
 
     fn remove(&self, ids: &[String]) {
-        self.send(Job::Remove(ids.to_vec()));
+        let queue = self.jobs.lock().clone();
+        if let Some(queue) = queue {
+            queue.remove(&self.shared.tracked, ids);
+        }
     }
 
     fn app_active(&self) -> bool {
@@ -663,7 +755,10 @@ mod tests {
         assert_eq!(tracked.response(6, Signal::Closed(CLOSED_BY_USER)), None);
         let closed = tracked.response(7, Signal::Closed(CLOSED_BY_USER)).unwrap();
         assert_eq!(closed.action, "close");
-        assert_eq!(tracked.take_ids(&["n8".into(), "missing".into()]), vec![9]);
+        assert_eq!(
+            tracked.take_ids(&HashSet::from(["n8".into(), "missing".into()])),
+            vec![9]
+        );
         assert_eq!(tracked.server_of("n8"), None);
     }
 
@@ -926,10 +1021,12 @@ mod tests {
 
     #[test]
     fn a_full_queue_fails_a_post_and_accepts_another_when_drained() {
+        let queue = Arc::new(JobQueue::default());
         let notifier = DesktopNotifications::default();
-        let (jobs, pending) = mpsc::sync_channel(1);
-        *notifier.jobs.lock() = Some(jobs);
-        notifier.post_rich(&note("queued"));
+        *notifier.jobs.lock() = Some(queue.clone());
+        for id in 0..MAX_PENDING {
+            notifier.post_rich(&note(&id.to_string()));
+        }
 
         let (posted, posts) = mpsc::channel();
         notifier.post_rich_reporting(
@@ -938,13 +1035,54 @@ mod tests {
         );
         assert!(posts.try_recv().unwrap().failed);
         assert!(matches!(
-            pending.try_recv().unwrap().into_inner(),
-            Job::Show(note, _) if note.id == "queued"
+            queue.next().unwrap().into_inner(),
+            Job::Show(note, _) if note.id == "0"
         ));
         notifier.post_rich(&note("accepted"));
         assert!(matches!(
-            pending.try_recv().unwrap().into_inner(),
+            queue.pending.lock().posts.back().unwrap().get(),
             Job::Show(note, _) if note.id == "accepted"
+        ));
+    }
+
+    #[test]
+    fn closing_notices_takes_priority_over_a_full_post_queue() {
+        let queue = Arc::new(JobQueue::default());
+        let notifier = DesktopNotifications::default();
+        *notifier.jobs.lock() = Some(queue.clone());
+        notifier
+            .shared
+            .tracked
+            .lock()
+            .add("shown", 41, true, Vec::new());
+        notifier.post_rich(&note("posting"));
+        assert!(matches!(
+            queue.next().unwrap().into_inner(),
+            Job::Show(note, _) if note.id == "posting"
+        ));
+        for id in 0..MAX_PENDING {
+            notifier.post_rich(&note(&id.to_string()));
+        }
+
+        notifier.remove(&[
+            "shown".into(),
+            "posting".into(),
+            "0".into(),
+            "missing".into(),
+        ]);
+        notifier.post_rich(&note("shown"));
+
+        assert!(matches!(
+            queue.next().unwrap().into_inner(),
+            Job::Remove(ids) if ids == HashSet::from(["shown".into(), "posting".into()])
+        ));
+        assert!(matches!(
+            queue.next().unwrap().into_inner(),
+            Job::Show(note, _) if note.id == "1"
+        ));
+        assert!(matches!(
+            queue.pending.lock().posts.back().unwrap().get(),
+            Job::Show(note, _) if note.id == "shown"
         ));
     }
 
