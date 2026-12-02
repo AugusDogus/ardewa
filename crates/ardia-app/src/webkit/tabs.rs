@@ -95,6 +95,13 @@ struct SiteMove {
 
 type RoutedHere = Rc<dyn Fn(&AppCoordinator, &str) -> bool>;
 
+#[derive(Clone)]
+struct OpenerRecheck {
+    mv: SiteMove,
+    from: PageEngine,
+    visit: u64,
+}
+
 fn routed_to(state: &BrowserState, tab: &TabId, engine: PageEngine, url: &str) -> bool {
     let Some(listed) = state.tab(tab.as_str()) else {
         return false;
@@ -139,6 +146,7 @@ pub struct WebKitBook {
     pub mode_pending: Option<EngineMode>,
     last_moved: HashMap<TabId, Instant>,
     pending_moves: HashMap<TabId, SiteMove>,
+    opener_rechecks: HashMap<TabId, OpenerRecheck>,
     moving: HashSet<TabId>,
     cooling: HashSet<TabId>,
     kept_for_cli: HashSet<TabId>,
@@ -418,6 +426,7 @@ impl AppCoordinator {
             book.documents.retain(|tab, _| open(tab));
             book.cooling.retain(open);
             book.pending_moves.retain(|tab, _| open(tab));
+            book.opener_rechecks.retain(|tab, _| open(tab));
             book.last_moved.retain(|tab, _| open(tab));
         }
         self.end_closed_private_sessions(state);
@@ -1042,13 +1051,9 @@ impl AppCoordinator {
         let consent = ardia_telemetry::counts::consent_in_scope();
         self.drop_moves_left_behind(tab, url);
         if site_of(url) != site_of(previous) {
-            *self
-                .bridge
-                .lock()
-                .webkit
-                .visits
-                .entry(tab.clone())
-                .or_default() += 1;
+            let mut bridge = self.bridge.lock();
+            *bridge.webkit.visits.entry(tab.clone()).or_default() += 1;
+            bridge.webkit.opener_rechecks.remove(tab);
         }
         let site_move = |to: PageEngine| SiteMove {
             to,
@@ -1093,7 +1098,7 @@ impl AppCoordinator {
             return;
         }
         if self.opened_by_page(tab) {
-            return self.move_opened_tab(tab, site_move(chosen), engine);
+            return self.move_opened_tab(tab, site_move(chosen), engine, false);
         }
         self.start_site_move(tab, site_move(chosen));
     }
@@ -1142,13 +1147,37 @@ impl AppCoordinator {
         if tab_engine(&self.store().snapshot(), tab.as_str()) != from {
             return;
         }
-        *self
-            .bridge
-            .lock()
-            .webkit
-            .documents
-            .entry(tab.clone())
-            .or_default() += 1;
+        let recheck = {
+            let mut bridge = self.bridge.lock();
+            *bridge.webkit.documents.entry(tab.clone()).or_default() += 1;
+            bridge.webkit.opener_rechecks.remove(tab)
+        };
+        if let Some(recheck) = recheck {
+            let tab = tab.clone();
+            let me = self.weak();
+            self.post(move |c| {
+                if me.upgrade().is_some() {
+                    c.recheck_opener(&tab, recheck);
+                }
+            });
+        }
+    }
+
+    fn recheck_opener(&self, tab: &TabId, recheck: OpenerRecheck) {
+        let state = self.store().snapshot();
+        let Some(listed) = state.tab(tab.as_str()) else {
+            return;
+        };
+        let here = engines::current_url(listed);
+        if self.visit_of(tab) != recheck.visit
+            || tab_engine(&state, tab.as_str()) != recheck.from
+            || site_of(here) != site_of(&recheck.mv.url)
+            || !routed_to(&state, tab, recheck.mv.to, here)
+            || !self.opened_by_page(tab)
+        {
+            return;
+        }
+        self.move_opened_tab(tab, recheck.mv, recheck.from, true);
     }
 
     fn document_of(&self, tab: &TabId) -> u64 {
@@ -1182,15 +1211,16 @@ impl AppCoordinator {
         }
     }
 
-    fn move_opened_tab(&self, tab: &TabId, mv: SiteMove, from: PageEngine) {
+    fn move_opened_tab(&self, tab: &TabId, mv: SiteMove, from: PageEngine, recheck: bool) {
         let holds = self.mode_still_holds();
         let visit = self.visit_of(tab);
+        let document = self.document_of(tab);
         let state = self.store().snapshot();
         let seq = state
             .tab(tab.as_str())
             .and_then(|t| t.page.navigation_seq());
         let site = site_of(&mv.url);
-        let still: StillWanted = {
+        let on_site: StillWanted = {
             let tab = tab.clone();
             Rc::new(move |c: &AppCoordinator| {
                 let now = c.store().snapshot();
@@ -1203,7 +1233,11 @@ impl AppCoordinator {
                     })
             })
         };
-        let probe = self.opener_state(tab, still.clone());
+        let still: StillWanted = {
+            let (tab, on_site) = (tab.clone(), on_site.clone());
+            Rc::new(move |c: &AppCoordinator| on_site(c) && c.document_of(&tab) == document)
+        };
+        let probe = self.opener_state(tab, still);
         let me = self.weak();
         let tab = tab.clone();
         self.spawn(async move {
@@ -1215,20 +1249,33 @@ impl AppCoordinator {
             let routed = state
                 .tab(tab.as_str())
                 .is_some_and(|t| routed_to(&state, &tab, mv.to, engines::current_url(t)));
-            if !still(&me) || !routed {
+            if !on_site(&me) || !routed {
                 return;
             }
-            match opener {
-                OpenerState::Live => note_move(&mv, SiteMoveOutcome::KeptForOpener, true),
-                OpenerState::Unknown => note_move(&mv, SiteMoveOutcome::Dropped, true),
-                OpenerState::Gone => me.start_site_move(
-                    &tab,
-                    SiteMove {
-                        delayed: true,
-                        ..mv
-                    },
-                ),
+            if me.document_of(&tab) != document {
+                return me.move_opened_tab(&tab, mv, from, recheck);
             }
+            let outcome = match opener {
+                OpenerState::Gone => {
+                    return me.start_site_move(
+                        &tab,
+                        SiteMove {
+                            delayed: true,
+                            ..mv
+                        },
+                    );
+                }
+                OpenerState::Live => SiteMoveOutcome::KeptForOpener,
+                OpenerState::Unknown => SiteMoveOutcome::Dropped,
+            };
+            if !recheck {
+                note_move(&mv, outcome, true);
+            }
+            me.bridge
+                .lock()
+                .webkit
+                .opener_rechecks
+                .insert(tab, OpenerRecheck { mv, from, visit });
         });
     }
 

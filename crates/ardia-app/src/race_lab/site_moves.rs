@@ -1172,6 +1172,30 @@ fn site_moves_a_video_move_after_an_opener_check_respects_a_decline_made_meanwhi
 }
 
 #[test]
+fn site_moves_an_opener_answer_from_the_last_page_doesnt_keep_a_later_same_site_page_in_chromium() {
+    let (_offered, lab, opener, answers) = streaming_lab(json!({}));
+    hold_opener_checks(&lab);
+    let popup = opened_tab(
+        &lab,
+        &opener,
+        "https://www.netflix.com/start",
+        &answers,
+        &[Opener::Live],
+    );
+    assert!(!lab.held_replies().is_empty(), "the opener check waits");
+    lab.navigate(&popup, "https://www.netflix.com/next");
+    lab.settle();
+    answer_from_now_on(&lab, &answers, &popup, Opener::Gone);
+    lab.engine.gate().stop_holding();
+    lab.drain();
+    assert!(
+        wait_for(&lab, Duration::from_secs(3), |lab| engine_of(lab, &popup)
+            == PageEngine::Webkit),
+        "the page that cut its opener is asked again and moves"
+    );
+}
+
+#[test]
 fn site_moves_a_video_opener_check_doesnt_act_for_a_later_document() {
     let (_offered, lab, opener, answers) = streaming_lab(json!({}));
     let popup = opened_tab(
