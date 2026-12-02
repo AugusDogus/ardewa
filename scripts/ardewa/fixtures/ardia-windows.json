@@ -1,0 +1,143 @@
+[
+  {
+    "id": "main",
+    "kind": "normal",
+    "focused": true,
+    "profile": "default",
+    "profileName": "Personal",
+    "tabs": [
+      {
+        "id": "tab-mx5uz2w07j0n-6",
+        "url": "https://bandcamp.com/",
+        "title": "Bandcamp",
+        "profile": "default",
+        "active": false,
+        "pinned": true,
+        "group": null,
+        "targetId": "92DC92E9D134E3694DF61254A9E94DEC",
+        "pageGeneration": 1
+      },
+      {
+        "id": "t_876455eb-4f81-4a6d-a33a-faa5f4082350",
+        "url": "https://github.com/rust-lang/rust",
+        "title": "GitHub - rust-lang/rust: Empowering everyone to build reliable and efficient software. · GitHub",
+        "profile": "default",
+        "active": false,
+        "pinned": false,
+        "group": "g-mx5uz2w07j0n-e",
+        "targetId": "734C8E928C628C8B62598D5F9BC18C73",
+        "pageGeneration": 1
+      },
+      {
+        "id": "tab-mx5uz2w07j0n-1",
+        "url": "https://github.com/torvalds/linux",
+        "title": "GitHub - torvalds/linux: Linux kernel source tree · GitHub",
+        "profile": "default",
+        "active": false,
+        "pinned": false,
+        "group": "g-mx5uz2w07j0n-e",
+        "targetId": "98AADF711B72BB2A0C6D70EFADF4A97A",
+        "pageGeneration": 1
+      },
+      {
+        "id": "tab-mx5uz2w07j0n-8",
+        "url": "https://docs.python.org/3/library/json.html",
+        "title": "json — JSON encoder and decoder — Python 3.15.2 documentation",
+        "profile": "default",
+        "active": false,
+        "pinned": false,
+        "group": "g-mx5uz2w07j0n-e",
+        "targetId": "6E3F1E479EF6FCF66829691FEF317144",
+        "pageGeneration": 1
+      },
+      {
+        "id": "tab-mx5uz2w07j0n-9",
+        "url": "https://developer.mozilla.org/en-US/docs/Web/JavaScript",
+        "title": "JavaScript | MDN",
+        "profile": "default",
+        "active": true,
+        "pinned": false,
+        "group": "g-mx5uz2w07j0n-e",
+        "targetId": "31C09784DBC5DE50DB493AB57BB52AAE",
+        "pageGeneration": 1
+      },
+      {
+        "id": "tab-mx5uz2w07j0n-2",
+        "url": "https://en.wikipedia.org/wiki/Lisbon",
+        "title": "Lisbon - Wikipedia",
+        "profile": "default",
+        "active": false,
+        "pinned": false,
+        "group": "g-mx5uz2w07j0n-g",
+        "targetId": "27D8C76408DA726804AAFA4BC905BF1F",
+        "pageGeneration": 1
+      },
+      {
+        "id": "tab-mx5uz2w07j0n-3",
+        "url": "https://en.wikipedia.org/wiki/Kyoto",
+        "title": "Kyoto - Wikipedia",
+        "profile": "default",
+        "active": false,
+        "pinned": false,
+        "group": "g-mx5uz2w07j0n-g",
+        "targetId": "5ACDA24B280514602DE8AA0FE11CED17",
+        "pageGeneration": 1
+      },
+      {
+        "id": "tab-mx5uz2w07j0n-4",
+        "url": "https://www.allrecipes.com/recipe/24074/alysias-basic-meat-lasagna/",
+        "title": "Alysia’s Basic Meat Lasagna Recipe",
+        "profile": "default",
+        "active": false,
+        "pinned": false,
+        "group": "g-mx5uz2w07j0n-f",
+        "targetId": "2C8B573B0C7C07C00A8C37F27D5DB4F7",
+        "pageGeneration": 1
+      },
+      {
+        "id": "tab-mx5uz2w07j0n-5",
+        "url": "https://www.bbcgoodfood.com/recipes/classic-lasagne-0",
+        "title": "Classic lasagne recipe | Good Food",
+        "profile": "default",
+        "active": false,
+        "pinned": false,
+        "group": "g-mx5uz2w07j0n-f",
+        "targetId": "87DF547B2BCDC7B69F70EE9FF55D6240",
+        "pageGeneration": 1
+      },
+      {
+        "id": "tab-mx5uz2w07j0n-7",
+        "url": "https://www.discogs.com/",
+        "title": "Discogs - Music Database and Marketplace",
+        "profile": "default",
+        "active": false,
+        "pinned": false,
+        "group": null,
+        "targetId": "CED18D7C4F9DBF761F49EDCEC411C572",
+        "pageGeneration": 1
+      },
+      {
+        "id": "tab-mx5uz2w07j0n-i",
+        "url": "about:blank",
+        "title": "about:blank",
+        "profile": "default",
+        "active": false,
+        "pinned": false,
+        "group": null,
+        "targetId": "DE4517208118ACF8AF934B037BC1C75E",
+        "pageGeneration": 1
+      },
+      {
+        "id": "tab-mx5uz2w07j0n-j",
+        "url": "https://news.ycombinator.com/item?id=1&secret=x",
+        "title": "",
+        "profile": "default",
+        "active": false,
+        "pinned": false,
+        "group": null,
+        "targetId": "B061271CD41AC1ABC2724635B2E98D6F",
+        "pageGeneration": 1
+      }
+    ]
+  }
+]
