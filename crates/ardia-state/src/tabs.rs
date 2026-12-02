@@ -285,6 +285,13 @@ impl Tab {
         }
     }
 
+    pub(crate) fn move_to_profile(&mut self, profile: ProfileId) {
+        if self.profile_id != profile {
+            self.profile_id = profile;
+            self.profile_generation += 1;
+        }
+    }
+
     pub fn apply_snapshot(&mut self, snapshot: TabSnapshot, now: Millis) {
         self.url = snapshot.url;
         self.title = snapshot.title;

@@ -166,7 +166,6 @@ pub struct WebKitBook {
 
 struct ModeCarryPage {
     tab: TabId,
-    url: String,
     identity: PageIdentity,
     profile_generation: u64,
 }
@@ -2025,7 +2024,6 @@ impl AppCoordinator {
                 .pages
                 .push(ModeCarryPage {
                     tab: id.clone(),
-                    url: url.clone(),
                     identity: identities[id],
                     profile_generation: tab.profile_generation,
                 });
@@ -2084,6 +2082,7 @@ impl AppCoordinator {
                     .map(|((profile, origin, to), group)| {
                         let weak = me.weak();
                         let pages = group.pages;
+                        let expected_origin = origin.clone();
                         let still = Rc::new(move || {
                             weak.upgrade().is_some_and(|app| {
                                 let state = app.store().snapshot();
@@ -2091,7 +2090,8 @@ impl AppCoordinator {
                                     state.tabs.get(&page.tab).is_some_and(|tab| {
                                         tab.profile_id == profile
                                             && tab.profile_generation == page.profile_generation
-                                            && engines::current_url(tab) == page.url
+                                            && site_of(engines::current_url(tab)).as_ref()
+                                                == Some(&expected_origin)
                                             && (
                                                 app.document_of(&page.tab),
                                                 tab.page.navigation_seq(),

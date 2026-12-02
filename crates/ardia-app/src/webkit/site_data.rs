@@ -828,11 +828,28 @@ pub(crate) fn carry_under_way(key: &str) -> bool {
     with_book(|book| book.under_way.contains_key(key))
 }
 
+#[derive(Clone)]
 struct RunningCarry {
     generation: u64,
-    still: Option<StillWanted>,
+    liveness: Rc<CarryLiveness>,
     claim: std::rc::Weak<CarryClaim>,
     result: CarryResult,
+}
+
+struct CarryLiveness {
+    store: Option<StillWanted>,
+    participants: std::cell::RefCell<Vec<Option<StillWanted>>>,
+}
+
+impl CarryLiveness {
+    fn is_current(&self) -> bool {
+        self.store.as_ref().is_none_or(|still| still())
+            && self
+                .participants
+                .borrow()
+                .iter()
+                .any(|still| still.as_ref().is_none_or(|still| still()))
+    }
 }
 
 type CarryResult = Rc<Settlement>;
@@ -873,19 +890,20 @@ thread_local! {
         std::cell::RefCell::new(HashMap::new());
 }
 
-fn running_carry(key: &str) -> Option<(bool, std::rc::Weak<CarryClaim>, CarryResult)> {
+fn running_carry(key: &str) -> Option<RunningCarry> {
     let generation = with_book(|book| book.under_way.get(key).copied())?;
     RUNNING_CARRIES.with(|running| {
-        let running = running.borrow();
-        let carry = running.get(key).filter(|c| c.generation == generation)?;
-        let wanted = carry.still.as_ref().is_none_or(|still| still());
-        Some((wanted, carry.claim.clone(), Rc::clone(&carry.result)))
+        running
+            .borrow()
+            .get(key)
+            .filter(|carry| carry.generation == generation)
+            .cloned()
     })
 }
 
 #[cfg(test)]
 fn running_carry_wanted(key: &str) -> Option<bool> {
-    running_carry(key).map(|(wanted, _, _)| wanted)
+    running_carry(key).map(|current| current.liveness.is_current())
 }
 
 fn until_settled(
@@ -904,12 +922,14 @@ fn until_settled(
 
 fn claimed_carry<F: Future<Output = SiteDataCarry> + 'static>(
     key: String,
+    store: Option<StillWanted>,
     still: Option<StillWanted>,
-    work: impl FnOnce(Rc<CarryClaim>) -> F,
+    work: impl FnOnce(Rc<CarryClaim>, StillWanted) -> F,
 ) -> LocalBoxFuture<'static, SiteDataCarry> {
     let running = running_carry(&key);
-    if let Some((true, claim, result)) = running {
-        return until_settled(claim, result);
+    if let Some(current) = running.as_ref().filter(|carry| carry.liveness.is_current()) {
+        current.liveness.participants.borrow_mut().push(still);
+        return until_settled(current.claim.clone(), current.result.clone());
     }
     if running.is_none() && carry_under_way(&key) {
         return super::site_sync::until_carried(key);
@@ -918,6 +938,10 @@ fn claimed_carry<F: Future<Output = SiteDataCarry> + 'static>(
         book.next_carry += 1;
         book.under_way.insert(key.clone(), book.next_carry);
         book.next_carry
+    });
+    let liveness = Rc::new(CarryLiveness {
+        store,
+        participants: std::cell::RefCell::new(vec![still]),
     });
     let result: CarryResult = Rc::default();
     let claim = Rc::new(CarryClaim {
@@ -930,13 +954,13 @@ fn claimed_carry<F: Future<Output = SiteDataCarry> + 'static>(
             key,
             RunningCarry {
                 generation,
-                still,
+                liveness: liveness.clone(),
                 claim: Rc::downgrade(&claim),
                 result,
             },
         )
     });
-    let work = work(Rc::clone(&claim));
+    let work = work(Rc::clone(&claim), Rc::new(move || liveness.is_current()));
     async move {
         let carry = work.await;
         claim.settle(carry);
@@ -2365,7 +2389,15 @@ impl AppCoordinator {
         let key = format!("{}|{site}|{to:?}", binding.store);
         let me = Arc::clone(self);
         let consent = ardia_telemetry::counts::consent_in_scope();
-        let wanted: StillWanted = {
+        let store: StillWanted = {
+            let weak = self.weak();
+            let binding = binding.clone();
+            Rc::new(move || {
+                weak.upgrade()
+                    .is_some_and(|app| binding.store_is_current(&app))
+            })
+        };
+        let participant: StillWanted = {
             let weak = self.weak();
             let binding = binding.clone();
             Rc::new(move || {
@@ -2373,12 +2405,17 @@ impl AppCoordinator {
                     && still.as_ref().is_none_or(|still| still())
             })
         };
-        claimed_carry(key, Some(wanted.clone()), move |carrying| {
-            ardia_telemetry::counts::counting_in(consent, async move {
-                me.carry_now(binding, &site, to, origin.as_deref(), wanted, carrying)
-                    .await
-            })
-        })
+        claimed_carry(
+            key,
+            Some(store),
+            Some(participant),
+            move |carrying, wanted| {
+                ardia_telemetry::counts::counting_in(consent, async move {
+                    me.carry_now(binding, &site, to, origin.as_deref(), wanted, carrying)
+                        .await
+                })
+            },
+        )
     }
 
     async fn carry_now(
@@ -3767,6 +3804,262 @@ mod tests {
             matches!(call, ardia_engine::mock::MockCall::Service { name, .. } if name == "ac_cookies_import")
         }).count();
         assert_eq!(imports, 1, "the surviving tab still gets a single carry");
+    }
+
+    #[test]
+    fn site_data_carry_bulk_switch_keeps_the_joining_origin_alive() {
+        use ardia_state::Action;
+        use ardia_state::settings::{EngineMode, SettingsPatch};
+
+        let site = "joined-bulk-carry.test";
+        let first_url = format!("https://a.{site}");
+        let second_url = format!("https://b.{site}");
+        for origin in [&first_url, &second_url] {
+            remember_domain(&host_of_origin(origin), site);
+        }
+        let (app, mock, profile, page) = carry_app_at("joined-bulk-carry", &first_url);
+        let first = app.bridge.lock().tabs.by_right(&page).cloned().unwrap();
+        let window = app
+            .store()
+            .read(|state| state.tabs[&first].window_id.clone());
+        let second = app
+            .dispatch_action(Action::NewTab {
+                window,
+                tab: ardia_state::actions::NewTab {
+                    url: Some(second_url.clone()),
+                    ..Default::default()
+                },
+            })
+            .unwrap()
+            .tab
+            .unwrap();
+        app.dispatch_quietly(Action::UpdateSettings {
+            patch: SettingsPatch::new()
+                .set("engineMode", "webkit")
+                .set("engineSwitchAsksAboutUnsavedWork", false),
+            from_sync: false,
+        })
+        .unwrap();
+        let (release, read) = oneshot::channel();
+        WEBKIT_READ_FIXTURE.with(|fixture| {
+            fixture.replace(Some(Box::new(move |completed, _| {
+                async move {
+                    read.await.unwrap();
+                    completed();
+                    Some(WebKitRead {
+                        cookies: vec![PageCookie {
+                            domain: site.into(),
+                            ..signed_in("login", "fake-session", None, true)
+                        }],
+                        ..Default::default()
+                    })
+                }
+                .boxed_local()
+            })));
+        });
+        mock.set_service_handler("ac_cookies_import", |_, data| {
+            assert_eq!(data["cookies"].as_array().unwrap().len(), 1);
+            Ok(json!({"imported": 1}))
+        });
+
+        app.change_engine_mode(EngineMode::Automatic);
+        assert_eq!(app.engine_mode_pending(), Some(EngineMode::Automatic));
+        let (starter, survivor) = with_ledger(None, |ledger| {
+            let origins = &ledger[&profile].sites[site].origins;
+            assert_eq!(
+                origins.len(),
+                1,
+                "both origins must join one in-flight carry"
+            );
+            if origins[0] == first_url {
+                (first, second)
+            } else {
+                assert_eq!(origins[0], second_url);
+                (second, first)
+            }
+        });
+        app.dispatch_quietly(Action::CloseTabs {
+            tabs: vec![starter],
+            last_closes_window: false,
+        })
+        .unwrap();
+        release.send(()).unwrap();
+        app.poll_parked();
+        app.store().read(|state| {
+            assert_eq!(state.settings.engine_mode, EngineMode::Automatic);
+            assert_eq!(tab_engine(state, survivor.as_str()), PageEngine::Chromium);
+        });
+        let imports = mock.calls().iter().filter(|call| {
+            matches!(call, ardia_engine::mock::MockCall::Service { name, .. } if name == "ac_cookies_import")
+        }).count();
+        assert_eq!(
+            imports, 1,
+            "the joined origin survives closure of the starter"
+        );
+    }
+
+    #[test]
+    fn site_data_carry_bulk_switch_ignores_fragment_changes() {
+        use ardia_state::Action;
+        use ardia_state::settings::{EngineMode, SettingsPatch};
+
+        let host = "bulk-switch-fragment.test";
+        let (app, mock, profile, page) =
+            carry_app_at("bulk-switch-fragment", &format!("https://{host}/home#one"));
+        let tab = app.bridge.lock().tabs.by_right(&page).cloned().unwrap();
+        app.dispatch_quietly(Action::UpdateSettings {
+            patch: SettingsPatch::new().set("engineMode", "webkit"),
+            from_sync: false,
+        })
+        .unwrap();
+        mock.set_evaluator(|_, _| Ok(Some(Value::Bool(false))));
+        mock.gate().hold(|kind| matches!(kind, ardia_engine::mock_gate::HeldKind::Evaluate { code, .. } if code.contains("defaultValue")));
+        app.change_engine_mode(EngineMode::Automatic);
+        let [check] = mock
+            .gate()
+            .held()
+            .try_into()
+            .unwrap_or_else(|held: Vec<_>| {
+                panic!("expected a held unsaved-work check, got {held:?}")
+            });
+        app.dispatch_quietly(Action::UpdatePage {
+            tab,
+            update: ardia_state::actions::PageUpdate {
+                url: Some(format!("https://{host}/home#two")),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+        mock.set_service_handler("ac_registrable_domains", move |_, _| {
+            Ok(json!({"domains": [host]}))
+        });
+        mock.gate().hold_services(&["ac_registrable_domains"]);
+        assert!(mock.gate().release(check.id));
+        app.poll_parked();
+        let [lookup] = mock
+            .gate()
+            .held()
+            .try_into()
+            .unwrap_or_else(|held: Vec<_>| {
+                panic!("a fragment change must still allow the site lookup, got {held:?}")
+            });
+        WEBKIT_READ_FIXTURE.with(|fixture| {
+            fixture.replace(Some(Box::new(|_, _| {
+                futures::future::ready(None).boxed_local()
+            })));
+        });
+        assert!(mock.gate().release(lookup.id));
+        app.poll_parked();
+        assert_eq!(
+            app.store().snapshot().settings.engine_mode,
+            EngineMode::Automatic
+        );
+        with_ledger(None, |ledger| {
+            assert_eq!(
+                ledger[&profile].sites[host].origins,
+                [format!("https://{host}")]
+            );
+        });
+    }
+
+    #[test]
+    fn site_data_carry_rejects_a_top_app_that_returns_to_its_original_profile() {
+        use ardia_state::Action;
+
+        let (app, mock, profile, page) = carry_app("top-app-carry-round-trip");
+        let tab = app.bridge.lock().tabs.by_right(&page).cloned().unwrap();
+        let original = ProfileId::new(&profile);
+        let other = app
+            .dispatch_action(Action::CreateProfile {
+                name: "Top App carry destination".into(),
+                color: None,
+                icon: None,
+            })
+            .unwrap()
+            .profile
+            .unwrap();
+        app.dispatch_action(Action::ShareProfileData {
+            profile: other.clone(),
+            with: original.clone(),
+        })
+        .unwrap();
+        for id in [&original, &other] {
+            app.dispatch_action(Action::UpdateProfile {
+                profile: id.clone(),
+                patch: ardia_state::actions::ProfilePatch {
+                    share_top_apps: Some(true),
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        }
+        app.dispatch_action(Action::PinTabs {
+            tabs: vec![tab.clone()],
+            pin: Some(ardia_state::model::TabPin::TILE),
+        })
+        .unwrap();
+        app.pump();
+
+        let host = "top-app-carry-round-trip.test";
+        let url = format!("https://{host}/");
+        mock.set_service_handler("ac_registrable_domains", move |_, _| {
+            Ok(json!({"domains": [host]}))
+        });
+        mock.gate().hold_services(&["ac_registrable_domains"]);
+        let mut carry = app.carry_sign_in(&tab, &url, PageEngine::Webkit, None);
+        assert!((&mut carry).now_or_never().is_none());
+        let [lookup] = mock
+            .gate()
+            .held()
+            .try_into()
+            .unwrap_or_else(|held: Vec<_>| panic!("expected one suspended lookup, got {held:?}"));
+        let window = app.store().read(|state| state.tabs[&tab].window_id.clone());
+        for profile in [other, original] {
+            app.dispatch_quietly(Action::SwitchProfile {
+                window: window.clone(),
+                profile: profile.clone(),
+            })
+            .unwrap();
+            if app
+                .store()
+                .read(|state| state.tabs[&tab].profile_id != profile)
+            {
+                let mirror = app.store().read(|state| {
+                    state
+                        .tabs
+                        .values()
+                        .find(|candidate| {
+                            candidate.profile_id == profile
+                                && candidate.pin.as_ref().is_some_and(|pin| pin.is_tile())
+                                && candidate.id != tab
+                        })
+                        .unwrap()
+                        .id
+                        .clone()
+                });
+                app.dispatch_quietly(Action::ActivateTab { tab: mirror })
+                    .unwrap();
+            }
+            assert_eq!(app.store().snapshot().tabs[&tab].profile_id, profile);
+            assert_eq!(app.engine_tab(&tab), Some(page));
+        }
+        WEBKIT_READ_FIXTURE.with(|fixture| {
+            fixture.replace(Some(Box::new(|_, _| {
+                futures::future::ready(None).boxed_local()
+            })));
+        });
+        assert!(mock.gate().release(lookup.id));
+        assert_eq!(futures::executor::block_on(carry), 0);
+        WEBKIT_READ_FIXTURE.with(|fixture| fixture.borrow_mut().take());
+        assert!(knows_host(host));
+        with_ledger(None, |ledger| {
+            assert!(
+                !ledger
+                    .get(&profile)
+                    .is_some_and(|entry| entry.sites.contains_key(host)),
+                "the round trip must not revive the old carry"
+            );
+        });
     }
 
     #[test]
@@ -5281,14 +5574,14 @@ mod tests {
         let key = "p|joined.example|Webkit".to_owned();
         let (finish, finished) = futures::channel::oneshot::channel::<()>();
         let wanted: StillWanted = Rc::new(|| true);
-        let running = claimed_carry(key.clone(), Some(wanted), move |_| async move {
+        let running = claimed_carry(key.clone(), None, Some(wanted), move |_, _| async move {
             let _ = finished.await;
             SiteDataCarry {
                 cookies: 5,
                 ..SiteDataCarry::default()
             }
         });
-        let mut joined = claimed_carry(key, None, |_| async { SiteDataCarry::default() });
+        let mut joined = claimed_carry(key, None, None, |_, _| async { SiteDataCarry::default() });
         assert!((&mut joined).now_or_never().is_none());
         let _ = finish.send(());
         assert_eq!(futures::executor::block_on(running).cookies, 5);
@@ -5383,11 +5676,13 @@ mod tests {
     #[test]
     fn a_carry_dropped_at_its_deadline_frees_its_key() {
         let key = "p|dropped.example|Webkit".to_owned();
-        let carry = claimed_carry(key.clone(), None, |_| futures::future::pending());
+        let carry = claimed_carry(key.clone(), None, None, |_, _| futures::future::pending());
         assert!(carry_under_way(&key));
         drop(carry);
         assert!(!carry_under_way(&key));
-        let again = claimed_carry(key.clone(), None, |_| async { SiteDataCarry::default() });
+        let again = claimed_carry(key.clone(), None, None, |_, _| async {
+            SiteDataCarry::default()
+        });
         assert!(carry_under_way(&key));
         assert!(futures::executor::block_on(again) == SiteDataCarry::default());
         assert!(!carry_under_way(&key));
@@ -5398,7 +5693,7 @@ mod tests {
         let key = "p|writing.example|Chromium".to_owned();
         let writer: Rc<std::cell::RefCell<Option<Rc<CarryClaim>>>> = Rc::default();
         let held = Rc::clone(&writer);
-        let carry = claimed_carry(key.clone(), None, move |carrying| {
+        let carry = claimed_carry(key.clone(), None, None, move |carrying, _| {
             held.replace(Some(carrying));
             futures::future::pending()
         });
@@ -5415,9 +5710,11 @@ mod tests {
     fn a_fresh_carry_never_joins_one_whose_caller_has_gone_stale() {
         let key = "p|stale.example|Webkit".to_owned();
         let stale: StillWanted = Rc::new(|| false);
-        let running = claimed_carry(key.clone(), Some(stale), |_| futures::future::pending());
+        let running = claimed_carry(key.clone(), None, Some(stale), |_, _| {
+            futures::future::pending()
+        });
         let fresh: StillWanted = Rc::new(|| true);
-        let joined = claimed_carry(key.clone(), Some(fresh.clone()), |_| async {
+        let joined = claimed_carry(key.clone(), None, Some(fresh.clone()), |_, _| async {
             SiteDataCarry {
                 cookies: 7,
                 ..SiteDataCarry::default()
@@ -5433,9 +5730,11 @@ mod tests {
             "the newer carry's key is freed when it ends"
         );
         drop(running);
-        let wanted = claimed_carry(key.clone(), Some(fresh), |_| futures::future::pending());
+        let wanted = claimed_carry(key.clone(), None, Some(fresh), |_, _| {
+            futures::future::pending()
+        });
         assert_eq!(running_carry_wanted(&key), Some(true));
-        let waits = claimed_carry(key.clone(), None, |_| async {
+        let waits = claimed_carry(key.clone(), None, None, |_, _| async {
             SiteDataCarry {
                 cookies: 9,
                 ..SiteDataCarry::default()

@@ -76,8 +76,7 @@ impl Tx<'_> {
             .or(old_index.map(|i| i.min(w.tab_ids.len())))
             .unwrap_or(w.tab_ids.len());
         let mut moved = (*tab).clone();
-        moved.profile_id = profile.clone();
-        moved.profile_generation += 1;
+        moved.move_to_profile(profile.clone());
         moved.page = if tab.page.has_page() && !tab.url.is_empty() {
             TabPage::loaded_at(&tab.url)
         } else if tab.page.has_page() || matches!(tab.page.kind, PageKind::Frozen { .. }) {
