@@ -251,7 +251,7 @@ pub fn read(
     domains: &[String],
     origins: &[String],
 ) -> LocalBoxFuture<'static, Option<WebKitRead>> {
-    read_with_cookie_completion(profile, domains, origins, || {})
+    read_with_cookie_completion(profile, domains, origins, || {}, Rc::new(|| true))
 }
 
 pub(super) fn read_with_cookie_completion(
@@ -259,8 +259,9 @@ pub(super) fn read_with_cookie_completion(
     domains: &[String],
     origins: &[String],
     completed: impl FnOnce() + 'static,
+    still: super::StillWanted,
 ) -> LocalBoxFuture<'static, Option<WebKitRead>> {
-    let Some(store) = store(profile) else {
+    let Some(store) = still().then(|| store(profile)).flatten() else {
         return futures::future::ready(None).boxed_local();
     };
     let wanted: Vec<String> = domains
@@ -271,33 +272,44 @@ pub(super) fn read_with_cookie_completion(
     let profile = profile.to_owned();
     let origins = origins.to_vec();
     async move {
+        if !still() {
+            return None;
+        }
         let cookie_store = unsafe { store.httpCookieStore() };
         let all = all_cookies(&cookie_store, completed).await.ok()?;
+        if !still() {
+            return None;
+        }
         let cookies: Vec<PageCookie> = all
             .iter()
             .filter(|c| super::covered_by(&c.domain().to_string(), &wanted) && !partitioned(c))
             .take(MAX_WEBKIT_COOKIES)
             .map(|c| engine_entry(c))
             .collect();
-        let mut storage = BTreeMap::new();
         let mut seen = std::collections::HashSet::new();
-        for origin in origins {
-            let Some(root) = root_url(&origin) else {
-                continue;
-            };
-            if !seen.insert(root.clone()) {
-                continue;
-            }
-            let value = run_job(&profile, &store, root, read_script(), None, None).await;
-            let items: Option<StorageItems> = value
-                .ok()
-                .flatten()
-                .as_deref()
-                .and_then(|text| serde_json::from_str::<Option<Vec<(String, String)>>>(text).ok())
-                .flatten();
-            storage.insert(origin, items);
-        }
-        Some(WebKitRead { cookies, storage })
+        let origins = origins.into_iter().filter_map(|origin| {
+            let root = root_url(&origin)?;
+            seen.insert(root.clone()).then_some((origin, root))
+        });
+        super::finish_webkit_read(cookies, origins, &still, |root| {
+            run_job(
+                &profile,
+                &store,
+                root,
+                read_script(),
+                None,
+                Some(still.clone()),
+            )
+            .map(|value| {
+                value
+                    .ok()
+                    .flatten()
+                    .as_deref()
+                    .and_then(|text| serde_json::from_str::<Option<StorageItems>>(text).ok())
+                    .flatten()
+            })
+        })
+        .await
     }
     .boxed_local()
 }

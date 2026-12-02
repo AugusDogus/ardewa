@@ -1072,6 +1072,7 @@ impl AppCoordinator {
                 engine_profile,
                 shared_engine,
             } => {
+                self.advance_webkit_profile_binding_epoch(&profile);
                 self.forget_webkit_cookie_profile(&webkit_store);
                 self.forget_profile_binding(&profile);
                 if let Some(engine_profile) = engine_profile {
@@ -1103,8 +1104,11 @@ impl AppCoordinator {
                 previous_folder,
                 previous_engine,
             } => {
-                self.forget_webkit_cookie_profile(&previous_key);
                 let state = self.store.snapshot();
+                if state.engine_profile(&profile) != previous_key {
+                    self.advance_webkit_profile_binding_epoch(&profile);
+                    self.forget_webkit_cookie_profile(&previous_key);
+                }
                 if crate::reconcile::canonical_profile_folder(&state, &profile) != previous_folder {
                     self.forget_profile_binding(&profile);
                     self.signal

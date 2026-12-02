@@ -529,16 +529,22 @@ fn carry_key(profile: &str, site: &str, to: PageEngine) -> String {
 
 struct WebKitStoreBinding {
     store: String,
-    owner: Option<ProfileId>,
+    owner: Option<(ProfileId, u64)>,
+    page: Option<site_gate::Owner>,
     epoch: u64,
 }
 
 impl WebKitStoreBinding {
-    fn new(store: String, owner: Option<ProfileId>) -> Self {
+    fn new(app: &AppCoordinator, store: String, owner: Option<ProfileId>) -> Self {
         let epoch = site_data::clear_epoch(&store);
+        let owner = owner.map(|owner| {
+            let binding_epoch = app.webkit_profile_binding_epoch(&owner);
+            (owner, binding_epoch)
+        });
         Self {
             store,
             owner,
+            page: None,
             epoch,
         }
     }
@@ -546,19 +552,46 @@ impl WebKitStoreBinding {
     fn is_current(&self, app: &AppCoordinator) -> bool {
         site_data::clear_epoch(&self.store) == self.epoch
             && app.carries_site_data_in_background()
+            && self
+                .page
+                .as_ref()
+                .is_none_or(|page| super::page::generation(&page.tab) == Some(page.generation))
             && match &self.owner {
-                Some(owner) => app.store().read(|state| {
-                    state
-                        .profiles
-                        .get(owner)
-                        .is_some_and(|profile| profile.engine_profile() == self.store)
-                }),
+                Some((owner, epoch)) => {
+                    app.webkit_profile_binding_epoch(owner) == *epoch
+                        && app.store().read(|state| {
+                            state
+                                .profiles
+                                .get(owner)
+                                .is_some_and(|profile| profile.engine_profile() == self.store)
+                        })
+                }
                 None => app.webkit_cookie_profile_exists(&self.store),
             }
     }
 }
 
 impl AppCoordinator {
+    fn webkit_profile_binding_epoch(&self, profile: &ProfileId) -> u64 {
+        self.bridge
+            .lock()
+            .webkit
+            .profile_binding_epochs
+            .get(profile)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn advance_webkit_profile_binding_epoch(&self, profile: &ProfileId) {
+        *self
+            .bridge
+            .lock()
+            .webkit
+            .profile_binding_epochs
+            .entry(profile.clone())
+            .or_default() += 1;
+    }
+
     pub(crate) fn note_webkit_commit(&self, tab: &TabId, profile: &str, url: &str) {
         let next = web_origin(url).map(|origin| (profile.to_owned(), origin));
         self.bridge
@@ -698,13 +731,14 @@ impl AppCoordinator {
         } else {
             None
         };
-        let binding = WebKitStoreBinding::new(profile, owner_profile);
+        let mut binding = WebKitStoreBinding::new(self, profile, owner_profile);
+        binding.page = owner;
         if !binding.is_current(self) {
             site_gate::release(&id);
             return;
         }
         self.bridge.lock().webkit.committed_sites.begin_load(
-            owner.as_ref().map(|owner| &owner.tab),
+            binding.page.as_ref().map(|owner| &owner.tab),
             &binding.store,
             &origin,
             Instant::now(),
@@ -830,6 +864,7 @@ impl AppCoordinator {
                 let binding = WebKitStoreBinding {
                     store: profile,
                     owner: None,
+                    page: None,
                     epoch,
                 };
                 let carry = me.carry_in_background(binding, site, to, None);
@@ -1053,18 +1088,18 @@ impl AppCoordinator {
         epoch: u64,
         base: &Base,
         current: &HashMap<String, u64>,
-    ) -> HashSet<String> {
+    ) -> HashMap<String, Arc<HashMap<String, u64>>> {
         let now = Instant::now();
         with_sync(|sync| {
             let Some(book) = sync.observations.get_mut(profile) else {
-                return HashSet::new();
+                return HashMap::new();
             };
             if book
                 .snapshot
                 .as_ref()
                 .is_none_or(|snapshot| snapshot.epoch != epoch)
             {
-                return HashSet::new();
+                return HashMap::new();
             }
             book.deletions.retain(|_, deletion| {
                 now.saturating_duration_since(deletion.at) < RECENT_WEBKIT_VISIT
@@ -1078,7 +1113,7 @@ impl AppCoordinator {
                                 && cookie_reaches_host(domain_of_key(key), &host_of_origin(origin))
                         })
                 })
-                .map(|(key, _)| key.clone())
+                .map(|(key, deletion)| (key.clone(), deletion.grants.clone()))
                 .collect()
         })
     }
@@ -1505,7 +1540,7 @@ mod tests {
             })));
         });
 
-        let binding = WebKitStoreBinding::new(profile.into(), Some(ProfileId::new(profile)));
+        let binding = WebKitStoreBinding::new(&app, profile.into(), Some(ProfileId::new(profile)));
         let epoch = binding.epoch;
         assert!(binding.is_current(&app));
         app.hold_cookie_observation(profile)(&[cookie("app.test", "login", "signed-in")]);
@@ -1584,7 +1619,8 @@ mod tests {
                         .insert(cookie_key(&login), cookie_fingerprint(&login));
                 });
             }
-            let binding = WebKitStoreBinding::new(profile.into(), Some(ProfileId::new(profile)));
+            let binding =
+                WebKitStoreBinding::new(&app, profile.into(), Some(ProfileId::new(profile)));
             let (reply, lookup) = oneshot::channel();
             let mut prepare = app.prepare_webkit_load(binding, origin, |requested| {
                 assert_eq!(requested, host);
@@ -1620,6 +1656,54 @@ mod tests {
                     .is_some_and(|entry| entry.sites.contains_key(host))
             }));
         }
+    }
+
+    #[test]
+    fn webkit_preflight_rejects_a_profile_rebound_away_and_back_to_a_shared_store() {
+        use ardia_state::Action;
+
+        let profile = ProfileId::new("preflight-aba-owner");
+        let shared = ProfileId::new("preflight-aba-shared");
+        let other = ProfileId::new("preflight-aba-other");
+        let app = webkit_observer_app(&[profile.as_str(), shared.as_str(), other.as_str()]);
+        let rebind = |target: &ProfileId| {
+            app.dispatch_action(Action::ShareProfileData {
+                profile: profile.clone(),
+                with: target.clone(),
+            })
+            .unwrap();
+        };
+        rebind(&shared);
+        let store = shared.as_str();
+        let binding = WebKitStoreBinding::new(&app, store.into(), Some(profile.clone()));
+        let store_epoch = binding.epoch;
+        let binding_epoch = app.webkit_profile_binding_epoch(&profile);
+        let host = "preflight-aba.example";
+        let (reply, lookup) = oneshot::channel();
+        let mut prepare = app.prepare_webkit_load(binding, format!("https://{host}"), |_| {
+            async move {
+                lookup.await.unwrap();
+                site_data::remember_domain(host, host);
+            }
+            .boxed_local()
+        });
+        let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
+        assert!(prepare.as_mut().poll(&mut cx).is_pending());
+        rebind(&other);
+        rebind(&shared);
+        assert_eq!(site_data::clear_epoch(store), store_epoch);
+        assert_eq!(app.store().snapshot().engine_profile(&profile), store);
+        assert_eq!(
+            app.webkit_profile_binding_epoch(&profile),
+            binding_epoch + 2
+        );
+        reply.send(()).unwrap();
+        assert!(futures::executor::block_on(prepare).is_none());
+        assert!(!with_ledger(None, |ledger| {
+            ledger
+                .get(store)
+                .is_some_and(|entry| entry.sites.contains_key(host))
+        }));
     }
 
     #[test]

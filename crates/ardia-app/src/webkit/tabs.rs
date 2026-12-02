@@ -14,7 +14,7 @@ use ardia_state::model::PageEngine;
 use ardia_state::settings::{EngineMode, SettingsPatch};
 use ardia_state::tabs::FindState;
 use ardia_state::windows::{Toast, ToastKind};
-use ardia_state::{Action, BrowserState, TabId, WindowId};
+use ardia_state::{Action, BrowserState, ProfileId, TabId, WindowId};
 use ardia_telemetry::Consent;
 use ardia_ui::host::HostTabView;
 use futures::FutureExt as _;
@@ -157,6 +157,7 @@ pub struct WebKitBook {
     pub engine_back: HashMap<TabId, (PageEngine, String)>,
     real_can_go_back: HashMap<TabId, bool>,
     webkit_sites: HashMap<TabId, String>,
+    pub(crate) profile_binding_epochs: HashMap<ProfileId, u64>,
     pub(crate) committed_sites: super::site_sync::WebKitVisits,
     policies_loaded: bool,
     private_sessions: HashSet<String>,
