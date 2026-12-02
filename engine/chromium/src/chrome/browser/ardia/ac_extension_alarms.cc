@@ -6,9 +6,7 @@
 
 #include "base/functional/bind.h"
 #include "base/memory/scoped_refptr.h"
-#include "base/memory/weak_ptr.h"
 #include "base/strings/stringprintf.h"
-#include "base/task/sequenced_task_runner.h"
 #include "base/time/time.h"
 #include "base/values.h"
 #include "chrome/browser/ardia/ac_engine.h"
@@ -21,10 +19,6 @@
 #include "extensions/common/manifest.h"
 #include "extensions/common/manifest_handlers/incognito_info.h"
 #include "extensions/common/mojom/api_permission_id.mojom-shared.h"
-
-extern void (*g_ardia_extension_alarm_fired)(content::BrowserContext* context,
-                                             const std::string& extension_id,
-                                             const base::Value& alarm);
 
 namespace ardia {
 namespace {
@@ -40,41 +34,6 @@ bool SplitModePrivate(const Call& call,
                       const extensions::Extension* extension) {
   return mirror::ForPrivateSession(call) &&
          extensions::IncognitoInfo::IsSplitMode(extension);
-}
-
-class AlarmsWatched : public mirror::Watched {
- public:
-  using mirror::Watched::Watched;
-};
-
-void AlarmFired(content::BrowserContext* context,
-                const std::string& extension_id,
-                const base::Value& alarm) {
-  if (!context || Profile::FromBrowserContext(context)->IsOffTheRecord() ||
-      !mirror::IsWatched<AlarmsWatched>(context, extension_id)) {
-    return;
-  }
-  Profile* profile = mirror::PrimaryProfile(context);
-  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
-      FROM_HERE,
-      base::BindOnce(
-          [](base::WeakPtr<Profile> profile, std::string extension_id,
-             base::Value alarm) {
-            if (!profile) {
-              return;
-            }
-            Emit("extensions.alarm", profile.get(),
-                 base::DictValue()
-                     .Set("id", extension_id)
-                     .Set("alarm", std::move(alarm)));
-          },
-          profile->GetWeakPtr(), extension_id, alarm.Clone()));
-}
-
-void InstallHook() {
-  if (!g_ardia_extension_alarm_fired) {
-    g_ardia_extension_alarm_fired = &AlarmFired;
-  }
 }
 
 bool SamePeriod(const extensions::Alarm* existing,
@@ -254,30 +213,4 @@ AC_PROFILE_CALL(ac_extension_alarms_clear_all, ardia::OffTheRecord::kAllow) {
   found->manager->RemoveAllAlarms(
       found->extension->id(),
       base::BindOnce([](ardia::Reply reply) { reply.Ok(); }, std::move(reply)));
-}
-
-AC_PROFILE_CALL(ac_extension_alarms_watch, ardia::OffTheRecord::kAllow) {
-  ardia::Reply reply = call.TakeReply();
-  const std::string id = call.String("id");
-  if (id.empty()) {
-    reply.Error("id is missing");
-    return;
-  }
-  const bool on = call.Bool("on", true);
-  if (ardia::mirror::ForPrivateSession(call)) {
-    scoped_refptr<const extensions::Extension> extension =
-        on ? ardia::mirror::CallerExtension(call, reply)
-           : ardia::mirror::EnabledExtension(ardia::mirror::PrimaryProfile(call), id);
-    if (on && !extension) {
-      return;
-    }
-    if (extension && ardia::SplitModePrivate(call, extension.get())) {
-      reply.Error(ardia::kSplitModePrivate);
-      return;
-    }
-  }
-  ardia::InstallHook();
-  ardia::StateFor<ardia::AlarmsWatched>(ardia::mirror::PrimaryProfile(call))
-      .Set(id, on);
-  reply.Ok();
 }

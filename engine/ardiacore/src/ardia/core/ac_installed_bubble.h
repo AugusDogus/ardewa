@@ -5,8 +5,6 @@ namespace ardiacore {
 
 void InstallExtensionInstalledHook();
 
-void ShowWaitingInstalledBubbles();
-
 }
 
 #endif

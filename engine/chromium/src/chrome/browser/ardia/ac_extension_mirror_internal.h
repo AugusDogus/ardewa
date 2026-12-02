@@ -3,7 +3,6 @@
 #ifndef CHROME_BROWSER_ARDIA_AC_EXTENSION_MIRROR_INTERNAL_H_
 #define CHROME_BROWSER_ARDIA_AC_EXTENSION_MIRROR_INTERNAL_H_
 
-#include <set>
 #include <string>
 #include <string_view>
 
@@ -40,31 +39,6 @@ scoped_refptr<const extensions::Extension> ExtensionFor(
     extensions::mojom::APIPermissionID permission,
     std::string_view permission_name);
 
-class Watched : public ProfileState {
- public:
-  explicit Watched(Profile* profile);
-  ~Watched() override;
-
-  void Set(const extensions::ExtensionId& id, bool on);
-  bool Has(const extensions::ExtensionId& id) const;
-  bool empty() const { return ids_.empty(); }
-
- private:
-  void Release() override;
-
-  std::set<extensions::ExtensionId> ids_;
-};
-
-template <typename T>
-bool IsWatched(content::BrowserContext* context,
-               const extensions::ExtensionId& id) {
-  Profile* profile = PrimaryProfile(context);
-  if (!profile) {
-    return false;
-  }
-  const T* watched = ExistingStateFor<T>(profile);
-  return watched && watched->Has(id);
-}
 
 }
 

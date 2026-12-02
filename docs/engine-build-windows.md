@@ -246,7 +246,7 @@ remade Windows patch, a `take` that moves the ones after it) is refused with the
 `series_win.py rewind` reverses the recorded copies back to that entry, and apply goes on from there. A ledger from
 before the copies (names only) is kept when it is a prefix of the plan the tree still carries, and otherwise needs
 the files the series touches restored from a fresh `03-helium.py` run. `03-helium.py` doesn't touch the ledger, so
-remove `.series-win-applied` and `.series-win-applied.d` beside `src` too before applying again. `series_win_test.py` covers it. `series-win` today: eight skips, 24 takes and 25 Windows-only patches ([Windows-only patches](#windows-only-patches)).
+remove `.series-win-applied` and `.series-win-applied.d` beside `src` too before applying again. `series_win_test.py` covers it. `series-win` today: 23 skips, 24 takes and 23 Windows-only patches ([Windows-only patches](#windows-only-patches)).
 A shared `chromium` line may end in a platform tag since the Linux port: untagged lines are for every platform, and
 Windows takes those and the `mac` ones (the set it started from), never `linux`. A tag can name several platforms
 joined by commas (`linux,win`); Windows takes a line whose platforms include `mac` or `win`. A `layer` line Windows would
@@ -303,7 +303,8 @@ a Windows build needs.
 | Patch | On the Windows tree | Touches | Windows |
 |---|---|---|---|
 | `chromium-helium-branding.patch` | applies | OS-neutral | The shared hunks hold on Windows (Helium's services off, its URLs emptied); check the literals helium-windows' `change-branding.patch` adds. Helium's flag renames are in `chromium-helium-branding-mac.patch`, a `mac` line Windows also takes |
-| `chromium-cef-carryover.patch` | applies | OS-neutral | Shared hunks only. Its Mac half, `chromium-cef-carryover-mac.patch` (a `mac` line, so Windows takes it), holds the `remote_cocoa` hunks, Mac only, and gives `LoadLocalState` a ResourceBundle delegate whose Mac caller is `engine/ardiacore/apply.sh` (H5); `chromium-win-load-local-state-delegate.patch` passes none on Windows |
+| `chromium-cef-carryover.patch` | applies | OS-neutral | Shared browser teardown, tab colours and browser test build changes |
+| `chromium-cef-carryover-mac.patch` | **skipped** (`series-win`) | Mac only | Remote Cocoa and Mac key conversion build only on macOS. Bubble placement is the same on Windows either way, and only the Mac host supplies a ResourceBundle delegate to `LoadLocalState` |
 | `chromium-autofill-address-bubble-window.patch` | applies | OS-neutral | Shared; for ArdiaCore's windows and hooks, inert until a Windows ArdiaCore uses them |
 | `chromium-device-chooser-hook.patch` | applies | OS-neutral | Shared; for ArdiaCore's windows and hooks, inert until a Windows ArdiaCore uses them |
 | `chromium-media-access-hook.patch` | applies | OS-neutral | Shared; for ArdiaCore's windows and hooks, inert until a Windows ArdiaCore uses them |
@@ -315,7 +316,7 @@ a Windows build needs.
 | `chromium-action-open-popup-without-active-tab.patch` | applies | OS-neutral | Shared; for ArdiaCore's windows and hooks, inert until a Windows ArdiaCore uses them |
 | `chromium-initial-document-access.patch` | applies | OS-neutral | Shared; nothing more |
 | `chromium-hidden-window-current-window.patch` | applies | OS-neutral | Shared; for ArdiaCore's windows and hooks, inert until a Windows ArdiaCore uses them |
-| `chromium-devtools-redock-display.patch` | applies | Mac only | Counterpart when a Windows ArdiaCore docks DevTools in its own windows |
+| `chromium-devtools-redock-display.patch` | **skipped** (`series-win`) | Mac only | Updates the Mac renderer view and its Remote Cocoa bridge when DevTools docks |
 | `chromium-devtools-window-title.patch` | applies | OS-neutral | Shared; nothing more |
 | `chromium-global-trace-id-64bit.patch` | applies | OS-neutral | Shared; nothing more |
 | `chromium-drag-start-event-id.patch` | applies | OS-neutral | Shared; nothing more |
@@ -347,7 +348,7 @@ a Windows build needs.
 | `chromium-helium-devtools-inspect-shortcut.patch` | applies | OS-neutral | Shared; nothing more |
 | `chromium-neterror-game.patch` | applies | OS-neutral | Shared; nothing more |
 | `chromium-branding.patch` | applies | OS-neutral | The `BRANDING` file; its bundle and team ids are Mac's. Windows install names come from the same file and Helium's Windows branding |
-| `chromium-safe-storage-name.patch` | applies | Mac only | None: Windows keeps the cookie and password key in `Local State`, encrypted with DPAPI, with no item name |
+| `chromium-safe-storage-name.patch` | **skipped** (`series-win`) | Mac only | Names the Mac Keychain item. Windows encrypts its Local State key with DPAPI |
 | `chromium-safe-storage-no-silent-reset.patch` | **skipped** (`series-win`) | Mac only | Its context is helium-macos' `prevent-reset-on-keychain-unavailability`, which a Windows tree doesn't have. Counterpart needed: a DPAPI decrypt failure must not silently replace the key (`dpapi_key_provider.cc`, `os_crypt_win.cc`) |
 | `chromium-password-bubble-hook.patch` | applies | OS-neutral | Shared; for ArdiaCore's windows and hooks, inert until a Windows ArdiaCore uses them |
 | `chromium-password-generation-local.patch` | applies | OS-neutral | Shared; nothing more |
@@ -355,12 +356,13 @@ a Windows build needs.
 | `chromium-os-crypt-decrypt-erase.patch` | applies | OS-neutral | Shared; nothing more |
 | `chromium-window-docked-devtools.patch` | applies | OS-neutral | Shared; for ArdiaCore's windows and hooks, inert until a Windows ArdiaCore uses them |
 | `chromium-window-hosted.patch` | applies | Mac and shared | Its `bridged_content_view` hunks are Mac only; counterpart in the Windows host window |
-| `chromium-extension-installed-bubble.patch` | applies | OS-neutral | Shared; for ArdiaCore's windows and hooks, inert until a Windows ArdiaCore uses them |
+| `chromium-window-hosted-mac.patch` | **skipped** (`series-win`) | Mac only | Changes AppKit hit testing in the Remote Cocoa content view |
 | `chromium-pip-overlay-window.patch` | applies | OS-neutral | Calls `NewArdiaVideoOverlayWindow` (Dia's PiP window, in the Mac-only `chrome/browser/ardia`): on Windows `chromium-win-ardia-layer-calls-mac-only.patch` makes Chrome's own window instead |
 | `chromium-tab-sharing-capturer.patch` | applies | OS-neutral | Shared; for ArdiaCore's windows and hooks, inert until a Windows ArdiaCore uses them |
 | `chromium-desktop-capture-window-audio.patch` | applies | OS-neutral | Shared; nothing more |
 | `chromium-video-super-resolution.patch` | applies | Mac and shared | Its compositor hunks are Mac only; a Windows version would sit in viz's Windows output surface |
-| `chromium-keep-old-frame-on-swap.patch` | applies | Mac only | Counterpart if the Windows host shows the same blank frame on a tab swap |
+| `chromium-keep-old-frame-on-swap.patch` | **skipped** (`series-win`) | Mac only | Retains the displayed frame in the Mac browser compositor during tab swaps |
+| `chromium-keep-compositor-on-occlusion.patch` | **skipped** (`series-win`) | Mac only | Keeps the Mac browser compositor attached while its window is occluded |
 | `chromium-freeze-spares-live-connections.patch` | applies | OS-neutral | Shared; nothing more |
 | `chromium-embedder-discard-veto.patch` | **skipped** (`series-win`) | OS-neutral | Only the Mac layer registers its veto (`ac_discard_veto.mm`), so on Windows it would change the key and do nothing; Windows already keeps pages through `chromium-win-discard-asks-the-host.patch` (`g_ardia_keeps_page`). Folding the two seams into one is a follow-up |
 | `chromium-mac-discard-keeps-pagehide.patch` | **skipped** (`series-win`) | OS-neutral | The Mac engine lets pagehide run before non-urgent renderer shutdown |
@@ -376,17 +378,17 @@ a Windows build needs.
 | `chromium-media-session-main-frame-handler.patch` | applies | OS-neutral | Shared; nothing more |
 | `chromium-pip-user-agent-ignores-page-opt-out.patch` | applies | OS-neutral | Shared; nothing more |
 | `chromium-widevine-without-cdm.patch` | applies | OS-neutral | Shared; nothing more |
-| `chromium-angle-metal-shader-cache.patch` | applies | OS-neutral | None: it is in the Mac framework's bundle data |
+| `chromium-angle-metal-shader-cache.patch` | **skipped** (`series-win`) | Mac only | Adds ANGLE Metal shader data to the macOS framework bundle |
 | `chromium-ungoogled-disable-default-extensions.patch` | applies | OS-neutral | Shared; nothing more |
 | `chromium-ungoogled-disable-missing-key-warning.patch` | applies | OS-neutral | Shared; nothing more |
 | `chromium-ungoogled-mime-util-ymp.patch` | applies | OS-neutral | Shared; nothing more |
-| `chromium-background-instance-no-default-handlers.patch` | applies | Mac only | Counterpart in `shell_integration_win.cc`: a background instance registers no protocol handlers |
-| `chromium-apple-passwords-host-skipped.patch` | applies | OS-neutral | None: `launch_context_posix.cc` isn't built on Windows |
+| `chromium-background-instance-no-default-handlers.patch` | **skipped** (`series-win`) | Mac only | Suppresses default registration in `shell_integration_mac.mm` for background instances |
+| `chromium-apple-passwords-host-skipped.patch` | **skipped** (`series-win`) | Mac only | Gates Apple Passwords on an Apple entitlement in the POSIX launcher. Windows builds a separate launcher |
 | `chromium-extension-tab-move-closing-window.patch` | applies | OS-neutral | Shared; nothing more |
 | `chromium-enterprise-context-info.patch` | applies | OS-neutral | Shared; `getContextInfo` answers with the device's context in a build without cloud content analysis, which Windows is too (`enterprise_cloud_content_analysis` defaults to false in its tree), so Endpoint Verification gets an answer there as well. Applies strictly to the Windows tree's copy of the file (checked 2026-11-16) |
 | `chromium-password-store-conditional-writes.patch` | applies | OS-neutral | Shared; `chromium-win-strict-login-list.patch` lands after it in two of the same files, at an offset |
 | `chromium-mac-passkey-configured-cached.patch` | **skipped** (`series-win`) | Mac only | Its only change is in `chrome_authenticator_request_delegate_mac.mm`, which Windows doesn't build |
-| `chromium-ardia-layer.patch` | applies | OS-neutral | It links `chrome/browser/ardia` into the Mac framework only; Windows needs the same link once the `ac_*` layer builds there |
+| `chromium-ardia-layer.patch` | **skipped** (`series-win`) | Mac only | Links Ardia exports from the macOS framework target in `chrome/BUILD.gn` |
 
 The current plan (`series_win.py`) selects the 94 shared lines a Windows tree takes (untagged and `mac`), skips 8 of
 them, takes 24 `linux` lines and adds 24 Windows patches: 134 in all, each applying strictly on the Windows tree at
@@ -404,11 +406,20 @@ fails when a line has no row here, a row's Line doesn't match it, a Removable wh
 
 | Patch | Line | What it does | Removable when |
 |---|---|---|---|
+| `chromium-angle-metal-shader-cache.patch` | skip | Adds ANGLE Metal shader data to the macOS framework bundle | With the Mac patch |
+| `chromium-apple-passwords-host-skipped.patch` | skip | Gates Apple Passwords on an Apple entitlement in the POSIX launcher. Windows builds a separate launcher | With the Mac patch |
+| `chromium-ardia-layer.patch` | skip | Links Ardia exports from the macOS framework target in `chrome/BUILD.gn` | With the Mac patch |
+| `chromium-background-instance-no-default-handlers.patch` | skip | Suppresses default registration in `shell_integration_mac.mm` for background instances | With the Mac patch |
+| `chromium-cef-carryover-mac.patch` | skip | Remote Cocoa and Mac key conversion build only on macOS. Bubble placement is the same on Windows either way, and only the Mac host supplies a ResourceBundle delegate to `LoadLocalState` | With the Mac patch |
+| `chromium-devtools-redock-display.patch` | skip | Updates the Mac renderer view and its Remote Cocoa bridge when DevTools docks | With the Mac patch |
+| `chromium-keep-compositor-on-occlusion.patch` | skip | Keeps the Mac browser compositor attached while its window is occluded | With the Mac patch |
+| `chromium-keep-old-frame-on-swap.patch` | skip | Retains the displayed frame in the Mac browser compositor during tab swaps | With the Mac patch |
+| `chromium-safe-storage-name.patch` | skip | Names the Mac Keychain item. Windows encrypts its Local State key with DPAPI | With the Mac patch |
+| `chromium-window-hosted-mac.patch` | skip | Changes AppKit hit testing in the Remote Cocoa content view | With the Mac patch |
 | `chromium-mac-secure-input-window-focus.patch` | skip | Its files are `render_widget_host_view_mac.mm` and its unit test `render_widget_host_view_mac_unittest.mm`, neither of which Windows builds | With the Mac patch, once the Chromium we build has its upstream fix |
 | `chromium-safe-storage-no-silent-reset.patch` | skip | Its context is helium-macos' `prevent-reset-on-keychain-unavailability`, which a Windows tree doesn't have. Windows still needs a counterpart: a DPAPI decrypt failure must not silently replace the key (`dpapi_key_provider.cc`, `os_crypt_win.cc`) | With the Mac patch; a Windows counterpart would be its own `series-win` line |
 | `chromium-safe-storage-one-key-for-every-data-dir.patch` | skip | Its only change is the `KeychainKeyProvider` condition inside `#if BUILDFLAG(IS_MAC)` in `BrowserProcessImpl::PreMainMessageLoopRun`, and its trailing context comes from the Mac-only startup-error callback, so on Windows it went in only with fuzz and changed nothing that compiles | With the Mac patch |
 | `chromium-pref-hash-new-mac-waits-for-safe-storage.patch` | skip | It changes `pref_hash_filter.{h,cc}`, which Windows builds, but the drop it fixes is the Mac's: a migrated Mac keeps its Safe Storage key in the login keychain, and Windows' DPAPI key doesn't move to another PC, so on Windows nothing set aside would verify and the patch would only move the engine key | When Windows profiles carry a key that moves between PCs |
-| `chromium-extension-state-mirror-hooks.patch` | skip | Its hooks feed the WebKit replica of each extension, which is Mac only; BUILD.gn's `if (!is_win)` list keeps the replica's engine calls out of the Windows engine | With the Mac patch |
 | `chromium-embedder-discard-veto.patch` | skip | Its callback seam in `DiscardEligibilityPolicy` is registered only by the Mac layer (`ac_discard_veto.mm`), so on Windows it would do nothing but move the engine key; Windows keeps pages through `chromium-win-discard-asks-the-host.patch` (`g_ardia_keeps_page`) | When Windows takes the Mac's discard veto in place of its own hook (#3860) |
 | `chromium-mac-discard-keeps-pagehide.patch` | skip | The Mac discard change preserves pagehide before non-urgent renderer shutdown. | When Windows adopts the same discard policy |
 | `chromium-profile-acquired-hook.patch` | skip | Its `g_ardia_profile_acquired` call in `ChromeMainDelegate::PostEarlyInitialization` is set only by the Mac layer, where the GPUI app snapshots and opens the profile it shares with the React Native app once its engine holds it; Windows has no second app sharing a profile, so the patch would do nothing but move the engine key | When a Windows embedder needs to act the moment it holds a profile |
@@ -437,18 +448,16 @@ fails when a line has no row here, a row's Line doesn't match it, a Removable wh
 | `chromium-linux-web-store-uninstall.patch` | take | `g_ardia_linux_store_uninstall`, widened; null until the host sets it | When `series.py` reads platform sets and its line in `engine/patches/series` becomes `linux,win` |
 | `chromium-linux-media-player-pip.patch` | take | The content-side candidates and request calls (`ArdiaLinuxPictureInPictureCandidates`), widened; called only by the host. `linux-hooks.gn` copies `ac_linux_content_hooks.h` | When `series.py` reads platform sets and its line in `engine/patches/series` becomes `linux,win` |
 | `chromium-linux-shell-above-input.patch` | take | `g_ardia_linux_shell_passes_point` in `BrowserView::ShouldDescendIntoChildForEventHandling`; null until a BrowserView-hosted shell sets it | When `series.py` reads platform sets and its line in `engine/patches/series` becomes `linux,win` |
-| `chromium-linux-pip-in-window.patch` | take | `g_ardia_linux_video_overlay`, `-auto_pip_allowed`, `-keeps_picture_in_picture`, `-refuses_document_picture_in_picture`, widened; all null until the host sets them | When `series.py` reads platform sets and its line in `engine/patches/series` becomes `linux,win` |
+| `chromium-linux-pip-in-window.patch` | take | `g_ardia_linux_video_overlay`, `-auto_pip_allowed`, `-keeps_picture_in_picture`, widened; all null until the host sets them | When `series.py` reads platform sets and its line in `engine/patches/series` becomes `linux,win` |
 | `chromium-linux-thin-scroll-bars.patch` | take | `NativeTheme::SetArdiaLinuxThinScrollBars`, off unless the host calls it | When `series.py` reads platform sets and its line in `engine/patches/series` becomes `linux,win` |
 | `chromium-linux-unhandled-key.patch` | take | `g_ardia_linux_unhandled_key`, null until the host sets it | When `series.py` reads platform sets and its line in `engine/patches/series` becomes `linux,win` |
 | `chromium-linux-window-minimum-size.patch` | take | `g_ardia_linux_minimum_size`, null until the host sets it | When `series.py` reads platform sets and its line in `engine/patches/series` becomes `linux,win` |
 | `chromium-linux-geolocation.patch` | take | `OverrideSystemLocationProvider` → `g_ardia_linux_location_provider`, widened; with the hook null it returns `nullptr`, Chromium's own Windows provider. Its declaration no longer sits inside `-autoplay-policy`'s block, which Windows replaces with `chromium-win-autoplay-policy.patch` | When `series.py` reads platform sets and its line in `engine/patches/series` becomes `linux,win` |
 | `chromium-win-rtl-unittest-domsub.patch` | chromium | Puts back the `base_unittests` literals Helium's domain substitution breaks | Helium's domain substitution leaves those literals alone |
-| `chromium-win-load-local-state-delegate.patch` | chromium | `chrome_main_delegate.cc` calls `LoadLocalState` with no delegate, as stock Chrome does; the parameter comes from `chromium-cef-carryover-mac.patch`, whose caller (H5) is Mac only | The carryover's `LoadLocalState` delegate goes, or a Windows caller passes one |
 | `chromium-win-ardia-layer-calls-mac-only.patch` | chromium | The two calls into `chrome/browser/ardia` that Windows doesn't build (`RegisterManagementPolicyProviders`, `NewArdiaVideoOverlayWindow`) become Mac only; Windows makes Chrome's own Picture in Picture window | Windows builds both: the layer's Mac block and `pip/` |
 | `chromium-win-mac-host-sdk-any-toolchain.patch` | chromium | `mac_sdk.gni` may be read from any toolchain when a Mac host builds for Windows; arm64 needs it ([ARM64](#arm64)) | Chromium reads `mac_sdk.gni` from any toolchain, or Windows engines stop being built on a Mac |
 | `chromium-win-app-message-pump.patch` | chromium | The UI message pump offers each message to the app first, so React Native's windows get their keys and accelerators | Never while React Native Windows runs in the browser process |
 | `chromium-win-hosted-browser-windows.patch` | chromium | The React Native path's hooks for every normal browser window, which `//ardia/win` sets at startup: with `g_ardia_win_hosts_normal_windows` the window has no tab strip, toolbar or bookmark bar and is custom drawn with no system frame, and `g_ardia_win_frame_view` gives it the host's frameless frame view. (The app's main parts joining the browser's is `chromium-win-app-in-browser-process.patch`) | When the WebUI host (#3686) is verified as the Windows default and the React Native Windows host paths are retired. Until then these hooks serve the React Native path; the `--ardia-shell=webui` pilot returns before `//ardia/win` sets them |
-| `chromium-win-child-window-activation.patch` | chromium | Lets a browser window that is a child window take activation; unused since hosted windows are top-level, and harmless | Now: nothing uses it; drop it with the next Windows engine |
 | `chromium-win-app-in-browser-process.patch` | chromium | `chrome.dll` links `//ardia/win` and calls it before Chrome's main and after it: with `ArdiaApp.dll` beside the launcher the browser process runs the app, and ends as soon as Chromium's shutdown returns, without running exit handlers (#1706). Its `g_ardia_win_add_main_parts` adds the host's parts to `ChromeBrowserMainParts`; the React Native path and the `--ardia-shell=webui` pilot both set it | Never while Ardia's Windows host runs in the browser process, whichever shell it starts |
 | `chromium-win-install-names.patch` | chromium | The install is named Ardia (`%LOCALAPPDATA%\Ardia\User Data`), and `ARDIA_DATA_DIR` moves Chromium's data | Never: Ardia's Windows names |
 | `chromium-win-webui-user-data-dir.patch` | chromium | In the WebUI shell (`--ardia-shell=webui`, or since the cutover a browser process without `--ardia-shell=rnw` and with no `ArdiaApp.dll` beside the launcher; a `--type=` child never; the switch read as `base::CommandLine` reads it: any case, `--`, `-` or `/`), `install_static` picks `%LOCALAPPDATA%\Ardia WebUI\Chromium`, exits before Crashpad starts if the chosen folder (from any source) resolves into the React Native app's folders (their `User Data` included), can't be created, has any link inside it or a `UserDataDir` policy is set, then holds the folder open (`FILE_LIST_DIRECTORY`, no delete sharing) and hands Chromium its final path; `install_static_unittests` checks its parser against `base::CommandLine`, so neither the profile nor Crashpad ever lands there (`docs/windows.md`, WebUI pilot) | When the WebUI build gets its own install mode at the cutover |
@@ -622,10 +631,7 @@ In the order they happened on 2026-11-10:
    `generate_bindings.py` ran at once, each with a worker per core loading the IDL database: 171 Python processes,
    13 GB of swap, load 127, and SSH stopped answering. `05-build.sh` now defaults to 8 local jobs. siso has no
    separate link pool (`SISO_LIMITS=link=…` is "unknown limits name"), so the job count bounds links too.
-9. **`chrome`: `chrome_main_delegate.cc` calls `LoadLocalState` with two arguments**: `chromium-cef-carryover-mac.patch`
-   added a third, and on the Mac `engine/ardiacore/apply.sh` updates this call. Fixed by
-   `chromium-win-load-local-state-delegate.patch`.
-10. **`chrome.dll` doesn't link: two undefined symbols** from `chrome/browser/ardia`, which only the Mac builds:
+9. **`chrome.dll` doesn't link: two undefined symbols** from `chrome/browser/ardia`, which only the Mac builds:
     `ardia::RegisterManagementPolicyProviders` and `NewArdiaVideoOverlayWindow`. Fixed by
     `chromium-win-ardia-layer-calls-mac-only.patch`. With it, `chrome` builds.
 

@@ -56,6 +56,8 @@ pub fn start(
 ) -> anyhow::Result<()> {
     anyhow::ensure!(!is_running(), "the app already runs on this thread");
     let instance = prepare_profile(&config)?;
+    #[cfg(target_os = "linux")]
+    crate::native_messaging::sync_at_launch(&config.chromium_data_dir());
     crate::telemetry_events::mark_main();
     if !engine.is_started() {
         engine.run_with_args(&config.launch_options().to_args())?;

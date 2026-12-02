@@ -821,7 +821,7 @@ test('the real checkout has a Windows key and --paths scoped to the Windows buil
   assert.ok(linux.every((spec) => spec.startsWith('engine/ardiacore-linux/src/ardia/linux/')), linux.join(', '))
   assert.ok(!specs.includes('engine/ardiacore-linux/src/ardia/linux/ac_linux_host.cc'))
   assert.ok(!specs.includes('engine/patches/chromium-linux-window-state.patch'))
-  assert.ok(specs.includes('engine/patches/chromium-window-hosted-mac.patch'))
+  assert.ok(!specs.includes('engine/patches/chromium-window-hosted-mac.patch'))
   for (const line of readFileSync(join(repo, win, 'series-win'), 'utf8').split('\n')) {
     const skip = line.match(/^skip (\S+)/)
     if (skip) assert.ok(!specs.includes(`engine/patches/${skip[1]}`), `${skip[1]} is skipped on Windows`)

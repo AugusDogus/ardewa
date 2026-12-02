@@ -12,10 +12,6 @@ void ac_extension_storage_set(ardia::Call& call);
 void ac_extension_storage_remove(ardia::Call& call);
 void ac_extension_storage_clear(ardia::Call& call);
 
-void (*g_ardia_extension_alarm_fired)(content::BrowserContext*, const std::string&, const base::Value&) = nullptr;
-void (*g_ardia_extension_storage_changed)(content::BrowserContext*, const std::string&, const char*,
-                                          const base::Value&) = nullptr;
-
 namespace {
 
 int failures = 0;

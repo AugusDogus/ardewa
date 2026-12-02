@@ -315,7 +315,7 @@ diff --git a/content/browser/devtools/protocol/input_handler.h b/content/browser
 diff --git a/content/browser/devtools/protocol/input_handler.cc b/content/browser/devtools/protocol/input_handler.cc
 --- a/content/browser/devtools/protocol/input_handler.cc
 +++ b/content/browser/devtools/protocol/input_handler.cc
-@@ -16,6 +16,7 @@
+@@ -18,6 +18,7 @@
  #include "base/functional/bind.h"
  #include "base/functional/callback.h"
  #include "base/functional/callback_helpers.h"
@@ -323,19 +323,22 @@ diff --git a/content/browser/devtools/protocol/input_handler.cc b/content/browse
  #include "base/memory/raw_ptr.h"
  #include "base/strings/string_split.h"
  #include "base/strings/stringprintf.h"
-@@ -66,6 +67,8 @@
- bool (*g_ardia_devtools_may_input)(content::DevToolsAgentHostClient* root_client,
-                                    content::RenderFrameHost* frame) = nullptr;
+@@ -58,14 +59,37 @@
+ #include "ui/gfx/geometry/point_f.h"
+ #include "ui/gfx/range/range.h"
+
++#include "ardia/core/ac_content_hooks.h"  // nogncheck
+ #include "base/trace_event/trace_id_helper.h"
+ #include "content/public/browser/web_contents.h"
+ #include "third_party/blink/public/mojom/drag/drag.mojom.h"
+ #include "ui/latency/latency_info.h"
  
 +int g_ardia_drags_ended[kArdiaDragEndKinds] = {};
 +
  namespace content::protocol {
  
  namespace {
-@@ -92,6 +95,25 @@
-   return found && allowed;
- }
- 
++
 +
 +void ArdiaEndDragSource(RenderWidgetHostImpl* source,
 +                        RenderWidgetHostImpl* point_widget,
@@ -356,9 +359,9 @@ diff --git a/content/browser/devtools/protocol/input_handler.cc b/content/browse
 +  }
 +}
  
- bool ArdiaRestrictedSession(DevToolsSession* session) {
-   return g_ardia_devtools_may_input &&
-@@ -971,6 +993,9 @@
+ gfx::PointF CssPixelsToPointF(double x, double y, float scale_factor) {
+   return gfx::PointF(x * scale_factor, y * scale_factor);
+@@ -942,6 +966,9 @@
    // Acts as a counting semaphore for concurrent updates.
    size_t updating;
    base::OnceClosure updated_callback;
@@ -368,7 +371,7 @@ diff --git a/content/browser/devtools/protocol/input_handler.cc b/content/browse
  };
  
  struct InputHandler::DragController::InitialState {
-@@ -1062,27 +1087,74 @@
+@@ -1033,9 +1060,8 @@
      return;
    }
    // If we entered a widget previously, we need to leave it.
@@ -380,10 +383,10 @@ diff --git a/content/browser/devtools/protocol/input_handler.cc b/content/browse
    drag_state_->data.view_id = host.GetRoutingID();
    host.DragTargetDragEnter(drag_state_->data, drag_state_->pos,
                             drag_state_->pos, drag_state_->mask,
-                            event.GetModifiers(), base::DoNothing());
+@@ -1043,17 +1069,65 @@
    drag_state_->host = host.GetWeakPtr();
-+}
-+
+ }
+
 +void InputHandler::DragController::ArdiaLeaveTargets(
 +    RenderWidgetHostImpl* except) {
 +  RenderWidgetHostImpl* over = drag_state_ ? drag_state_->host.get() : nullptr;
@@ -414,8 +417,8 @@ diff --git a/content/browser/devtools/protocol/input_handler.cc b/content/browse
 +  if (drag_state_ && drag_state_->id == drag_id) {
 +    CancelDragging(base::DoNothing());
 +  }
- }
- 
++}
++
 +void InputHandler::DragController::ArdiaForgetDrag() {
 +  drag_state_ = nullptr;
 +  initial_state_ = nullptr;
@@ -449,7 +452,7 @@ diff --git a/content/browser/devtools/protocol/input_handler.cc b/content/browse
    UpdateDragging(*initial_state_->host,
                   // Note we don't move it here. See
                   // InputHandler::DragController::HandleMouseEvent.
-@@ -1091,18 +1163,31 @@
+@@ -1062,18 +1136,31 @@
  }
  
  void InputHandler::DragController::CancelDragging(base::OnceClosure callback) {
@@ -490,7 +493,7 @@ diff --git a/content/browser/devtools/protocol/input_handler.cc b/content/browse
  }
  
  void InputHandler::DragController::UpdateDragging(
-@@ -1115,22 +1200,34 @@
+@@ -1086,22 +1173,34 @@
  
    EnsureDraggingEntered(host, *event);
    const int modifiers = event->GetModifiers();
@@ -530,7 +533,7 @@ diff --git a/content/browser/devtools/protocol/input_handler.cc b/content/browse
      return;
    }
    drag_state_->data.operation = operation;
-@@ -1155,9 +1252,22 @@
+@@ -1126,9 +1225,22 @@
      return;
    }
    if (drag_state_->updating > 0) {
@@ -556,7 +559,7 @@ diff --git a/content/browser/devtools/protocol/input_handler.cc b/content/browse
      // Chaining callbacks to ensure none get replaced.
      drag_state_->updated_callback =
          drag_state_->updated_callback ? std::move(drag_state_->updated_callback)
-@@ -1166,37 +1276,35 @@
+@@ -1137,44 +1249,75 @@
      return;
    }
    if (host_hint) {
@@ -601,10 +604,6 @@ diff --git a/content/browser/devtools/protocol/input_handler.cc b/content/browse
 -    return;
 -  }
    auto* host = RenderWidgetHostImpl::From(view->GetRenderWidgetHost());
-   if (!ArdiaMayInject(handler_->session(), handler_->host_, host)) {
-     CancelDragging(
-@@ -1206,10 +1314,43 @@
-   }
    auto point = *maybe_point;
  
 -  host->DragTargetDrop(drag_state_->data, point, point, event->GetModifiers(),
@@ -650,7 +649,7 @@ diff --git a/content/browser/devtools/protocol/input_handler.cc b/content/browse
        base::BindOnce(&FailSafe<DispatchMouseEventCallback>::sendSuccess,
                       std::move(callback)));
  }
-@@ -1221,8 +1362,88 @@
+@@ -1186,7 +1329,87 @@
        allow_file_access_(allow_file_access),
        allow_sending_input_to_browser_(allow_sending_input_to_browser) {}
  
@@ -658,7 +657,7 @@ diff --git a/content/browser/devtools/protocol/input_handler.cc b/content/browse
 +InputHandler::~InputHandler() {
 +  ArdiaEndOwnedDrag();
 +}
- 
++
 +void InputHandler::ArdiaEndOwnedDrag() {
 +  if (!ardia_drag_owned_ && !drag_controller_.drag_state_) {
 +    drag_controller_.ArdiaLeaveTargets(nullptr);
@@ -736,11 +735,10 @@ diff --git a/content/browser/devtools/protocol/input_handler.cc b/content/browse
 +      base::BindOnce(&FailSafe<DispatchDragEventCallback>::sendSuccess,
 +                     std::move(callback)));
 +}
-+
+
  // static
  std::vector<InputHandler*> InputHandler::ForAgentHost(
-     DevToolsAgentHostImpl* host) {
-@@ -1546,22 +1767,38 @@
+@@ -1501,22 +1724,38 @@
    widget_host->delegate()
        ->GetRenderWidgetHostAtPointAsynchronously(
            widget_host->GetView(), CssPixelsToPointF(x, y, ScaleFactor()),
@@ -784,7 +782,7 @@ diff --git a/content/browser/devtools/protocol/input_handler.cc b/content/browse
      callback->sendFailure(Response::InternalError());
      return;
    }
-@@ -1581,61 +1818,62 @@
+@@ -1532,61 +1771,62 @@
        GetEventModifiers(modifiers.value_or(blink::WebInputEvent::kNoModifiers),
                          false, false, 0, 0);
    if (event_type == Input::DispatchDragEvent::TypeEnum::DragEnter) {
@@ -885,9 +883,9 @@ diff --git a/content/browser/devtools/protocol/input_handler.cc b/content/browse
    } else {
      callback->sendFailure(Response::InvalidParams(
          base::StringPrintf("Unexpected event type '%s'", event_type.c_str())));
-@@ -1688,12 +1926,27 @@
-     }
-   }
+@@ -1626,12 +1866,27 @@
+     const blink::mojom::DragEventSourceInfo* event_info,
+     bool* intercepted) {
    // Only allow when Input.setInterceptDrags is disabled.
 +  RenderWidgetHostImpl* ardia_source = source_frame
 +      ? RenderWidgetHostImpl::From(source_frame->GetRenderWidgetHost())
@@ -915,7 +913,7 @@ diff --git a/content/browser/devtools/protocol/input_handler.cc b/content/browse
      }
      return;
    }
-@@ -1702,6 +1955,9 @@
+@@ -1640,6 +1895,9 @@
      return;
    }
    *intercepted = true;
@@ -925,7 +923,7 @@ diff --git a/content/browser/devtools/protocol/input_handler.cc b/content/browse
  
    auto items =
        std::make_unique<protocol::Array<protocol::Input::DragDataItem>>();
-@@ -1726,12 +1982,17 @@
+@@ -1664,12 +1922,17 @@
                                   .Build());
  }
  
@@ -946,7 +944,7 @@ diff --git a/content/browser/devtools/protocol/input_handler.cc b/content/browse
    intercept_drags_ = enabled;
    return Response::Success();
  }
-@@ -1791,7 +2052,8 @@
+@@ -1718,7 +1981,8 @@
  
  void InputHandler::CancelDragging(
      std::unique_ptr<CancelDraggingCallback> callback) {
@@ -956,7 +954,7 @@ diff --git a/content/browser/devtools/protocol/input_handler.cc b/content/browse
      callback->sendSuccess();
      return;
    }
-@@ -2428,6 +2690,7 @@
+@@ -2350,6 +2614,7 @@
  
  void InputHandler::ClearInputState() {
    ardia_press_.reset();

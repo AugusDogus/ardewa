@@ -22,12 +22,6 @@
 #include "extensions/common/extension.h"
 #include "extensions/common/mojom/api_permission_id.mojom-shared.h"
 
-extern void (*g_ardia_extension_storage_changed)(
-    content::BrowserContext* context,
-    const std::string& extension_id,
-    const char* area,
-    const base::Value& changes);
-
 namespace ardia {
 namespace {
 
@@ -35,40 +29,6 @@ using extensions::StorageAreaNamespace;
 using extensions::StorageFrontend;
 
 constexpr size_t kMaxReplyBytes = 25 * 1024 * 1024;
-
-class StorageWatched : public mirror::Watched {
- public:
-  using mirror::Watched::Watched;
-};
-
-void StorageChanged(content::BrowserContext* context,
-                    const std::string& extension_id,
-                    const char* area,
-                    const base::Value& changes) {
-  if (!mirror::IsWatched<StorageWatched>(context, extension_id)) {
-    return;
-  }
-  Profile* profile = mirror::PrimaryProfile(context);
-  const StorageAreaNamespace storage_area =
-      extensions::StorageAreaFromString(area);
-  const bool content_may_read =
-      storage_area == StorageAreaNamespace::kInvalid ||
-      extensions::storage_utils::GetAccessLevelForArea(
-          extension_id, *profile, storage_area) !=
-          extensions::api::storage::AccessLevel::kTrustedContexts;
-  Emit("extensions.storageChanged", profile,
-       base::DictValue()
-           .Set("id", extension_id)
-           .Set("area", area)
-           .Set("contentMayRead", content_may_read)
-           .Set("changes", changes.Clone()));
-}
-
-void InstallHook() {
-  if (!g_ardia_extension_storage_changed) {
-    g_ardia_extension_storage_changed = &StorageChanged;
-  }
-}
 
 struct Area {
   scoped_refptr<const extensions::Extension> extension;
@@ -111,7 +71,6 @@ std::optional<Area> AreaFor(Call& call, Reply& reply, bool writes) {
     reply.Error("this storage area isn't available");
     return std::nullopt;
   }
-  InstallHook();
   return Area{std::move(extension), area, frontend};
 }
 
@@ -339,18 +298,5 @@ AC_PROFILE_CALL(ac_extension_storage_set_access_level,
   extensions::storage_utils::SetAccessLevelForArea(
       area->extension->id(), *ardia::mirror::PrimaryProfile(call), area->area,
       level);
-  reply.Ok();
-}
-
-AC_PROFILE_CALL(ac_extension_storage_watch, ardia::OffTheRecord::kAllow) {
-  ardia::Reply reply = call.TakeReply();
-  Profile* profile = ardia::mirror::PrimaryProfile(call);
-  const std::string id = call.String("id");
-  if (id.empty()) {
-    reply.Error("id is missing");
-    return;
-  }
-  ardia::InstallHook();
-  ardia::StateFor<ardia::StorageWatched>(profile).Set(id, call.Bool("on", true));
   reply.Ok();
 }

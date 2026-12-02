@@ -720,13 +720,6 @@ impl<E: BrowserEngine + ?Sized> ContentBlocker<'_, E> {
             json!({ "id": extension_id, "options": options }),
         )
     }
-
-    pub fn watch(&self, extension_id: &str, on: bool) -> Reply<Value> {
-        self.0.call(
-            "ac_extension_dnr_watch",
-            json!({ "id": extension_id, "on": on }),
-        )
-    }
 }
 
 impl<E: BrowserEngine + ?Sized> Media<'_, E> {

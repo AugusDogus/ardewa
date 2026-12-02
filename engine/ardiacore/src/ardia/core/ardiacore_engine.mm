@@ -48,7 +48,6 @@
 #include "ardia/core/ac_external_apps.h"
 #include "ardia/core/ac_hooks.h"
 #include "ardia/core/ac_host_visibility.h"
-#include "ardia/core/ac_installed_bubble.h"
 #include "ardia/core/ac_lifetime.h"
 #include "ardia/core/ac_main_delegate.h"
 #include "ardia/core/ac_page_script.h"

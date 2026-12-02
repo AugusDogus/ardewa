@@ -37,7 +37,7 @@
    auto_picture_in_picture_activation_time_ =
        clock_->NowTicks() + blink::kActivationLifespan;
    auto_pip_trigger_reason_ = GetAutoPipReason();
-@@ -689,6 +695,10 @@
+@@ -689,5 +695,9 @@
    }
    is_in_auto_picture_in_picture_ = false;
  
@@ -47,30 +47,3 @@
 +  }
    PictureInPictureWindowManager::GetInstance()->ExitPictureInPicture();
  }
- 
---- a/chrome/browser/ui/navigator/browser_navigator.cc
-+++ b/chrome/browser/ui/navigator/browser_navigator.cc
-@@ -121,6 +121,9 @@
- #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_WIN)
- bool (*g_ardia_linux_off_the_record_navigation)(WebContents* source,
-                                                  const GURL& url) = nullptr;
-+bool (*g_ardia_linux_refuses_document_picture_in_picture)(
-+    WebContents* source,
-+    bool user_gesture) = nullptr;
- #endif
- 
- namespace {
-@@ -870,6 +873,13 @@
-             url)) {
-       return nullptr;
-     }
-+#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_WIN)
-+    if (g_ardia_linux_refuses_document_picture_in_picture &&
-+        g_ardia_linux_refuses_document_picture_in_picture(
-+            params->source_contents, params->original_user_gesture)) {
-+      return nullptr;
-+    }
-+#endif
-   }
- 
-   // If no source WebContents was specified, we use the selected one from the

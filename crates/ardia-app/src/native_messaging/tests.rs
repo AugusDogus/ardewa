@@ -582,3 +582,94 @@ fn known_hosts_are_well_formed_and_cover_every_expected_host() {
         }
     }
 }
+
+#[test]
+fn linux_uses_the_chromium_config_root_and_ignores_relative_roots() {
+    let root = |chrome: Option<&str>, xdg: Option<&str>, home: Option<&str>| {
+        linux_config_root(|key| {
+            match key {
+                "CHROME_CONFIG_HOME" => chrome,
+                "XDG_CONFIG_HOME" => xdg,
+                "HOME" => home,
+                _ => None,
+            }
+            .map(Into::into)
+        })
+    };
+    assert_eq!(
+        root(Some("/chrome"), Some("/xdg"), Some("/home/u")),
+        Some(PathBuf::from("/chrome"))
+    );
+    assert_eq!(
+        root(Some(""), Some("/xdg"), Some("/home/u")),
+        Some(PathBuf::from("/xdg"))
+    );
+    assert_eq!(
+        root(None, None, Some("/home/u")),
+        Some(PathBuf::from("/home/u/.config"))
+    );
+    assert_eq!(root(None, Some("relative"), Some("/home/u")), None);
+    assert_eq!(root(None, None, None), None);
+}
+
+#[test]
+fn linux_sync_preserves_precedence_and_prunes_only_its_own_manifests() {
+    let s = scratch();
+    let config = s._root.path().join("config");
+    let chromium = config.join("chromium").join(HOSTS_DIR);
+    let chrome = config.join("google-chrome").join(HOSTS_DIR);
+    std::fs::create_dir_all(&chromium).unwrap();
+    std::fs::create_dir_all(&chrome).unwrap();
+    let dest = hosts_dir(&s.data);
+    std::fs::create_dir_all(&dest).unwrap();
+
+    let helper = &s.places.known[0].path;
+    install(helper, 0o755);
+    let write_source = |name, path| {
+        let host = known(name, "Native messaging helper", path, &["aaaa"]);
+        let bytes = serde_json::to_vec(&built_in_manifest(&host)).unwrap();
+        std::fs::write(manifest_path(&chromium, name), &bytes).unwrap();
+        bytes
+    };
+    let original = write_source("com.example.host", helper);
+    write_source("com.example.edited", helper);
+    write_source("com.example.manual", helper);
+    write_source("com.example.chrome", helper);
+    write_source("com.example.relative", "./helper");
+    write_source("Invalid.Host", helper);
+    std::fs::write(manifest_path(&chromium, "com.example.invalid_json"), b"{").unwrap();
+    std::fs::create_dir(manifest_path(&chromium, "com.example.directory")).unwrap();
+    std::fs::write(manifest_path(&chrome, "com.example.chrome"), b"chrome").unwrap();
+    std::fs::write(manifest_path(&dest, "com.example.manual"), b"owner").unwrap();
+
+    assert_eq!(
+        sync_linux_hosts(&s.data, Some(&config)),
+        Probe {
+            found: 3,
+            registered: 2,
+            kept_theirs: 1,
+            unusable: 3,
+            ..Probe::default()
+        }
+    );
+    assert_eq!(
+        std::fs::read(manifest_path(&dest, "com.example.host")).unwrap(),
+        original
+    );
+    assert!(!manifest_path(&dest, "com.example.chrome").exists());
+    assert!(!manifest_path(&dest, "com.example.relative").exists());
+    assert!(!manifest_path(&dest, "Invalid.Host").exists());
+
+    std::fs::write(manifest_path(&dest, "com.example.edited"), b"edited").unwrap();
+    std::fs::remove_dir_all(&chromium).unwrap();
+    assert_eq!(sync_linux_hosts(&s.data, Some(&config)), Probe::default());
+    assert!(!manifest_path(&dest, "com.example.host").exists());
+    assert_eq!(
+        std::fs::read(manifest_path(&dest, "com.example.edited")).unwrap(),
+        b"edited"
+    );
+    assert_eq!(
+        std::fs::read(manifest_path(&dest, "com.example.manual")).unwrap(),
+        b"owner"
+    );
+}

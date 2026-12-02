@@ -3,8 +3,6 @@
 #import <AppKit/AppKit.h>
 
 #include "base/auto_reset.h"
-#include "base/functional/bind.h"
-#include "base/task/single_thread_task_runner.h"
 #include "chrome/browser/lifetime/browser_shutdown.h"
 #include "chrome/browser/tab_list/tab_removed_reason.h"
 #include "chrome/browser/ui/browser.h"
@@ -15,7 +13,6 @@
 #include "ardia/core/ac_autofill_trigger.h"
 #include "ardia/core/ac_browser_internal.h"
 #include "ardia/core/ac_browser_window.h"
-#include "ardia/core/ac_installed_bubble.h"
 #include "ardia/core/ac_password_prompt.h"
 #include "ardia/core/ac_video_upscaling.h"
 #import "ardia/core/ardiacore_internal.h"
@@ -28,8 +25,6 @@ void WindowHost::ActiveTabChanged(Browser* browser,
     return;
   }
   VideoUpscalingInputsChanged();
-  base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
-      FROM_HERE, base::BindOnce(&ShowWaitingInstalledBubbles));
   ScopedNotifying notifying(ScopedNotifying::Kind::kTabStrip);
   ArdiaCoreTab* tab = TabBridge::GetOrCreate(contents)->tab();
   ArdiaCoreWindow* owner = owner_;

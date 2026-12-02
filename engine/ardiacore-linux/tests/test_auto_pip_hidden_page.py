@@ -51,6 +51,8 @@ class HiddenPageDepartureTests(unittest.TestCase):
     def test_automatic_document_picture_in_picture_is_no_longer_refused(self):
         host = (LINUX / 'ac_linux_host.cc').read_text()
         self.assertNotIn('g_ardia_linux_refuses_document_picture_in_picture', host)
+        patch = ROOT.parent / 'patches/chromium-linux-pip-in-window.patch'
+        self.assertNotIn('g_ardia_linux_refuses_document_picture_in_picture', patch.read_text())
 
     def test_a_fresh_picture_in_picture_says_whether_its_tab_was_left(self):
         host = (LINUX / 'ac_linux_host.cc').read_text()

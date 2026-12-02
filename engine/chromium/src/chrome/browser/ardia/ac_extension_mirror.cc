@@ -74,24 +74,4 @@ scoped_refptr<const extensions::Extension> ExtensionFor(
   return extension;
 }
 
-Watched::Watched(Profile* profile) : ProfileState(profile) {}
-
-Watched::~Watched() = default;
-
-void Watched::Set(const extensions::ExtensionId& id, bool on) {
-  if (on) {
-    ids_.insert(id);
-  } else {
-    ids_.erase(id);
-  }
-}
-
-bool Watched::Has(const extensions::ExtensionId& id) const {
-  return ids_.contains(id);
-}
-
-void Watched::Release() {
-  ids_.clear();
-}
-
 }

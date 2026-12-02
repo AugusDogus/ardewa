@@ -2145,6 +2145,26 @@
    "count": 1
   },
   {
+   "id": "extension-event:extensionInstalled",
+   "detected": false,
+   "source": "extension",
+   "guard": "The engine emits a post-install event for the original profile. GPUI checks the Chromium extension ID, filters control characters and caps the name at 128 characters, then shows it as text in a regular window for that profile.",
+   "checks": [
+    "engine/ardiacore/src/ardia/core/ac_installed_bubble.mm#ExtensionInstalled",
+    "crates/ardia-app/src/extensions.rs#extension_install_event_shows_a_toast_only_for_its_regular_profile"
+   ]
+  },
+  {
+   "id": "native-messaging:linux-chromium-manifests",
+   "detected": false,
+   "source": "other-app",
+   "guard": "Linux launch sync checks host filenames, checks that each source is a capped regular JSON manifest for the same host with an absolute executable path, keeps existing manual Ardia registrations and leaves runtime authorization to Chromium.",
+   "checks": [
+    "crates/ardia-app/src/native_messaging.rs#fn sync_linux_hosts",
+    "crates/ardia-app/src/native_messaging/tests.rs#linux_sync_preserves_precedence_and_prunes_only_its_own_manifests"
+   ]
+  },
+  {
    "id": "rust-external-drop:ardia-ui/src/window/browser_window.rs",
    "source": "other-app",
    "guard": "Files dropped on a regular window or on a page owned by a regular profile: crx_paths installs only when every dropped path is an absolute path to a regular .crx file (a mixed, missing, folder or socket drop installs nothing), never in a private window; on a worker thread stage_dropped_crx opens each file once, checks that descriptor is a regular file of at most 1 GiB and copies from it into a new folder made relative to the DroppedExtensions folder's descriptor, which must be ours, 0700 and not a link; leftovers are reclaimed at launch, and only that staged copy reaches the engine's CrxInstaller, which always shows its install prompt",

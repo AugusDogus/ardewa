@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -389,8 +390,16 @@ fn still_ours(path: &Path, recorded: Option<&BTreeSet<String>>, legacy: bool) ->
 }
 
 pub fn sync_hosts(user_data_dir: &Path, places: &Places) -> Probe {
-    let dir = hosts_dir(user_data_dir);
     let (hosts, unusable) = installed_hosts(places);
+    sync_manifests(user_data_dir, hosts, unusable)
+}
+
+fn sync_manifests(
+    user_data_dir: &Path,
+    hosts: BTreeMap<String, Vec<u8>>,
+    unusable: usize,
+) -> Probe {
+    let dir = hosts_dir(user_data_dir);
     if !private_folder(&dir) {
         return probe(&dir, &hosts, unusable);
     }
@@ -497,10 +506,70 @@ pub fn launch_props() -> Map<String, Value> {
         .unwrap_or_default()
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn linux_config_root(
+    mut environment: impl FnMut(&str) -> Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    ["CHROME_CONFIG_HOME", "XDG_CONFIG_HOME"]
+        .into_iter()
+        .find_map(|name| environment(name).filter(|value| !value.is_empty()))
+        .map(PathBuf::from)
+        .or_else(|| environment("HOME").map(|home| PathBuf::from(home).join(".config")))
+        .filter(|root| root.is_absolute())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn sync_linux_hosts(user_data_dir: &Path, config_root: Option<&Path>) -> Probe {
+    let mut hosts = BTreeMap::new();
+    let mut unusable = 0;
+    if let Some(config_root) = config_root {
+        let chromium = config_root.join("chromium").join(HOSTS_DIR);
+        let chrome = config_root.join("google-chrome").join(HOSTS_DIR);
+        match std::fs::read_dir(&chromium) {
+            Ok(entries) => {
+                for entry in entries.flatten() {
+                    let filename = entry.file_name();
+                    let Some(name) = filename
+                        .to_str()
+                        .and_then(|name| name.strip_suffix(".json"))
+                    else {
+                        continue;
+                    };
+                    if !host_name_is_valid(name) || chrome.join(&filename).exists() {
+                        continue;
+                    }
+                    if let Some(bytes) = usable_system_manifest(&chromium, name) {
+                        hosts.insert(name.to_owned(), bytes);
+                    } else {
+                        unusable += 1;
+                    }
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                log::warn!("Couldn't read Chromium's native messaging hosts: {error}");
+                return Probe::default();
+            }
+        }
+    }
+    sync_manifests(user_data_dir, hosts, unusable)
+}
+
+#[cfg(target_os = "linux")]
+pub fn sync_at_launch(user_data_dir: &Path) {
+    let config_root = linux_config_root(|name| std::env::var_os(name));
+    let probe = sync_linux_hosts(user_data_dir, config_root.as_deref());
+    *LAUNCH_PROBE.lock() = Some(probe);
+}
+
+#[cfg(target_os = "macos")]
 static SYNCING: Mutex<()> = Mutex::new(());
+#[cfg(target_os = "macos")]
 static RESYNC_QUEUED: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "macos")]
 static WATCHED: Mutex<Option<PathBuf>> = Mutex::new(None);
 
+#[cfg(target_os = "macos")]
 pub fn sync_at_launch(user_data_dir: &Path) {
     let probe = {
         let _one_at_a_time = SYNCING.lock();
@@ -516,6 +585,7 @@ pub fn sync_at_launch(user_data_dir: &Path) {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn resync_after_activation() {
     if RESYNC_QUEUED.swap(true, Ordering::AcqRel) {
         return;
@@ -570,11 +640,6 @@ mod platform {
             std::mem::forget(block);
         }
     }
-}
-
-#[cfg(not(target_os = "macos"))]
-mod platform {
-    pub fn observe_activation(_run: fn()) {}
 }
 
 #[cfg(test)]

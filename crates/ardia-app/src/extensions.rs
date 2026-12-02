@@ -912,6 +912,46 @@ impl AppCoordinator {
         self.refresh_snapshots();
     }
 
+    pub(crate) fn extension_installed(&self, service: &ardia_engine::ServiceEvent) {
+        let text = |key| service.payload.get(key).and_then(Value::as_str);
+        let profile = service
+            .profile
+            .as_deref()
+            .and_then(|path| std::path::Path::new(path).file_name()?.to_str());
+        let (Some(id), Some(name), Some(profile)) = (text("id"), text("name"), profile) else {
+            return;
+        };
+        if service.off_the_record || !crate::import_readers::extensions::is_extension_id(id) {
+            return;
+        }
+        let name: String = name
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(128)
+            .collect();
+        if name.is_empty() {
+            return;
+        }
+        let state = self.store.snapshot();
+        let window = state.focus_order.iter().find(|id| {
+            state.window(id.as_str()).is_some_and(|window| {
+                window.kind.has_tabs()
+                    && !window.profile_id.is_incognito()
+                    && crate::reconcile::canonical_profile_folder(&state, &window.profile_id)
+                        == profile
+            })
+        });
+        if let Some(window) = window {
+            self.notify_window(
+                window.clone(),
+                ardia_state::windows::ToastKind::Info,
+                format!("{name} installed"),
+            );
+            ardia_telemetry::counts::count("extension_install_toasts");
+        }
+    }
+
     pub(crate) fn extensions_changed(&self) {
         self.refresh_toolbar_extensions();
         self.refresh_extension_settings();
@@ -2166,6 +2206,55 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     use ardia_engine::BrowserEngine;
+
+    #[test]
+    fn extension_install_event_shows_a_toast_only_for_its_regular_profile() {
+        let world = crate::tab_lifecycle::tests::World::new(0);
+        let window = world.app.window_of(&world.front).unwrap();
+        let state = world.app.store().snapshot();
+        let profile = &state.window(window.as_str()).unwrap().profile_id;
+        let folder = crate::reconcile::canonical_profile_folder(&state, profile);
+        let profile_path = format!("/chromium/{folder}");
+        let id = "a".repeat(32);
+        let send = |profile: &str, id: &str, name: &str, private: bool| {
+            let payload = json!({
+                "profile": profile,
+                "id": id,
+                "name": name,
+                "offTheRecord": private,
+            });
+            let event =
+                ardia_engine::abi::decode_service_event("extensionInstalled", &payload.to_string());
+            world
+                .app
+                .apply_counted_events(vec![crate::counted::Counted::new(event)]);
+        };
+        let toasts = || {
+            world
+                .app
+                .store()
+                .snapshot()
+                .window(window.as_str())
+                .unwrap()
+                .chrome
+                .toasts
+                .clone()
+        };
+        assert!(toasts().is_empty());
+        send("/chromium/Profile other", &id, "Other extension", false);
+        send(&profile_path, &id, "Private extension", true);
+        send(&profile_path, "../bad", "Malformed extension", false);
+        send(&profile_path, &id, "\n\t", false);
+        assert!(toasts().is_empty());
+
+        send(&profile_path, &id, "  Sample\n Extension ", false);
+        let toasts = toasts();
+        assert_eq!(toasts.len(), 1);
+        let toast = &toasts[0];
+        assert_eq!(toast.message, "Sample Extension installed");
+        assert_eq!(toast.kind, ardia_state::windows::ToastKind::Info);
+        assert!(toast.expires_at.is_some());
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

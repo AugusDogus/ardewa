@@ -548,70 +548,30 @@
    std::erase(sessions_, session);
 --- a/content/browser/devtools/protocol/input_handler.cc
 +++ b/content/browser/devtools/protocol/input_handler.cc
-@@ -58,7 +58,51 @@
+@@ -58,6 +58,11 @@
  #include "ui/gfx/geometry/point_f.h"
  #include "ui/gfx/range/range.h"
  
-+#include "ardia/core/ac_content_hooks.h"  // nogncheck
 +#include "base/trace_event/trace_id_helper.h"
-+#include "content/browser/devtools/devtools_session.h"
 +#include "content/public/browser/web_contents.h"
 +#include "third_party/blink/public/mojom/drag/drag.mojom.h"
 +#include "ui/latency/latency_info.h"
 +
-+bool (*g_ardia_devtools_may_input)(content::DevToolsAgentHostClient* root_client,
-+                                   content::RenderFrameHost* frame) = nullptr;
-+
  namespace content::protocol {
-+
-+namespace {
-+
-+bool ArdiaMayInject(DevToolsSession* session,
-+                    RenderFrameHostImpl* host,
-+                    RenderWidgetHostImpl* widget) {
-+  if (!g_ardia_devtools_may_input) {
-+    return true;
-+  }
-+  WebContents* contents = host ? WebContents::FromRenderFrameHost(host) : nullptr;
-+  if (!session || !widget || !contents) {
-+    return false;
-+  }
-+  DevToolsAgentHostClient* client = session->GetRootSession()->GetClient();
-+  bool found = false;
-+  bool allowed = true;
-+  contents->ForEachRenderFrameHost([&](RenderFrameHost* frame) {
-+    if (frame->GetRenderWidgetHost() == widget) {
-+      found = true;
-+      allowed = allowed && g_ardia_devtools_may_input(client, frame);
-+    }
-+  });
-+  return found && allowed;
-+}
-+
-+
-+bool ArdiaRestrictedSession(DevToolsSession* session) {
-+  return g_ardia_devtools_may_input &&
-+         (!session ||
-+          !g_ardia_devtools_may_input(session->GetRootSession()->GetClient(),
-+                                      nullptr));
-+}
-+
-+}  // namespace
  
  namespace {
- 
-@@ -751,6 +795,10 @@
-     if (!widget_host_) {
-       callback->sendFailure(Response::InternalError());
+@@ -753,6 +758,10 @@
        return;
-+    }
-+
-+    if (mouse_event.GetType() == blink::WebInputEvent::Type::kMouseUp) {
-+      owner_->ardia_press_.reset();
      }
  
++    if (mouse_event.GetType() == blink::WebInputEvent::Type::kMouseUp) {
++      owner_->ardia_press_.reset();
++    }
++
      if (owner_->drag_controller_.HandleMouseEvent(*widget_host_, mouse_event,
-@@ -764,10 +812,23 @@
+                                                   callback)) {
+       return;
+@@ -764,9 +773,22 @@
      // This may destroy the injector if the events get discarded.
      base::WeakPtr<InputHandler::InputInjector> weak_this =
          weak_ptr_factory_.GetWeakPtr();
@@ -624,7 +584,7 @@
 +    widget_host_->ForwardMouseEventWithLatencyInfo(mouse_event, latency);
      if (!weak_this) {
        return;
-     }
++    }
 +    injected_mouse_type_ = blink::WebInputEvent::Type::kUndefined;
 +    if (injected_mouse_dispatched_ &&
 +        mouse_event.GetType() == blink::WebInputEvent::Type::kMouseDown &&
@@ -632,11 +592,10 @@
 +      owner_->ardia_press_.emplace(
 +          static_cast<RenderWidgetHost*>(widget_host_.get()),
 +          latency.trace_id());
-+    }
+     }
      if (!input_queued_) {
        pending_mouse_callbacks_.back()->sendSuccess();
-       pending_mouse_callbacks_.pop_back();
-@@ -840,6 +901,16 @@
+@@ -840,6 +862,16 @@
                      const blink::WebInputEvent& event,
                      InputEventSource source) override {
      input_queued_ = true;
@@ -653,7 +612,7 @@
    }
  
    void OnInputEventAck(const RenderWidgetHost& widget,
-@@ -892,6 +963,9 @@
+@@ -892,6 +924,9 @@
    // Callbacks for calls to Input.dispatchKey/MouseEvent that have been sent to
    // the renderer, but that we haven't yet received an ack for.
    bool input_queued_ = false;
@@ -663,55 +622,7 @@
    base::circular_deque<std::unique_ptr<DispatchKeyEventCallback>>
        pending_key_callbacks_;
    base::circular_deque<std::unique_ptr<DispatchMouseEventCallback>>
-@@ -1134,6 +1208,12 @@
-     return;
-   }
-   auto* host = RenderWidgetHostImpl::From(view->GetRenderWidgetHost());
-+  if (!ArdiaMayInject(handler_->session(), handler_->host_, host)) {
-+    CancelDragging(
-+        base::BindOnce(&FailSafe<DispatchMouseEventCallback>::sendFailure,
-+                       std::move(callback), Response::InvalidParams("Not allowed")));
-+    return;
-+  }
-   auto point = *maybe_point;
- 
-   host->DragTargetDrop(drag_state_->data, point, point, event->GetModifiers(),
-@@ -1277,6 +1357,11 @@
-       widget_host = target_host;
-   }
- 
-+  if (!ArdiaMayInject(session(), host_, widget_host)) {
-+    callback->sendFailure(Response::InvalidParams("Not allowed"));
-+    return;
-+  }
-+
-   // We do not pass events to browser if there is no native key event
-   // due to Mac needing the actual os_event.
-   if (event.native_key_code && allow_sending_input_to_browser_)
-@@ -1304,6 +1389,11 @@
-       widget_host = target_host;
-   }
- 
-+  if (!ArdiaMayInject(session(), host_, widget_host)) {
-+    callback->sendFailure(Response::InvalidParams("Not allowed"));
-+    return;
-+  }
-+
-   base::OnceClosure closure =
-       base::BindOnce(&InsertTextCallback::sendSuccess, std::move(callback));
- 
-@@ -1488,6 +1578,10 @@
-   auto point = *maybe_point;
-   RenderWidgetHostImpl* widget_host =
-       RenderWidgetHostImpl::From(target->GetRenderWidgetHost());
-+  if (!ArdiaMayInject(session(), host_, widget_host)) {
-+    callback->sendFailure(Response::InvalidParams("Not allowed"));
-+    return;
-+  }
-   auto mask =
-       static_cast<blink::DragOperationsMask>(data->GetDragOperationsMask());
-   std::unique_ptr<DropData> drop_data =
-@@ -1583,10 +1677,26 @@
+@@ -1583,10 +1618,13 @@
    return scale_factor;
  }
  
@@ -726,59 +637,18 @@
 +    RenderFrameHost* source_frame,
 +    const blink::mojom::DragEventSourceInfo* event_info,
 +    bool* intercepted) {
-+  if (ArdiaRestrictedSession(session())) {
-+    const void* source_widget =
-+        source_frame ? source_frame->GetRenderWidgetHost() : nullptr;
-+    if (!source_widget || !event_info || !session() || !ardia_press_ ||
-+        event_info->press_event_id == -1 ||
-+        !event_info->trigger_from_debugger ||
-+        *ardia_press_ !=
-+            std::make_pair(source_widget, event_info->press_event_id) ||
-+        !g_ardia_devtools_may_input(session()->GetRootSession()->GetClient(),
-+                                    source_frame)) {
-+      return;
-+    }
-+  }
    // Only allow when Input.setInterceptDrags is disabled.
    if (!intercept_drags_) {
      // If `last_mouse_move_` exists, then CDP is the currently handling mouse
-@@ -1651,6 +1761,10 @@
- 
-   RenderWidgetHostImpl* widget_host =
-       RenderWidgetHostImpl::From(target->GetRenderWidgetHost());
-+  if (!ArdiaMayInject(session(), host_, widget_host)) {
-+    callback->sendFailure(Response::InvalidParams("Not allowed"));
-+    return;
-+  }
-   if (event->GetType() == blink::WebInputEvent::Type::kMouseWheel) {
-     EnsureInjector(widget_host)
-         ->InjectWheelEvent(static_cast<blink::WebMouseWheelEvent*>(event.get()),
-@@ -1667,6 +1781,13 @@
-     std::optional<double> timestamp,
-     std::unique_ptr<DispatchTouchEventCallback> callback) {
-   if (base::FeatureList::IsEnabled(features::kSyntheticPointerActions)) {
-+    if (g_ardia_devtools_may_input &&
-+        (!session() ||
-+         !g_ardia_devtools_may_input(session()->GetRootSession()->GetClient(),
-+                                     nullptr))) {
-+      callback->sendFailure(Response::InvalidParams("Not allowed"));
-+      return;
-+    }
-     DispatchSyntheticPointerActionTouch(
-         event_type, std::move(touch_points), std::move(modifiers),
-         std::move(timestamp), std::move(callback));
-@@ -1751,6 +1872,10 @@
+@@ -1751,7 +1789,6 @@
    }
    RenderWidgetHostImpl* widget_host =
        RenderWidgetHostImpl::From(target->GetRenderWidgetHost());
-+  if (!ArdiaMayInject(session(), host_, widget_host)) {
-+    callback->sendFailure(Response::InvalidParams("Not allowed"));
-+    return;
-+  }
- 
+-
    RenderWidgetHostViewBase* root_view = target->GetRootView();
    if (!root_view) {
-@@ -2312,6 +2437,7 @@
+     root_view = target.get();
+@@ -2312,6 +2349,7 @@
  }
  
  void InputHandler::ClearInputState() {

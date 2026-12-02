@@ -38,7 +38,6 @@ chromium chromium-devtools-find-detach-keeps-selection.patch
 chromium chromium-extension-install-prompt-hook.patch
 chromium chromium-linux-action-popup-hook.patch linux
 chromium chromium-linux-settings-overrides.patch linux
-chromium chromium-linux-native-messaging-hosts.patch linux
 chromium chromium-linux-extension-keybindings.patch linux
 chromium chromium-webstore-direct.patch
 chromium chromium-extension-updates.patch
@@ -49,7 +48,6 @@ chromium chromium-extension-sync-installer-hook.patch
 chromium chromium-unpacked-load-path-hook.patch
 chromium chromium-extension-window-hidden.patch
 chromium chromium-active-web-contents-without-active-tab.patch
-chromium chromium-extension-state-mirror-hooks.patch
 chromium chromium-tpm-metrics-off.patch
 chromium chromium-component-extension-restricted-urls.patch
 chromium chromium-component-extension-disk-messages.patch
@@ -84,7 +82,6 @@ chromium chromium-window-hosted-mac.patch mac
 chromium chromium-mac-secure-input-window-focus.patch mac
 chromium chromium-linux-document-close.patch linux
 chromium chromium-linux-devtools-authority.patch linux
-chromium chromium-extension-installed-bubble.patch
 chromium chromium-pip-overlay-window.patch
 chromium chromium-tab-sharing-capturer.patch
 chromium chromium-desktop-capture-window-audio.patch

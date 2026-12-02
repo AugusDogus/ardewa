@@ -224,8 +224,6 @@ source_set("linux") {
     "ac_linux_memory_pressure.h",
     "ac_linux_memory_saver.cc",
     "ac_linux_memory_saver.h",
-    "ac_linux_native_messaging.cc",
-    "ac_linux_native_messaging.h",
     "ac_linux_notifications.cc",
     "ac_linux_notifications.h",
     "ac_linux_navigation_hold.cc",
