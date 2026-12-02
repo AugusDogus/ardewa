@@ -4,7 +4,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::task::{Context, Poll};
 
 use ardia_engine::{
@@ -341,6 +341,7 @@ pub struct AppCoordinator {
     pub(crate) store: Arc<BrowserStore>,
     backend: EngineBackend,
     pub(crate) config: CoordinatorConfig,
+    pub(crate) web_notifier: OnceLock<Arc<dyn crate::notifications::Notifier>>,
     side: MainThread<RefCell<EngineSide>>,
     pub(crate) bridge: ardia_profile::strict::Mutex<Bridge>,
     effects: Mutex<Vec<ShellEffect>>,
@@ -426,6 +427,7 @@ impl AppCoordinator {
             store,
             backend,
             config,
+            web_notifier: OnceLock::new(),
             side: MainThread::new(RefCell::new(EngineSide {
                 engine,
                 hosted: HashMap::new(),

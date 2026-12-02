@@ -149,17 +149,12 @@ pub fn forget_asks(tab: &TabId) -> Vec<String> {
 }
 
 static BOOK: Mutex<Option<Book>> = Mutex::new(None);
-static NOTIFIER: OnceLock<Arc<dyn Notifier>> = OnceLock::new();
 static COORDINATOR: Mutex<Option<Weak<AppCoordinator>>> = Mutex::new(None);
 static LAUNCH: OnceLock<String> = OnceLock::new();
 
 fn with_book<R>(run: impl FnOnce(&mut Book) -> R) -> R {
     let mut slot = BOOK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     run(slot.get_or_insert_with(Book::default))
-}
-
-fn notifier() -> &'static Arc<dyn Notifier> {
-    NOTIFIER.get_or_init(crate::notifications::system)
 }
 
 pub(crate) fn coordinator() -> Option<Arc<AppCoordinator>> {
@@ -614,28 +609,6 @@ impl Drop for TempIcon {
     }
 }
 
-fn post_web(
-    rich: &RichNotification,
-    mut icon: TempIcon,
-    sent: SentWeb,
-    consent: crate::counted::Token,
-) {
-    let icon_sent = rich.icon.is_some();
-    notifier().post_rich_reporting(
-        rich,
-        Box::new(move |report| {
-            icon.settle(&report);
-            if report.failed {
-                ardia_telemetry::capture_for(
-                    WEB_NOTIFICATION_FAILED_EVENT,
-                    web_failure_properties(&sent, icon_sent, &report),
-                    consent.as_ref(),
-                );
-            }
-        }),
-    );
-}
-
 pub fn fetched_icon_file(id: &str, bytes: Option<Vec<u8>>) -> Option<PathBuf> {
     let bytes = bytes.filter(|bytes| !bytes.is_empty() && bytes.len() <= MAX_FETCHED_ICON_BYTES)?;
     write_icon_file(id, &icon_png(&bytes)?)
@@ -990,6 +963,35 @@ impl AppCoordinator {
         true
     }
 
+    fn web_notifier(&self) -> &dyn Notifier {
+        self.web_notifier
+            .get_or_init(|| crate::notifications::system(self.config.background))
+            .as_ref()
+    }
+
+    fn post_web(
+        &self,
+        rich: &RichNotification,
+        mut icon: TempIcon,
+        sent: SentWeb,
+        consent: crate::counted::Token,
+    ) {
+        let icon_sent = rich.icon.is_some();
+        self.web_notifier().post_rich_reporting(
+            rich,
+            Box::new(move |report| {
+                icon.settle(&report);
+                if report.failed {
+                    ardia_telemetry::capture_for(
+                        WEB_NOTIFICATION_FAILED_EVENT,
+                        web_failure_properties(&sent, icon_sent, &report),
+                        consent.as_ref(),
+                    );
+                }
+            }),
+        );
+    }
+
     pub(crate) fn show_web_notification(&self, tab: &TabId, note: WebNote) {
         ardia_telemetry::counts::count("web_notifications_from_shim");
         let state = self.store().snapshot();
@@ -1042,7 +1044,7 @@ impl AppCoordinator {
             icon_failure: None,
         };
         let Some(icon) = note.icon else {
-            post_web(&rich, TempIcon::new(None), sent, consent);
+            self.post_web(&rich, TempIcon::new(None), sent, consent);
             return;
         };
         let done = Arc::new(AtomicBool::new(false));
@@ -1056,7 +1058,7 @@ impl AppCoordinator {
                     Some(engine.fetch_icon(profile, &icon, MAX_FETCHED_ICON_BYTES))
                 }
                 _ => {
-                    post_web(
+                    self.post_web(
                         &rich,
                         TempIcon::new(None),
                         SentWeb {
@@ -1111,7 +1113,7 @@ impl AppCoordinator {
                     return;
                 };
                 {
-                    c.post(move |_| {
+                    c.post(move |c| {
                         if !still_owns(&fetched_rich) {
                             return;
                         }
@@ -1121,7 +1123,7 @@ impl AppCoordinator {
                         } else {
                             Some(failure.unwrap_or("write_failed"))
                         };
-                        post_web(
+                        c.post_web(
                             &RichNotification {
                                 icon: icon_path,
                                 ..fetched_rich
@@ -1138,7 +1140,7 @@ impl AppCoordinator {
             });
         if spawned.is_err() {
             done.store(true, Ordering::Release);
-            post_web(
+            self.post_web(
                 &rich,
                 TempIcon::new(None),
                 SentWeb {
@@ -1154,9 +1156,9 @@ impl AppCoordinator {
                 return;
             }
             if let Some(c) = me.upgrade() {
-                c.post(move |_| {
+                c.post(move |c| {
                     if still_owns(&rich) {
-                        post_web(
+                        c.post_web(
                             &rich,
                             TempIcon::new(None),
                             SentWeb {
@@ -1185,7 +1187,7 @@ impl AppCoordinator {
             macs
         });
         if !macs.is_empty() {
-            notifier().remove(&macs);
+            self.web_notifier().remove(&macs);
         }
     }
 
@@ -1332,7 +1334,7 @@ mod tests {
         assert_eq!(plain["icon_status"], "none");
     }
 
-    fn notes_app(launch: &str) -> (Arc<AppCoordinator>, TabId) {
+    fn notes_coordinator(launch: &str, background: bool) -> Arc<AppCoordinator> {
         let store = Arc::new(ardia_state::BrowserStore::in_memory(
             ardia_state::BrowserState::from_session(
                 ardia_state::persistence::session::SessionData::fresh(
@@ -1344,7 +1346,18 @@ mod tests {
         ));
         let engine: Arc<dyn ardia_engine::BrowserEngine> =
             Arc::new(ardia_engine::MockBrowserEngine::started());
-        let app = AppCoordinator::new(store, engine, crate::CoordinatorConfig::default());
+        AppCoordinator::new(
+            store,
+            engine,
+            crate::CoordinatorConfig {
+                background,
+                ..crate::CoordinatorConfig::default()
+            },
+        )
+    }
+
+    fn notes_app(launch: &str) -> (Arc<AppCoordinator>, TabId) {
+        let app = notes_coordinator(launch, false);
         app.start();
         app.pump();
         let window = app
@@ -1366,6 +1379,22 @@ mod tests {
             .id
             .clone();
         (app, tab)
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn a_hosted_background_launch_uses_silent_notifiers() {
+        let crate::cli::CliOutcome::Run(config) =
+            crate::cli::parse(["ardia".into(), "--background".into()], &|_| None)
+        else {
+            panic!("the hosted launch arguments must parse");
+        };
+        assert!(config.background);
+        let foreground = notes_coordinator("foreground-notifications", false);
+        let background = notes_coordinator("background-notifications", config.background);
+        assert!(!foreground.web_notifier().app_active());
+        assert!(background.web_notifier().app_active());
+        assert!(crate::notifications::system(config.background).app_active());
     }
 
     fn taken(field: &str) -> u64 {

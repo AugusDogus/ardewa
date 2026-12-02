@@ -67,12 +67,6 @@ pub fn install_responder(responder: Responder) {
     let _ = responder;
 }
 
-#[cfg(any(target_os = "linux", windows))]
-fn background() -> bool {
-    std::env::var(crate::cli::BACKGROUND_ENV)
-        .is_ok_and(|value| matches!(value.trim(), "1" | "true" | "yes"))
-}
-
 #[derive(Default)]
 pub struct Silent;
 
@@ -84,19 +78,23 @@ impl Notifier for Silent {
     }
 }
 
-pub fn system() -> Arc<dyn Notifier> {
+pub fn system(background: bool) -> Arc<dyn Notifier> {
+    if cfg!(any(target_os = "linux", windows)) && background {
+        return Arc::new(Silent);
+    }
     #[cfg(target_os = "macos")]
     if macos::bundled() {
         return Arc::new(macos::UserNotifications::default());
     }
     #[cfg(target_os = "linux")]
-    if !background() {
-        return Arc::new(freedesktop::DesktopNotifications::default());
+    {
+        Arc::new(freedesktop::DesktopNotifications::default())
     }
     #[cfg(windows)]
-    if !background() {
-        return Arc::new(toast::DesktopNotifications);
+    {
+        Arc::new(toast::DesktopNotifications)
     }
+    #[cfg(not(any(target_os = "linux", windows)))]
     Arc::new(Silent)
 }
 
